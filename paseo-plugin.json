@@ -1,1 +1,8 @@
-{"id":"remote-workspaces-sidebar","name":"Workspace Host Tree","requirements":{"paseo":">=0.15.0"}}
+{
+  "id": "remote-workspaces-sidebar",
+  "name": "Workspace Host Tree",
+  "requirements": {
+    "paseo": ">=0.15.0"
+  },
+  "description": "在 Paseo 侧边栏按主机分组显示项目和工作区，支持跨主机搜索和切换。"
+}
