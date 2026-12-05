@@ -274,6 +274,51 @@ export function assembleHostTree(input: {
   return result;
 }
 
+export const STATUS_GROUP_ORDER: readonly WorkspaceIndicator[] = [
+  "needs_input",
+  "running",
+  "failed",
+  "attention",
+  "done",
+];
+
+export const STATUS_GROUP_LABELS: Record<WorkspaceIndicator, string> = {
+  needs_input: "等待输入",
+  running: "运行中",
+  failed: "失败",
+  attention: "待查看",
+  done: "已完成",
+};
+
+export interface StatusSectionModel {
+  indicator: WorkspaceIndicator;
+  groupKey: string;
+  label: string;
+  workspaceRefs: readonly WorkspaceRef[];
+}
+
+export function assembleStatusSections(input: {
+  statusGroups: readonly Group<WorkspaceRef>[];
+}): StatusSectionModel[] {
+  const groupByIndicator = new Map<string, Group<WorkspaceRef>>();
+  for (const group of input.statusGroups) {
+    groupByIndicator.set(group.key, group);
+  }
+
+  const sections: StatusSectionModel[] = [];
+  for (const indicator of STATUS_GROUP_ORDER) {
+    const group = groupByIndicator.get(indicator);
+    if (!group || group.items.length === 0) continue;
+    sections.push({
+      indicator,
+      groupKey: `status:${indicator}`,
+      label: STATUS_GROUP_LABELS[indicator],
+      workspaceRefs: group.items,
+    });
+  }
+  return sections;
+}
+
 export function indicatorColor(
   indicator: WorkspaceIndicator,
   colors: PluginTheme["colors"],

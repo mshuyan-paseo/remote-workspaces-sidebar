@@ -2,11 +2,13 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const hostTreePreferencesSchema = z.object({
+  viewMode: z.enum(["host", "status"]).default("host"),
   sort: z.enum(["recent", "name"]).default("recent"),
   direction: z.enum(["desc", "asc"]).default("desc"),
   runningFirst: z.boolean().default(true),
   collapsedHosts: z.array(z.string()).default([]),
   collapsedProjects: z.array(z.string()).default([]),
+  collapsedGroups: z.array(z.string()).default([]),
 });
 
 export type HostTreePreferences = z.infer<typeof hostTreePreferencesSchema>;
@@ -22,12 +24,15 @@ export const hostTreePreferences = defineSettings({
 });
 
 export type PreferenceChange =
+  | { type: "viewMode"; value: HostTreePreferences["viewMode"] }
   | { type: "sort"; value: HostTreePreferences["sort"] }
   | { type: "direction"; value: HostTreePreferences["direction"] }
   | { type: "runningFirst"; value: boolean }
   | { type: "toggleHost"; hostId: string }
   | { type: "toggleProject"; projectKey: string }
-  | { type: "setAllCollapsed"; hostIds: readonly string[]; projectKeys: readonly string[]; collapsed: boolean };
+  | { type: "toggleGroup"; groupKey: string }
+  | { type: "setAllCollapsed"; hostIds: readonly string[]; projectKeys: readonly string[]; collapsed: boolean }
+  | { type: "setAllGroupsCollapsed"; groupKeys: readonly string[]; collapsed: boolean };
 
 export function toggleKey(list: readonly string[], key: string): string[] {
   const next = new Set(list);
@@ -41,6 +46,8 @@ export function applyPreferenceChange(
   change: PreferenceChange,
 ): HostTreePreferences {
   switch (change.type) {
+    case "viewMode":
+      return current.viewMode === change.value ? current : { ...current, viewMode: change.value };
     case "sort": {
       if (current.sort === change.value) {
         return { ...current, direction: current.direction === "desc" ? "asc" : "desc" };
@@ -61,6 +68,8 @@ export function applyPreferenceChange(
       return { ...current, collapsedHosts: toggleKey(current.collapsedHosts, change.hostId) };
     case "toggleProject":
       return { ...current, collapsedProjects: toggleKey(current.collapsedProjects, change.projectKey) };
+    case "toggleGroup":
+      return { ...current, collapsedGroups: toggleKey(current.collapsedGroups, change.groupKey) };
     case "setAllCollapsed":
       return change.collapsed
         ? {
@@ -69,5 +78,9 @@ export function applyPreferenceChange(
             collapsedProjects: [...new Set(change.projectKeys)],
           }
         : { ...current, collapsedHosts: [], collapsedProjects: [] };
+    case "setAllGroupsCollapsed":
+      return change.collapsed
+        ? { ...current, collapsedGroups: [...new Set(change.groupKeys)] }
+        : { ...current, collapsedGroups: [] };
   }
 }

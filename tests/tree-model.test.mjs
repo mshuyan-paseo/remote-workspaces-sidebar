@@ -4,10 +4,12 @@ import { createCollectionQuery } from "../node_modules/@getpaseo/plugin/dist/cli
 import {
   applyPreferenceChange,
   defaultHostTreePreferences,
+  hostTreePreferencesSchema,
   toggleKey,
 } from "../shared/preferences.ts";
 import {
   assembleHostTree,
+  assembleStatusSections,
   compareIndicatorSeverity,
   compareWorkspaceSnapshots,
   decodeProjectGroupMeta,
@@ -281,4 +283,128 @@ test("preference helpers toggle collapse keys and flip sort direction cleanly", 
   assert.deepEqual(collapsedAll.collapsedProjects, ["p1"]);
 
   assert.equal(decodeProjectGroupMeta("bad-json"), null);
+});
+
+test("supports viewMode switching, group collapsing, and schema defaults", () => {
+  const legacyParsed = hostTreePreferencesSchema.parse({ sort: "name" });
+  assert.equal(legacyParsed.viewMode, "host");
+  assert.deepEqual(legacyParsed.collapsedGroups, []);
+
+  const switched = applyPreferenceChange(legacyParsed, { type: "viewMode", value: "status" });
+  assert.equal(switched.viewMode, "status");
+
+  const collapsedOne = applyPreferenceChange(switched, { type: "toggleGroup", groupKey: "pinned" });
+  assert.deepEqual(collapsedOne.collapsedGroups, ["pinned"]);
+  const uncollapsedOne = applyPreferenceChange(collapsedOne, { type: "toggleGroup", groupKey: "pinned" });
+  assert.deepEqual(uncollapsedOne.collapsedGroups, []);
+
+  const collapsedAll = applyPreferenceChange(switched, {
+    type: "setAllGroupsCollapsed",
+    groupKeys: ["pinned", "status:running", "status:done", "pinned"],
+    collapsed: true,
+  });
+  assert.deepEqual(collapsedAll.collapsedGroups, ["pinned", "status:running", "status:done"]);
+  const expandedAll = applyPreferenceChange(collapsedAll, {
+    type: "setAllGroupsCollapsed",
+    groupKeys: [],
+    collapsed: false,
+  });
+  assert.deepEqual(expandedAll.collapsedGroups, []);
+});
+
+test("builds cross-host top pinned refs and non-pinned status sections in fixed order", () => {
+  const hosts = [
+    { serverId: "h1", label: "公司-pc", status: "online" },
+    { serverId: "h2", label: "家-pc", status: "online" },
+  ];
+  const p1 = makeProject("h1", "p1", "evolver");
+  const p2 = makeProject("h2", "p2", "sidebar");
+
+  const workspaces = [
+    makeWorkspace("h1", p1, "pin-done", {
+      title: "已完置顶",
+      indicator: "done",
+      pinnedAt: "2026-12-01T00:00:00Z",
+      lastPromptAt: "2026-12-05T10:00:00Z",
+    }),
+    makeWorkspace("h2", p2, "pin-run", {
+      title: "运行置顶",
+      indicator: "running",
+      pinnedAt: "2026-12-01T00:00:00Z",
+      lastPromptAt: "2026-12-04T10:00:00Z",
+    }),
+    makeWorkspace("h1", p1, "pin-bg", {
+      background: true,
+      pinnedAt: "2026-12-01T00:00:00Z",
+    }),
+    makeWorkspace("h1", p1, "unpin-done", {
+      title: "普通完成",
+      indicator: "done",
+      lastPromptAt: "2026-12-05T09:00:00Z",
+    }),
+    makeWorkspace("h2", p2, "unpin-needs", {
+      title: "等待回复",
+      indicator: "needs_input",
+      lastPromptAt: "2026-12-05T08:00:00Z",
+    }),
+    makeWorkspace("h1", p1, "unpin-failed", {
+      title: "执行失败",
+      indicator: "failed",
+      lastPromptAt: "2026-12-05T07:00:00Z",
+    }),
+  ];
+
+  const prefs = { sort: "recent", direction: "desc", runningFirst: false };
+  const hostLabelMap = new Map(hosts.map((h) => [h.serverId, h.label]));
+  const pinnedQuery = createCollectionQuery();
+  const statusQuery = createCollectionQuery();
+
+  const runSplit = (queryText) => {
+    const terms = parseSearchTerms(queryText);
+    const pinnedRefs = pinnedQuery(workspaces, {
+      where: (ws) =>
+        isVisibleWorkspace(ws) &&
+        Boolean(ws.pinnedAt) &&
+        matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, terms),
+      orderBy: (a, b) => compareWorkspaceSnapshots(a, b, { ...prefs, runningFirst: true }),
+    });
+    const statusGroups = statusQuery(workspaces, {
+      where: (ws) =>
+        isVisibleWorkspace(ws) &&
+        !ws.pinnedAt &&
+        matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, terms),
+      orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
+      groupBy: (ws) => ({ key: ws.indicator, title: ws.indicator }),
+    });
+    return { pinnedRefs, statusSections: assembleStatusSections({ statusGroups }) };
+  };
+
+  const full = runSplit("");
+  assert.deepEqual(
+    full.pinnedRefs.map((r) => r.id),
+    ["pin-run", "pin-done"],
+  );
+  assert.deepEqual(
+    full.statusSections.map((s) => ({
+      indicator: s.indicator,
+      groupKey: s.groupKey,
+      label: s.label,
+      ids: s.workspaceRefs.map((r) => r.id),
+    })),
+    [
+      { indicator: "needs_input", groupKey: "status:needs_input", label: "等待输入", ids: ["unpin-needs"] },
+      { indicator: "failed", groupKey: "status:failed", label: "失败", ids: ["unpin-failed"] },
+      { indicator: "done", groupKey: "status:done", label: "已完成", ids: ["unpin-done"] },
+    ],
+  );
+
+  const filtered = runSplit("家-pc");
+  assert.deepEqual(
+    filtered.pinnedRefs.map((r) => r.id),
+    ["pin-run"],
+  );
+  assert.deepEqual(
+    filtered.statusSections.map((s) => s.indicator),
+    ["needs_input"],
+  );
 });

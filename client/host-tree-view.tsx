@@ -21,9 +21,12 @@ import {
   hostTreePreferences,
 } from "../shared/preferences.ts";
 import {
+  STATUS_GROUP_LABELS,
   type ProjectSectionModel,
+  type StatusSectionModel,
   type WorkspaceIndicator,
   assembleHostTree,
+  assembleStatusSections,
   compareIndicatorSeverity,
   compareWorkspaceSnapshots,
   encodeProjectGroupMeta,
@@ -47,6 +50,8 @@ function WorkspaceRow({
   theme,
   navigation,
   onOpenMenu,
+  hostLabelMap,
+  showStatusFallback = false,
 }: {
   reference: WorkspaceRef;
   active: boolean;
@@ -54,6 +59,8 @@ function WorkspaceRow({
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   onOpenMenu: (ref: WorkspaceRef) => void;
+  hostLabelMap?: ReadonlyMap<string, string>;
+  showStatusFallback?: boolean;
 }) {
   const workspace = useWorkspace(reference);
   if (!workspace) return null;
@@ -64,7 +71,12 @@ function WorkspaceRow({
     workspace.diffStat && (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
       ? `+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`
       : null;
-  const metaParts = [workspace.branch, diffText, workspace.indicatorLabel].filter(Boolean);
+  const contextLabel = hostLabelMap
+    ? `${hostLabelMap.get(workspace.hostId) ?? workspace.hostId} · ${workspace.projectDisplayName}`
+    : null;
+  const statusText =
+    workspace.indicatorLabel ?? (showStatusFallback ? STATUS_GROUP_LABELS[workspace.indicator] : null);
+  const metaParts = [contextLabel, workspace.branch, diffText, statusText].filter(Boolean);
 
   return (
     <View
@@ -262,6 +274,190 @@ function ProjectSection({
               theme={theme}
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
+            />
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function PinnedSection({
+  pinnedRefs,
+  collapsed,
+  searching,
+  hostLabelMap,
+  activeWorkspaceKey,
+  compact,
+  theme,
+  navigation,
+  onToggle,
+  onOpenWorkspaceMenu,
+}: {
+  pinnedRefs: readonly WorkspaceRef[];
+  collapsed: boolean;
+  searching: boolean;
+  hostLabelMap: ReadonlyMap<string, string>;
+  activeWorkspaceKey: string | null;
+  compact: boolean;
+  theme: PluginSidebarViewProps["theme"];
+  navigation: PluginSidebarViewProps["navigation"];
+  onToggle: () => void;
+  onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
+}) {
+  if (pinnedRefs.length === 0) return null;
+  const expanded = searching || !collapsed;
+  return (
+    <View style={{ marginBottom: 4 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="切换置顶分组"
+        onPress={onToggle}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          minHeight: compact ? 34 : 28,
+          paddingHorizontal: 8,
+          gap: 6,
+        }}
+      >
+        <Icon
+          name={expanded ? "ChevronDown" : "ChevronRight"}
+          size={12}
+          color={theme.colors.foregroundMuted}
+        />
+        <Icon name="Pin" size={12} color={theme.colors.accent} />
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            fontSize: 12,
+            lineHeight: 16,
+            fontWeight: "600",
+            color: theme.colors.foreground,
+          }}
+        >
+          置顶
+        </Text>
+        <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+          {pinnedRefs.length}
+        </Text>
+      </Pressable>
+      {expanded && (
+        <View
+          style={{
+            marginLeft: 10,
+            paddingLeft: 6,
+            borderLeftWidth: 1,
+            borderLeftColor: theme.colors.border,
+          }}
+        >
+          {pinnedRefs.map((wsRef) => (
+            <WorkspaceRow
+              key={`pinned:${wsRef.key}`}
+              reference={wsRef}
+              active={activeWorkspaceKey === wsRef.key}
+              compact={compact}
+              theme={theme}
+              navigation={navigation}
+              onOpenMenu={onOpenWorkspaceMenu}
+              hostLabelMap={hostLabelMap}
+              showStatusFallback
+            />
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function StatusSection({
+  section,
+  collapsed,
+  searching,
+  hostLabelMap,
+  activeWorkspaceKey,
+  compact,
+  theme,
+  navigation,
+  onToggle,
+  onOpenWorkspaceMenu,
+}: {
+  section: StatusSectionModel;
+  collapsed: boolean;
+  searching: boolean;
+  hostLabelMap: ReadonlyMap<string, string>;
+  activeWorkspaceKey: string | null;
+  compact: boolean;
+  theme: PluginSidebarViewProps["theme"];
+  navigation: PluginSidebarViewProps["navigation"];
+  onToggle: (groupKey: string) => void;
+  onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
+}) {
+  const expanded = searching || !collapsed;
+  const dotColor = indicatorColor(section.indicator, theme.colors);
+  return (
+    <View style={{ marginBottom: 4 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`切换状态 ${section.label}`}
+        onPress={() => onToggle(section.groupKey)}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          minHeight: compact ? 34 : 28,
+          paddingHorizontal: 8,
+          gap: 6,
+        }}
+      >
+        <Icon
+          name={expanded ? "ChevronDown" : "ChevronRight"}
+          size={12}
+          color={theme.colors.foregroundMuted}
+        />
+        <View
+          style={{
+            width: 7,
+            height: 7,
+            borderRadius: 4,
+            backgroundColor: dotColor,
+          }}
+        />
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            fontSize: 12,
+            lineHeight: 16,
+            fontWeight: "600",
+            color: theme.colors.foreground,
+          }}
+        >
+          {section.label}
+        </Text>
+        <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+          {section.workspaceRefs.length}
+        </Text>
+      </Pressable>
+      {expanded && (
+        <View
+          style={{
+            marginLeft: 10,
+            paddingLeft: 6,
+            borderLeftWidth: 1,
+            borderLeftColor: theme.colors.border,
+          }}
+        >
+          {section.workspaceRefs.map((wsRef) => (
+            <WorkspaceRow
+              key={wsRef.key}
+              reference={wsRef}
+              active={activeWorkspaceKey === wsRef.key}
+              compact={compact}
+              theme={theme}
+              navigation={navigation}
+              onOpenMenu={onOpenWorkspaceMenu}
+              hostLabelMap={hostLabelMap}
             />
           ))}
         </View>
@@ -622,6 +818,13 @@ export function HostTreeSidebarView({
     where: (project) =>
       matchesProjectQuery(project, hostLabelMap.get(project.hostId) ?? project.hostId, searchTerms),
   });
+  const pinnedRefs = useWorkspaces({
+    where: (ws) =>
+      isVisibleWorkspace(ws) &&
+      Boolean(ws.pinnedAt) &&
+      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
+  });
   const workspaceGroups = useWorkspaces({
     where: (ws) =>
       isVisibleWorkspace(ws) &&
@@ -630,6 +833,17 @@ export function HostTreeSidebarView({
     groupBy: (ws) => ({
       key: ws.project.key,
       title: encodeProjectGroupMeta(ws),
+    }),
+  });
+  const statusGroups = useWorkspaces({
+    where: (ws) =>
+      isVisibleWorkspace(ws) &&
+      !ws.pinnedAt &&
+      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
+    groupBy: (ws) => ({
+      key: ws.indicator,
+      title: ws.indicator,
     }),
   });
   const projectIndicatorGroups = useWorkspaces({
@@ -653,6 +867,10 @@ export function HostTreeSidebarView({
       }),
     [hosts, allProjectRefs, matchingProjectRefs, workspaceGroups, projectIndicatorGroups, searchTerms],
   );
+  const statusSections = useMemo(
+    () => assembleStatusSections({ statusGroups }),
+    [statusGroups],
+  );
 
   const updatePrefs = useCallback(
     (change: PreferenceChange) => {
@@ -668,14 +886,25 @@ export function HostTreeSidebarView({
     () => new Set(prefs.collapsedProjects),
     [prefs.collapsedProjects],
   );
+  const collapsedGroupSet = useMemo(() => new Set(prefs.collapsedGroups), [prefs.collapsedGroups]);
 
   const allHostIds = useMemo(() => tree.map((section) => section.host.serverId), [tree]);
   const allProjectKeys = useMemo(
     () => tree.flatMap((section) => section.projects.map((p) => p.projectRef.key)),
     [tree],
   );
-  const allCollapsed =
-    allHostIds.length > 0 && allHostIds.every((id) => collapsedHostSet.has(id));
+  const allStatusGroupKeys = useMemo(() => {
+    const keys = statusSections.map((section) => section.groupKey);
+    return pinnedRefs.length > 0 ? ["pinned", ...keys] : keys;
+  }, [pinnedRefs.length, statusSections]);
+
+  const isStatusView = prefs.viewMode === "status";
+  const allCollapsed = isStatusView
+    ? allStatusGroupKeys.length > 0 &&
+      allStatusGroupKeys.every((key) => collapsedGroupSet.has(key))
+    : allHostIds.length > 0 && allHostIds.every((id) => collapsedHostSet.has(id));
+  const hasMainSections = isStatusView ? statusSections.length > 0 : tree.length > 0;
+  const isEmpty = !hasMainSections && pinnedRefs.length === 0;
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -730,6 +959,19 @@ export function HostTreeSidebarView({
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <ToolbarChip
+            label="按主机"
+            active={prefs.viewMode === "host"}
+            theme={theme}
+            onPress={() => updatePrefs({ type: "viewMode", value: "host" })}
+          />
+          <ToolbarChip
+            label="按状态"
+            active={prefs.viewMode === "status"}
+            theme={theme}
+            onPress={() => updatePrefs({ type: "viewMode", value: "status" })}
+          />
+          <View style={{ width: 1, height: 14, backgroundColor: theme.colors.border }} />
+          <ToolbarChip
             label={
               prefs.sort === "recent"
                 ? `最近 ${prefs.direction === "desc" ? "↓" : "↑"}`
@@ -757,12 +999,18 @@ export function HostTreeSidebarView({
             accessibilityRole="button"
             accessibilityLabel={allCollapsed ? "全部展开" : "全部折叠"}
             onPress={() =>
-              updatePrefs({
-                type: "setAllCollapsed",
-                hostIds: allHostIds,
-                projectKeys: allProjectKeys,
-                collapsed: !allCollapsed,
-              })
+              isStatusView
+                ? updatePrefs({
+                    type: "setAllGroupsCollapsed",
+                    groupKeys: allStatusGroupKeys,
+                    collapsed: !allCollapsed,
+                  })
+                : updatePrefs({
+                    type: "setAllCollapsed",
+                    hostIds: allHostIds,
+                    projectKeys: allProjectKeys,
+                    collapsed: !allCollapsed,
+                  })
             }
             style={{ marginLeft: "auto", padding: 4 }}
           >
@@ -779,12 +1027,56 @@ export function HostTreeSidebarView({
         style={{ flex: 1 }}
         contentContainerStyle={{ paddingHorizontal: 6, paddingVertical: 6, gap: 4 }}
       >
-        {tree.length === 0 ? (
+        <PinnedSection
+          pinnedRefs={pinnedRefs}
+          collapsed={collapsedGroupSet.has("pinned")}
+          searching={searching}
+          hostLabelMap={hostLabelMap}
+          activeWorkspaceKey={active.workspace?.key ?? null}
+          compact={layout.compact}
+          theme={theme}
+          navigation={navigation}
+          onToggle={() => updatePrefs({ type: "toggleGroup", groupKey: "pinned" })}
+          onOpenWorkspaceMenu={(ref) => setModalAction({ kind: "menu", ref })}
+        />
+        {pinnedRefs.length > 0 && hasMainSections && (
+          <View
+            style={{
+              height: 1,
+              backgroundColor: theme.colors.border,
+              marginHorizontal: 8,
+              marginVertical: 2,
+            }}
+          />
+        )}
+        {isEmpty ? (
           <View style={{ padding: 16, alignItems: "center" }}>
             <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-              {searching ? "没有匹配的主机、项目或工作区" : "暂无连接的主机或项目"}
+              {searching
+                ? isStatusView
+                  ? "没有匹配的工作区"
+                  : "没有匹配的主机、项目或工作区"
+                : isStatusView
+                  ? "暂无工作区"
+                  : "暂无连接的主机或项目"}
             </Text>
           </View>
+        ) : isStatusView ? (
+          statusSections.map((statusSection) => (
+            <StatusSection
+              key={statusSection.groupKey}
+              section={statusSection}
+              collapsed={collapsedGroupSet.has(statusSection.groupKey)}
+              searching={searching}
+              hostLabelMap={hostLabelMap}
+              activeWorkspaceKey={active.workspace?.key ?? null}
+              compact={layout.compact}
+              theme={theme}
+              navigation={navigation}
+              onToggle={(groupKey) => updatePrefs({ type: "toggleGroup", groupKey })}
+              onOpenWorkspaceMenu={(ref) => setModalAction({ kind: "menu", ref })}
+            />
+          ))
         ) : (
           tree.map((hostSection) => {
             const hostExpanded = searching || !collapsedHostSet.has(hostSection.host.serverId);

@@ -4,5 +4,5 @@
   "requirements": {
     "paseo": ">=0.17.3"
   },
-  "description": "v0.2.0 · 使用官方 addSidebarView 按主机分组展示项目与工作区，支持跨主机搜索、排序与快捷操作。"
+  "description": "v0.2.0 · 使用官方 addSidebarView 提供按主机/按状态切换、顶部置顶区，以及跨主机搜索、排序与快捷操作。"
 }
