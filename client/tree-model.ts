@@ -1,223 +1,293 @@
-import type { PaseoAgent } from "./paseo-types";
-import { entityKey, hostKey, type Preferences } from "../shared/preferences";
-import type { HostData, HostNode, ProjectNode, WorkspaceNode } from "./types";
+import type {
+  PluginProjectSnapshot,
+  PluginTheme,
+  PluginWorkspaceSnapshot,
+  WorkspaceIndicator,
+} from "@getpaseo/plugin";
+import type {
+  Group,
+  PluginHostSummary,
+  ProjectRef,
+  WorkspaceRef,
+} from "@getpaseo/plugin/client";
+import type { HostTreePreferences } from "../shared/preferences.ts";
 
-export function timestamp(value: string | null | undefined): number {
-  const parsed = value ? Date.parse(value) : 0;
+export type { WorkspaceIndicator };
+
+const ACTIVE_PRIORITY: Record<WorkspaceIndicator, number> = {
+  needs_input: 4,
+  running: 3,
+  failed: 2,
+  attention: 1,
+  done: 0,
+};
+
+export function parseSearchTerms(query: string): string[] {
+  return query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+}
+
+export function parseTimestampMs(value: string | null | undefined): number {
+  if (!value) return 0;
+  const parsed = Date.parse(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-type Sortable = {
-  name: string;
-  id: string;
-  running: boolean;
-  needsFollowUp?: boolean;
-  finishedAt: number;
-};
-export function getAttentionStatus(
-  statuses: Iterable<string | undefined>,
-  running = false,
-): ProjectNode["attentionStatus"] {
-  let result: ProjectNode["attentionStatus"];
-  for (const status of statuses) {
-    if (status === "needs_input") return "needs_input";
-    if (status === "attention" && !running) result = "attention";
-  }
-  return result;
-}
-function compareNames(left: Sortable, right: Sortable) {
-  return (
-    left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" }) ||
-    left.id.localeCompare(right.id)
+export function workspaceActivityMs(
+  ws: Pick<PluginWorkspaceSnapshot, "lastPromptAt" | "statusEnteredAt" | "createdAt">,
+): number {
+  return Math.max(
+    parseTimestampMs(ws.lastPromptAt),
+    parseTimestampMs(ws.statusEnteredAt),
+    parseTimestampMs(ws.createdAt),
   );
 }
 
-export function compareNodes(preferences: Preferences) {
-  return (left: Sortable, right: Sortable): number => {
-    if (preferences.runningFirst && !!left.needsFollowUp !== !!right.needsFollowUp)
-      return left.needsFollowUp ? -1 : 1;
-    if (preferences.runningFirst && left.running !== right.running) return left.running ? -1 : 1;
-    const direction = preferences.direction === "asc" ? 1 : -1;
-    if (preferences.sort === "name") return direction * compareNames(left, right);
-    // Unknown execution times always stay last, including oldest-first mode.
-    if (!!left.finishedAt !== !!right.finishedAt) return left.finishedAt ? -1 : 1;
-    return direction * (left.finishedAt - right.finishedAt) || compareNames(left, right);
-  };
+export function workspaceDisplayTitle(ws: Pick<PluginWorkspaceSnapshot, "title" | "name">): string {
+  const title = ws.title?.trim();
+  return title ? title : ws.name;
 }
 
-function agentExecution(agents: readonly PaseoAgent[]) {
-  const execution = new Map<
-    string,
-    {
-      status: WorkspaceNode["status"];
-      needsFollowUp: boolean;
-      activityAt: number;
-      finishedAt: number;
-    }
-  >();
-  for (const agent of agents) {
-    if (
-      !agent.workspaceId ||
-      agent.archivedAt ||
-      (agent as PaseoAgent & { internal?: boolean }).internal
-    )
-      continue;
-    const state = execution.get(agent.workspaceId) ?? {
-      status: "done",
-      needsFollowUp: false,
-      activityAt: -1,
-      finishedAt: 0,
-    };
-    const activityAt = Math.max(timestamp(agent.updatedAt), timestamp(agent.attentionTimestamp));
-    if (activityAt > state.activityAt) {
-      // activeTurn=null explicitly closes a turn even if lifecycle status still says running.
-      // Older hosts omit the field, so retain their status-only fallback.
-      const running =
-        agent.activeTurn === undefined ? agent.status === "running" : agent.activeTurn !== null;
-      state.status =
-        agent.pendingPermissions.length > 0 || agent.attentionReason === "permission"
-          ? "needs_input"
-          : agent.status === "error" || agent.attentionReason === "error"
-            ? "failed"
-            : running
-              ? "running"
-              : agent.requiresAttention
-                ? "attention"
-                : "done";
-      // Failure is an ended turn too: explicit acknowledgement clears its priority.
-      // Older hosts omit requiresAttention, so retain their attention/failure fallback.
-      state.needsFollowUp =
-        running ||
-        agent.status === "initializing" ||
-        state.status === "needs_input" ||
-        (agent.requiresAttention ?? (state.status === "attention" || state.status === "failed"));
-      state.activityAt = activityAt;
-    }
-    // Never use updatedAt, createdAt or lastUserMessageAt as an execution end.
-    if (agent.attentionReason === "finished" || agent.attentionReason === "error") {
-      state.finishedAt = Math.max(state.finishedAt, timestamp(agent.attentionTimestamp));
-    }
-    execution.set(agent.workspaceId, state);
+export function isVisibleWorkspace(
+  ws: Pick<PluginWorkspaceSnapshot, "background" | "archivingAt">,
+): boolean {
+  return !ws.background && !ws.archivingAt;
+}
+
+export function matchesTerms(text: string, terms: readonly string[]): boolean {
+  if (terms.length === 0) return true;
+  const lower = text.toLocaleLowerCase();
+  return terms.every((term) => lower.includes(term));
+}
+
+export function matchesWorkspaceQuery(
+  ws: PluginWorkspaceSnapshot,
+  hostLabel: string,
+  terms: readonly string[],
+): boolean {
+  if (terms.length === 0) return true;
+  const haystack = [
+    hostLabel,
+    ws.projectDisplayName,
+    ws.projectRootPath,
+    ws.title ?? "",
+    ws.name,
+    ws.branch ?? "",
+    ws.labels.join(" "),
+  ].join(" ");
+  return matchesTerms(haystack, terms);
+}
+
+export function matchesProjectQuery(
+  project: PluginProjectSnapshot,
+  hostLabel: string,
+  terms: readonly string[],
+): boolean {
+  if (terms.length === 0) return true;
+  return matchesTerms(`${hostLabel} ${project.displayName} ${project.rootPath}`, terms);
+}
+
+export function compareWorkspaceSnapshots(
+  left: PluginWorkspaceSnapshot,
+  right: PluginWorkspaceSnapshot,
+  prefs: Pick<HostTreePreferences, "sort" | "direction" | "runningFirst">,
+): number {
+  const leftPinned = Boolean(left.pinnedAt);
+  const rightPinned = Boolean(right.pinnedAt);
+  if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
+
+  if (prefs.runningFirst) {
+    const leftPriority = ACTIVE_PRIORITY[left.indicator];
+    const rightPriority = ACTIVE_PRIORITY[right.indicator];
+    if (leftPriority !== rightPriority) return rightPriority - leftPriority;
   }
-  return execution;
+
+  const direction = prefs.direction === "asc" ? 1 : -1;
+  if (prefs.sort === "name") {
+    const cmp = workspaceDisplayTitle(left).localeCompare(workspaceDisplayTitle(right), undefined, {
+      numeric: true,
+      sensitivity: "base",
+    });
+    return cmp !== 0 ? direction * cmp : left.id.localeCompare(right.id);
+  }
+
+  const leftTime = workspaceActivityMs(left);
+  const rightTime = workspaceActivityMs(right);
+  if (leftTime !== rightTime) {
+    if (leftTime === 0) return 1;
+    if (rightTime === 0) return -1;
+    return direction * (leftTime - rightTime);
+  }
+
+  return (
+    workspaceDisplayTitle(left).localeCompare(workspaceDisplayTitle(right), undefined, {
+      numeric: true,
+      sensitivity: "base",
+    }) || left.id.localeCompare(right.id)
+  );
 }
 
-/** Aggregate before search: filtering out a child must not alter its project's rank. */
-export function buildTree(
-  data: readonly HostData[],
-  preferences: Preferences,
-  query: string,
-): HostNode[] {
-  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  const matches = (text: string) => terms.every((term) => text.toLocaleLowerCase().includes(term));
-  const comparator = compareNodes(preferences);
-  return data.flatMap((entry) => {
-    const projects = new Map<string, ProjectNode>();
-    const agents = agentExecution(entry.agents);
-    for (const project of entry.projects) {
-      projects.set(project.projectId, {
-        key: entityKey(entry.host.serverId, "project", project.projectId),
-        id: project.projectId,
-        hostId: entry.host.serverId,
-        name: project.projectDisplayName,
-        path: project.projectRootPath,
-        kind: project.projectKind,
-        nativeProjectKey:
-          "projectKey" in project && typeof project.projectKey === "string"
-            ? project.projectKey
-            : null,
-        finishedAt: 0,
-        running: false,
-        needsFollowUp: false,
-        workspaces: [],
-        totalWorkspaces: 0,
-      });
+export function compareIndicatorSeverity(
+  left: WorkspaceIndicator,
+  right: WorkspaceIndicator,
+): number {
+  const rank: Record<WorkspaceIndicator, number> = {
+    needs_input: 4,
+    failed: 3,
+    running: 2,
+    attention: 1,
+    done: 0,
+  };
+  return rank[right] - rank[left];
+}
+
+export interface ProjectGroupSummary {
+  hostId: string;
+  indicator: WorkspaceIndicator;
+  latestAt: number;
+}
+
+export function encodeProjectGroupMeta(ws: PluginWorkspaceSnapshot): string {
+  const meta: ProjectGroupSummary = {
+    hostId: ws.hostId,
+    indicator: ws.indicator,
+    latestAt: workspaceActivityMs(ws),
+  };
+  return JSON.stringify(meta);
+}
+
+export function decodeProjectGroupMeta(title: string | null): ProjectGroupSummary | null {
+  if (!title) return null;
+  try {
+    const parsed: unknown = JSON.parse(title);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof (parsed as ProjectGroupSummary).hostId === "string" &&
+      typeof (parsed as ProjectGroupSummary).indicator === "string" &&
+      typeof (parsed as ProjectGroupSummary).latestAt === "number"
+    ) {
+      return parsed as ProjectGroupSummary;
     }
-    for (const workspace of entry.workspaces) {
-      const visibility = workspace as typeof workspace & {
-        background?: boolean;
-        internal?: boolean;
-      };
-      if (visibility.background || visibility.internal || workspace.archivingAt) continue;
-      let project = projects.get(workspace.projectId);
-      if (!project) {
-        project = {
-          key: entityKey(entry.host.serverId, "project", workspace.projectId),
-          id: workspace.projectId,
-          hostId: entry.host.serverId,
-          name: workspace.projectDisplayName,
-          path: workspace.projectRootPath,
-          kind: workspace.projectKind,
-          finishedAt: 0,
-          running: false,
-          needsFollowUp: false,
-          workspaces: [],
-          totalWorkspaces: 0,
-        };
-        projects.set(project.id, project);
-      }
-      const execution = agents.get(workspace.id);
-      const statusIsEnded =
-        workspace.status === "done" ||
-        workspace.status === "failed" ||
-        workspace.status === "attention";
-      const finishedAt = Math.max(
-        execution?.finishedAt ?? 0,
-        statusIsEnded ? timestamp(workspace.statusEnteredAt) : 0,
-      );
-      // A workspace descriptor can arrive before/after its session update. Once session
-      // state is known, do not OR an old workspace running flag back into the live state.
-      const status = execution?.status ?? workspace.status;
-      const running = status === "running";
-      const needsFollowUp = execution?.needsFollowUp ?? status !== "done";
-      const node: WorkspaceNode = {
-        key: entityKey(entry.host.serverId, "workspace", workspace.id),
-        id: workspace.id,
-        hostId: entry.host.serverId,
-        name: workspace.name,
-        directory: workspace.workspaceDirectory ?? workspace.projectRootPath,
-        branch: workspace.gitRuntime?.currentBranch ?? null,
-        kind: workspace.workspaceKind,
-        status,
-        finishedAt,
-        running,
-        needsFollowUp,
-        statusEnteredAt: workspace.statusEnteredAt,
-        labels: workspace.labels ?? [],
-      };
-      project.workspaces.push(node);
-      project.totalWorkspaces++;
-      project.finishedAt = Math.max(project.finishedAt, finishedAt);
-      project.running ||= running;
-      project.needsFollowUp ||= needsFollowUp;
+  } catch {
+    // Ignore malformed metadata.
+  }
+  return null;
+}
+
+export interface ProjectSectionModel {
+  projectRef: ProjectRef;
+  workspaceRefs: readonly WorkspaceRef[];
+  indicator: WorkspaceIndicator;
+}
+
+export interface HostSectionModel {
+  host: PluginHostSummary;
+  projects: ProjectSectionModel[];
+  workspaceCount: number;
+}
+
+export function assembleHostTree(input: {
+  hosts: readonly PluginHostSummary[];
+  allProjectRefs: readonly ProjectRef[];
+  matchingProjectRefs: readonly ProjectRef[];
+  workspaceGroups: readonly Group<WorkspaceRef>[];
+  projectIndicatorGroups?: readonly Group<WorkspaceRef>[];
+  searchTerms: readonly string[];
+}): HostSectionModel[] {
+  const projectRefByKey = new Map<string, ProjectRef>();
+  for (const ref of input.allProjectRefs) {
+    projectRefByKey.set(ref.key, ref);
+  }
+
+  const aggregatedIndicatorByProject = new Map<string, WorkspaceIndicator>();
+  for (const group of input.projectIndicatorGroups ?? []) {
+    if (group.title) {
+      aggregatedIndicatorByProject.set(group.key, group.title as WorkspaceIndicator);
     }
-    const allProjects = [...projects.values()].sort(comparator);
-    let totalWorkspaces = 0;
-    for (const project of allProjects) {
-      project.attentionStatus = getAttentionStatus(
-        project.workspaces.map((workspace) => workspace.status),
-        project.running,
-      );
-      project.workspaces.sort(comparator);
-      totalWorkspaces += project.totalWorkspaces;
-    }
-    const visible = allProjects.flatMap((project) => {
-      const parentText = `${entry.host.label} ${project.name} ${project.path}`;
-      if (matches(parentText)) return [project];
-      const workspaces = project.workspaces.filter((workspace) =>
-        matches(`${parentText} ${workspace.name} ${workspace.directory} ${workspace.branch ?? ""}`),
-      );
-      return workspaces.length > 0 ? [{ ...project, workspaces }] : [];
+  }
+
+  const hostSections = new Map<string, HostSectionModel>();
+  for (const host of input.hosts) {
+    hostSections.set(host.serverId, {
+      host,
+      projects: [],
+      workspaceCount: 0,
     });
-    if (terms.length > 0 && visible.length === 0 && !matches(entry.host.label)) return [];
-    return [
-      {
-        ...entry,
-        key: hostKey(entry.host.serverId),
-        projects: visible,
-        totalProjects: allProjects.length,
-        totalWorkspaces,
-      },
-    ];
-  });
+  }
+
+  const ensureHostSection = (hostId: string): HostSectionModel => {
+    let section = hostSections.get(hostId);
+    if (!section) {
+      section = {
+        host: { serverId: hostId, label: hostId, status: "online" },
+        projects: [],
+        workspaceCount: 0,
+      };
+      hostSections.set(hostId, section);
+    }
+    return section;
+  };
+
+  const seenProjectKeys = new Set<string>();
+  for (const group of input.workspaceGroups) {
+    const projectRef = projectRefByKey.get(group.key);
+    const meta = decodeProjectGroupMeta(group.title);
+    const hostId = projectRef?.hostId ?? meta?.hostId;
+    if (!projectRef || !hostId) continue;
+
+    const section = ensureHostSection(hostId);
+    seenProjectKeys.add(projectRef.key);
+    section.projects.push({
+      projectRef,
+      workspaceRefs: group.items,
+      indicator:
+        aggregatedIndicatorByProject.get(projectRef.key) ?? meta?.indicator ?? "done",
+    });
+    section.workspaceCount += group.items.length;
+  }
+
+  // Append projects without matching workspaces only when no search query is active
+  // or when the project itself (displayName/rootPath/host) matches the search query.
+  const trailingProjects =
+    input.searchTerms.length === 0 ? input.allProjectRefs : input.matchingProjectRefs;
+  for (const projectRef of trailingProjects) {
+    if (seenProjectKeys.has(projectRef.key)) continue;
+    const section = ensureHostSection(projectRef.hostId);
+    section.projects.push({
+      projectRef,
+      workspaceRefs: [],
+      indicator: "done",
+    });
+  }
+
+  const result: HostSectionModel[] = [];
+  for (const section of hostSections.values()) {
+    if (
+      input.searchTerms.length > 0 &&
+      section.projects.length === 0 &&
+      !matchesTerms(section.host.label, input.searchTerms)
+    ) {
+      continue;
+    }
+    result.push(section);
+  }
+  return result;
+}
+
+export function indicatorColor(
+  indicator: WorkspaceIndicator,
+  colors: PluginTheme["colors"],
+): string {
+  switch (indicator) {
+    case "needs_input":
+      return colors.statusWarning;
+    case "failed":
+      return colors.statusDanger;
+    case "running":
+      return colors.accent;
+    case "attention":
+      return colors.statusSuccess;
+    case "done":
+      return colors.foregroundMuted;
+  }
 }

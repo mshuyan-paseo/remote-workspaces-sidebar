@@ -1,20 +1,11 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { WorkspaceHostTreeActivation } from "./client/workspace-host-tree";
-import { installWorkspaceArchiveSync } from './client/archive-sync';
-
-export function RemoteWorkspacesSidebar(props: PluginSidebarItemProps) {
-  return <WorkspaceHostTreeActivation {...props} />;
-}
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { HostTreeSidebarView } from "./client/host-tree-view.tsx";
 
 export default function contribute(client: PluginClientContext) {
-  const stopArchiveSync = installWorkspaceArchiveSync();
-  const remove = client.addSidebarHeaderItem({
-    id: "workspace-host-tree",
+  return client.addSidebarView({
+    id: "host-tree",
     title: "主机与项目",
-    Component: RemoteWorkspacesSidebar,
+    description: "按主机分组展示项目与工作区，支持跨主机搜索、排序与快捷操作",
+    Component: HostTreeSidebarView,
   });
-  return async function cleanupWorkspaceHostTree() {
-    stopArchiveSync();
-    await remove();
-  };
 }

@@ -1,68 +1,73 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const preferencesSchema = z.object({
-  sort: z.enum(["finished", "name"]).default("finished"),
+export const hostTreePreferencesSchema = z.object({
+  sort: z.enum(["recent", "name"]).default("recent"),
   direction: z.enum(["desc", "asc"]).default("desc"),
   runningFirst: z.boolean().default(true),
-  language: z.enum(["zh", "en"]).default("zh"),
-  collapsed: z.array(z.string()).default([]),
-  // null means the user never folded the tree away, so it opens expanded.
-  treeCollapsed: z.boolean().nullable().default(null),
+  collapsedHosts: z.array(z.string()).default([]),
+  collapsedProjects: z.array(z.string()).default([]),
 });
 
-export type Preferences = z.infer<typeof preferencesSchema>;
-export const defaultPreferences = (): Preferences => preferencesSchema.parse({});
+export type HostTreePreferences = z.infer<typeof hostTreePreferencesSchema>;
 
-export const navigatorPreferences = defineSettings({
-  id: "navigator",
-  scope: "host",
+export const defaultHostTreePreferences = (): HostTreePreferences =>
+  hostTreePreferencesSchema.parse({});
+
+export const hostTreePreferences = defineSettings({
+  id: "host-tree-view",
+  scope: "device",
   version: 1,
-  schema: preferencesSchema,
+  schema: hostTreePreferencesSchema,
 });
-
-/** JSON tuple keys cannot collide when host or entity IDs contain separators. */
-export function entityKey(hostId: string, kind: "project" | "workspace", id: string): string {
-  return JSON.stringify([hostId, kind, id]);
-}
-
-export function hostKey(hostId: string): string {
-  return JSON.stringify([hostId]);
-}
 
 export type PreferenceChange =
-  | { type: "sort"; value: Preferences["sort"] }
-  | { type: "direction"; value: Preferences["direction"] }
+  | { type: "sort"; value: HostTreePreferences["sort"] }
+  | { type: "direction"; value: HostTreePreferences["direction"] }
   | { type: "runningFirst"; value: boolean }
-  | { type: "language"; value: Preferences["language"] }
-  | { type: "treeCollapsed"; value: boolean }
-  | { type: "collapse"; key: string; value: boolean }
-  | { type: "collapseMany"; keys: string[]; value: boolean };
+  | { type: "toggleHost"; hostId: string }
+  | { type: "toggleProject"; projectKey: string }
+  | { type: "setAllCollapsed"; hostIds: readonly string[]; projectKeys: readonly string[]; collapsed: boolean };
 
-/** Operations are replayable on the latest revision after another client saves. */
-export function applyPreferenceChange(current: Preferences, change: PreferenceChange): Preferences {
+export function toggleKey(list: readonly string[], key: string): string[] {
+  const next = new Set(list);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  return [...next];
+}
+
+export function applyPreferenceChange(
+  current: HostTreePreferences,
+  change: PreferenceChange,
+): HostTreePreferences {
   switch (change.type) {
-    case "sort":
-      return current.sort === change.value ? current : { ...current, sort: change.value };
-    case "direction":
-      return { ...current, direction: change.value };
-    case "runningFirst":
-      return { ...current, runningFirst: change.value };
-    case "treeCollapsed":
-      return current.treeCollapsed === change.value
-        ? current
-        : { ...current, treeCollapsed: change.value };
-    case "language":
-      return current.language === change.value ? current : { ...current, language: change.value };
-    case "collapse":
-    case "collapseMany": {
-      const keys = change.type === "collapse" ? [change.key] : change.keys;
-      const collapsed = new Set(current.collapsed);
-      for (const key of keys) {
-        if (change.value) collapsed.add(key);
-        else collapsed.delete(key);
+    case "sort": {
+      if (current.sort === change.value) {
+        return { ...current, direction: current.direction === "desc" ? "asc" : "desc" };
       }
-      return { ...current, collapsed: [...collapsed] };
+      return {
+        ...current,
+        sort: change.value,
+        direction: change.value === "name" ? "asc" : "desc",
+      };
     }
+    case "direction":
+      return current.direction === change.value ? current : { ...current, direction: change.value };
+    case "runningFirst":
+      return current.runningFirst === change.value
+        ? current
+        : { ...current, runningFirst: change.value };
+    case "toggleHost":
+      return { ...current, collapsedHosts: toggleKey(current.collapsedHosts, change.hostId) };
+    case "toggleProject":
+      return { ...current, collapsedProjects: toggleKey(current.collapsedProjects, change.projectKey) };
+    case "setAllCollapsed":
+      return change.collapsed
+        ? {
+            ...current,
+            collapsedHosts: [...new Set(change.hostIds)],
+            collapsedProjects: [...new Set(change.projectKeys)],
+          }
+        : { ...current, collapsedHosts: [], collapsedProjects: [] };
   }
 }

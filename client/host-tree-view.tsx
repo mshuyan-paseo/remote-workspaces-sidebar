@@ -1,0 +1,899 @@
+import {
+  type PluginHostSummary,
+  type PluginSidebarViewProps,
+  type WorkspaceRef,
+  useHosts,
+  usePaseo,
+  useProject,
+  useProjects,
+  useSettings,
+  useWorkspace,
+  useWorkspaces,
+} from "@getpaseo/plugin/client";
+import { Icon, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useMemo, useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
+import {
+  type HostTreePreferences,
+  type PreferenceChange,
+  applyPreferenceChange,
+  defaultHostTreePreferences,
+  hostTreePreferences,
+} from "../shared/preferences.ts";
+import {
+  type ProjectSectionModel,
+  type WorkspaceIndicator,
+  assembleHostTree,
+  compareIndicatorSeverity,
+  compareWorkspaceSnapshots,
+  encodeProjectGroupMeta,
+  indicatorColor,
+  isVisibleWorkspace,
+  matchesProjectQuery,
+  matchesWorkspaceQuery,
+  parseSearchTerms,
+  workspaceDisplayTitle,
+} from "./tree-model.ts";
+
+type ModalAction =
+  | { kind: "menu"; ref: WorkspaceRef }
+  | { kind: "rename"; ref: WorkspaceRef; draft: string }
+  | { kind: "archive"; ref: WorkspaceRef };
+
+function WorkspaceRow({
+  reference,
+  active,
+  compact,
+  theme,
+  navigation,
+  onOpenMenu,
+}: {
+  reference: WorkspaceRef;
+  active: boolean;
+  compact: boolean;
+  theme: PluginSidebarViewProps["theme"];
+  navigation: PluginSidebarViewProps["navigation"];
+  onOpenMenu: (ref: WorkspaceRef) => void;
+}) {
+  const workspace = useWorkspace(reference);
+  if (!workspace) return null;
+
+  const title = workspaceDisplayTitle(workspace);
+  const dotColor = indicatorColor(workspace.indicator, theme.colors);
+  const diffText =
+    workspace.diffStat && (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
+      ? `+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`
+      : null;
+  const metaParts = [workspace.branch, diffText, workspace.indicatorLabel].filter(Boolean);
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        minHeight: compact ? 36 : 28,
+        paddingLeft: 12,
+        paddingRight: 6,
+        borderRadius: 6,
+        backgroundColor: active ? theme.colors.surface2 : "transparent",
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`打开工作区 ${title}`}
+        onPress={() => navigation.openWorkspace(reference)}
+        onLongPress={() => onOpenMenu(reference)}
+        style={{
+          flex: 1,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingVertical: compact ? 6 : 4,
+          minWidth: 0,
+        }}
+      >
+        <View
+          style={{
+            width: 7,
+            height: 7,
+            borderRadius: 4,
+            backgroundColor: dotColor,
+          }}
+        />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {Boolean(workspace.pinnedAt) && (
+              <Icon name="Pin" size={11} color={theme.colors.accent} />
+            )}
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                fontSize: 12,
+                lineHeight: 16,
+                fontWeight: active ? "600" : "400",
+                color: theme.colors.foreground,
+              }}
+            >
+              {title}
+            </Text>
+          </View>
+          {metaParts.length > 0 && (
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: 11,
+                lineHeight: 14,
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              {metaParts.join(" · ")}
+            </Text>
+          )}
+        </View>
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`工作区操作 ${title}`}
+        onPress={() => onOpenMenu(reference)}
+        hitSlop={6}
+        style={{
+          padding: 4,
+          borderRadius: 4,
+        }}
+      >
+        <Icon name="MoreHorizontal" size={14} color={theme.colors.foregroundMuted} />
+      </Pressable>
+    </View>
+  );
+}
+
+function ProjectSection({
+  section,
+  collapsed,
+  searching,
+  hostOnline,
+  activeWorkspaceKey,
+  compact,
+  theme,
+  navigation,
+  onToggle,
+  onOpenWorkspaceMenu,
+}: {
+  section: ProjectSectionModel;
+  collapsed: boolean;
+  searching: boolean;
+  hostOnline: boolean;
+  activeWorkspaceKey: string | null;
+  compact: boolean;
+  theme: PluginSidebarViewProps["theme"];
+  navigation: PluginSidebarViewProps["navigation"];
+  onToggle: (projectKey: string) => void;
+  onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
+}) {
+  const project = useProject(section.projectRef);
+  if (!project) return null;
+
+  const expanded = searching || !collapsed;
+  const dotColor = indicatorColor(section.indicator, theme.colors);
+
+  return (
+    <View style={{ marginBottom: 2 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          minHeight: compact ? 34 : 28,
+          paddingLeft: 8,
+          paddingRight: 6,
+          borderRadius: 6,
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`切换项目 ${project.displayName}`}
+          onPress={() => onToggle(section.projectRef.key)}
+          style={{
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingVertical: 4,
+            minWidth: 0,
+          }}
+        >
+          <Icon
+            name={expanded ? "ChevronDown" : "ChevronRight"}
+            size={12}
+            color={theme.colors.foregroundMuted}
+          />
+          <View
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: dotColor,
+            }}
+          />
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              fontSize: 12,
+              lineHeight: 16,
+              fontWeight: "600",
+              color: theme.colors.foreground,
+            }}
+          >
+            {project.displayName}
+          </Text>
+          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+            {section.workspaceRefs.length}
+          </Text>
+        </Pressable>
+        {hostOnline && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`在 ${project.displayName} 新建工作区`}
+            onPress={() => navigation.openProject(section.projectRef)}
+            hitSlop={6}
+            style={{ padding: 4, borderRadius: 4 }}
+          >
+            <Icon name="Plus" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        )}
+      </View>
+
+      {expanded && section.workspaceRefs.length > 0 && (
+        <View
+          style={{
+            marginLeft: 14,
+            paddingLeft: 6,
+            borderLeftWidth: 1,
+            borderLeftColor: theme.colors.border,
+          }}
+        >
+          {section.workspaceRefs.map((wsRef) => (
+            <WorkspaceRow
+              key={wsRef.key}
+              reference={wsRef}
+              active={activeWorkspaceKey === wsRef.key}
+              compact={compact}
+              theme={theme}
+              navigation={navigation}
+              onOpenMenu={onOpenWorkspaceMenu}
+            />
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function HostHeader({
+  host,
+  workspaceCount,
+  expanded,
+  compact,
+  theme,
+  onToggle,
+}: {
+  host: PluginHostSummary;
+  workspaceCount: number;
+  expanded: boolean;
+  compact: boolean;
+  theme: PluginSidebarViewProps["theme"];
+  onToggle: () => void;
+}) {
+  const online = host.status === "online";
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`主机 ${host.label}`}
+      onPress={onToggle}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        minHeight: compact ? 34 : 28,
+        paddingHorizontal: 8,
+        gap: 6,
+      }}
+    >
+      <Icon
+        name={expanded ? "ChevronDown" : "ChevronRight"}
+        size={12}
+        color={theme.colors.foregroundMuted}
+      />
+      <Icon
+        name="Server"
+        size={13}
+        color={online ? theme.colors.foreground : theme.colors.foregroundMuted}
+      />
+      <Text
+        numberOfLines={1}
+        style={{
+          flex: 1,
+          fontSize: 12,
+          lineHeight: 16,
+          fontWeight: "600",
+          color: online ? theme.colors.foreground : theme.colors.foregroundMuted,
+        }}
+      >
+        {host.label}
+      </Text>
+      {!online && (
+        <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>离线</Text>
+      )}
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{workspaceCount}</Text>
+    </Pressable>
+  );
+}
+
+function WorkspaceActionModal({
+  action,
+  theme,
+  onChangeAction,
+  onClose,
+}: {
+  action: ModalAction;
+  theme: PluginSidebarViewProps["theme"];
+  onChangeAction: (next: ModalAction) => void;
+  onClose: () => void;
+}) {
+  const paseo = usePaseo();
+  const toast = useToast();
+  const workspace = useWorkspace(action.ref);
+  const [busy, setBusy] = useState(false);
+
+  if (!workspace) return null;
+
+  const title = workspaceDisplayTitle(workspace);
+  const pinned = Boolean(workspace.pinnedAt);
+
+  const runAction = async (fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await fn();
+      onClose();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const modalTitle =
+    action.kind === "rename"
+      ? "重命名工作区"
+      : action.kind === "archive"
+        ? "归档工作区"
+        : title;
+
+  return (
+    <Modal
+      title={modalTitle}
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
+      <Modal.Content>
+        {action.kind === "menu" && (
+          <View style={{ gap: 6 }}>
+            <ActionItem
+              icon={pinned ? "PinOff" : "Pin"}
+              label={pinned ? "取消置顶" : "置顶工作区"}
+              color={theme.colors.foreground}
+              disabled={busy}
+              onPress={() =>
+                void runAction(async () => {
+                  await paseo.workspaces.ref(action.ref).setPinned(!pinned);
+                  toast.show(pinned ? "已取消置顶" : "已置顶", { variant: "success" });
+                })
+              }
+            />
+            <ActionItem
+              icon="Pencil"
+              label="重命名"
+              color={theme.colors.foreground}
+              disabled={busy}
+              onPress={() =>
+                onChangeAction({ kind: "rename", ref: action.ref, draft: title })
+              }
+            />
+            <ActionItem
+              icon="Copy"
+              label="复制路径"
+              color={theme.colors.foreground}
+              disabled={busy}
+              onPress={() =>
+                void runAction(async () => {
+                  await copyText(workspace.directory);
+                  toast.show("已复制工作区路径", { variant: "success" });
+                })
+              }
+            />
+            {Boolean(workspace.branch) && (
+              <ActionItem
+                icon="GitBranch"
+                label="复制分支名"
+                color={theme.colors.foreground}
+                disabled={busy}
+                onPress={() =>
+                  void runAction(async () => {
+                    await copyText(workspace.branch!);
+                    toast.show("已复制分支名", { variant: "success" });
+                  })
+                }
+              />
+            )}
+            <ActionItem
+              icon="Archive"
+              label="归档工作区"
+              color={theme.colors.statusDanger}
+              disabled={busy}
+              onPress={() => onChangeAction({ kind: "archive", ref: action.ref })}
+            />
+          </View>
+        )}
+
+        {action.kind === "rename" && (
+          <View style={{ gap: 12 }}>
+            <TextInput
+              value={action.draft}
+              onChangeText={(text) =>
+                onChangeAction({ ...action, draft: text })
+              }
+              placeholder="输入新名称（留空则恢复默认）"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              editable={!busy}
+              style={{
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                borderRadius: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                fontSize: 13,
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface1,
+              }}
+            />
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <ActionButton
+                label="取消"
+                borderColor={theme.colors.border}
+                backgroundColor="transparent"
+                textColor={theme.colors.foreground}
+                disabled={busy}
+                onPress={onClose}
+              />
+              <ActionButton
+                label={busy ? "保存中..." : "保存"}
+                borderColor={theme.colors.accent}
+                backgroundColor={theme.colors.accent}
+                textColor={theme.colors.accentForeground}
+                disabled={busy}
+                onPress={() =>
+                  void runAction(async () => {
+                    const next = action.draft.trim();
+                    await paseo.workspaces.ref(action.ref).setTitle(next || null);
+                    toast.show("名称已更新", { variant: "success" });
+                  })
+                }
+              />
+            </View>
+          </View>
+        )}
+
+        {action.kind === "archive" && (
+          <View style={{ gap: 12 }}>
+            <Text style={{ fontSize: 13, color: theme.colors.foreground }}>
+              确定要归档「{title}」吗？归档后工作区会从侧边栏隐藏。
+            </Text>
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <ActionButton
+                label="取消"
+                borderColor={theme.colors.border}
+                backgroundColor="transparent"
+                textColor={theme.colors.foreground}
+                disabled={busy}
+                onPress={onClose}
+              />
+              <ActionButton
+                label={busy ? "归档中..." : "确认归档"}
+                borderColor={theme.colors.statusDanger}
+                backgroundColor={theme.colors.statusDanger}
+                textColor={theme.colors.accentForeground}
+                disabled={busy}
+                onPress={() =>
+                  void runAction(async () => {
+                    const result = await paseo.workspaces.ref(action.ref).archive();
+                    if (result.error) throw new Error(result.error);
+                    if (!result.archivedAt) throw new Error("主机未确认工作区归档");
+                    toast.show("已归档工作区", { variant: "success" });
+                  })
+                }
+              />
+            </View>
+          </View>
+        )}
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+function ActionItem({
+  icon,
+  label,
+  color,
+  disabled,
+  onPress,
+}: {
+  icon: string;
+  label: string;
+  color: string;
+  disabled: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="menuitem"
+      accessibilityLabel={label}
+      disabled={disabled}
+      onPress={onPress}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 10,
+        minHeight: 38,
+        paddingHorizontal: 10,
+        borderRadius: 6,
+        opacity: disabled ? 0.5 : 1,
+      }}
+    >
+      <Icon name={icon} size={15} color={color} />
+      <Text style={{ fontSize: 13, color }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function ActionButton({
+  label,
+  borderColor,
+  backgroundColor,
+  textColor,
+  disabled,
+  onPress,
+}: {
+  label: string;
+  borderColor: string;
+  backgroundColor: string;
+  textColor: string;
+  disabled: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={disabled}
+      onPress={onPress}
+      style={{
+        paddingHorizontal: 14,
+        paddingVertical: 8,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor,
+        backgroundColor,
+        opacity: disabled ? 0.5 : 1,
+      }}
+    >
+      <Text style={{ fontSize: 13, fontWeight: "600", color: textColor }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+export function HostTreeSidebarView({
+  active,
+  navigation,
+  theme,
+  layout,
+}: PluginSidebarViewProps) {
+  const hosts = useHosts();
+  const settings = useSettings(hostTreePreferences);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [modalAction, setModalAction] = useState<ModalAction | null>(null);
+
+  const prefs: HostTreePreferences =
+    settings.status === "ready" ? settings.values : defaultHostTreePreferences();
+  const searchTerms = useMemo(() => parseSearchTerms(searchQuery), [searchQuery]);
+  const searching = searchTerms.length > 0;
+
+  const hostLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const host of hosts) map.set(host.serverId, host.label);
+    return map;
+  }, [hosts]);
+
+  const allProjectRefs = useProjects({ orderBy: "displayName" });
+  const matchingProjectRefs = useProjects({
+    orderBy: "displayName",
+    where: (project) =>
+      matchesProjectQuery(project, hostLabelMap.get(project.hostId) ?? project.hostId, searchTerms),
+  });
+  const workspaceGroups = useWorkspaces({
+    where: (ws) =>
+      isVisibleWorkspace(ws) &&
+      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
+    groupBy: (ws) => ({
+      key: ws.project.key,
+      title: encodeProjectGroupMeta(ws),
+    }),
+  });
+  const projectIndicatorGroups = useWorkspaces({
+    where: (ws) => isVisibleWorkspace(ws) && ws.indicator !== "done",
+    orderBy: (left, right) => compareIndicatorSeverity(left.indicator, right.indicator),
+    groupBy: (ws) => ({
+      key: ws.project.key,
+      title: ws.indicator,
+    }),
+  });
+
+  const tree = useMemo(
+    () =>
+      assembleHostTree({
+        hosts,
+        allProjectRefs,
+        matchingProjectRefs,
+        workspaceGroups,
+        projectIndicatorGroups,
+        searchTerms,
+      }),
+    [hosts, allProjectRefs, matchingProjectRefs, workspaceGroups, projectIndicatorGroups, searchTerms],
+  );
+
+  const updatePrefs = useCallback(
+    (change: PreferenceChange) => {
+      if (settings.status !== "ready") return;
+      const next = applyPreferenceChange(settings.values, change);
+      void settings.save(next, settings.revision);
+    },
+    [settings],
+  );
+
+  const collapsedHostSet = useMemo(() => new Set(prefs.collapsedHosts), [prefs.collapsedHosts]);
+  const collapsedProjectSet = useMemo(
+    () => new Set(prefs.collapsedProjects),
+    [prefs.collapsedProjects],
+  );
+
+  const allHostIds = useMemo(() => tree.map((section) => section.host.serverId), [tree]);
+  const allProjectKeys = useMemo(
+    () => tree.flatMap((section) => section.projects.map((p) => p.projectRef.key)),
+    [tree],
+  );
+  const allCollapsed =
+    allHostIds.length > 0 && allHostIds.every((id) => collapsedHostSet.has(id));
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      <View
+        style={{
+          paddingHorizontal: 10,
+          paddingTop: 8,
+          paddingBottom: 6,
+          gap: 6,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            borderRadius: 6,
+            paddingHorizontal: 8,
+            minHeight: layout.compact ? 34 : 28,
+            backgroundColor: theme.colors.surface1,
+          }}
+        >
+          <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+          <TextInput
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder="搜索主机、项目、工作区或分支"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            accessibilityLabel="搜索主机与工作区"
+            style={{
+              flex: 1,
+              fontSize: 12,
+              paddingVertical: 4,
+              color: theme.colors.foreground,
+            }}
+          />
+          {searching && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="清空搜索"
+              onPress={() => setSearchQuery("")}
+              hitSlop={6}
+            >
+              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          )}
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <ToolbarChip
+            label={
+              prefs.sort === "recent"
+                ? `最近 ${prefs.direction === "desc" ? "↓" : "↑"}`
+                : "最近"
+            }
+            active={prefs.sort === "recent"}
+            theme={theme}
+            onPress={() => updatePrefs({ type: "sort", value: "recent" })}
+          />
+          <ToolbarChip
+            label={
+              prefs.sort === "name" ? `名称 ${prefs.direction === "asc" ? "↑" : "↓"}` : "名称"
+            }
+            active={prefs.sort === "name"}
+            theme={theme}
+            onPress={() => updatePrefs({ type: "sort", value: "name" })}
+          />
+          <ToolbarChip
+            label="运行优先"
+            active={prefs.runningFirst}
+            theme={theme}
+            onPress={() => updatePrefs({ type: "runningFirst", value: !prefs.runningFirst })}
+          />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={allCollapsed ? "全部展开" : "全部折叠"}
+            onPress={() =>
+              updatePrefs({
+                type: "setAllCollapsed",
+                hostIds: allHostIds,
+                projectKeys: allProjectKeys,
+                collapsed: !allCollapsed,
+              })
+            }
+            style={{ marginLeft: "auto", padding: 4 }}
+          >
+            <Icon
+              name={allCollapsed ? "ChevronsDownUp" : "ChevronsUpDown"}
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+          </Pressable>
+        </View>
+      </View>
+
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{ paddingHorizontal: 6, paddingVertical: 6, gap: 4 }}
+      >
+        {tree.length === 0 ? (
+          <View style={{ padding: 16, alignItems: "center" }}>
+            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+              {searching ? "没有匹配的主机、项目或工作区" : "暂无连接的主机或项目"}
+            </Text>
+          </View>
+        ) : (
+          tree.map((hostSection) => {
+            const hostExpanded = searching || !collapsedHostSet.has(hostSection.host.serverId);
+            const hostOnline = hostSection.host.status === "online";
+            return (
+              <View key={hostSection.host.serverId} style={{ marginBottom: 4 }}>
+                <HostHeader
+                  host={hostSection.host}
+                  workspaceCount={hostSection.workspaceCount}
+                  expanded={hostExpanded}
+                  compact={layout.compact}
+                  theme={theme}
+                  onToggle={() =>
+                    updatePrefs({ type: "toggleHost", hostId: hostSection.host.serverId })
+                  }
+                />
+                {hostExpanded && (
+                  <View
+                    style={{
+                      marginLeft: 10,
+                      paddingLeft: 6,
+                      borderLeftWidth: 1,
+                      borderLeftColor: theme.colors.border,
+                    }}
+                  >
+                    {hostSection.projects.length === 0 ? (
+                      <Text
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 4,
+                          fontSize: 11,
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {hostOnline ? "暂无项目" : "主机离线"}
+                      </Text>
+                    ) : (
+                      hostSection.projects.map((projectSection) => (
+                        <ProjectSection
+                          key={projectSection.projectRef.key}
+                          section={projectSection}
+                          collapsed={collapsedProjectSet.has(projectSection.projectRef.key)}
+                          searching={searching}
+                          hostOnline={hostOnline}
+                          activeWorkspaceKey={active.workspace?.key ?? null}
+                          compact={layout.compact}
+                          theme={theme}
+                          navigation={navigation}
+                          onToggle={(projectKey) =>
+                            updatePrefs({ type: "toggleProject", projectKey })
+                          }
+                          onOpenWorkspaceMenu={(ref) => setModalAction({ kind: "menu", ref })}
+                        />
+                      ))
+                    )}
+                  </View>
+                )}
+              </View>
+            );
+          })
+        )}
+      </ScrollView>
+
+      {modalAction && (
+        <WorkspaceActionModal
+          action={modalAction}
+          theme={theme}
+          onChangeAction={setModalAction}
+          onClose={() => setModalAction(null)}
+        />
+      )}
+    </View>
+  );
+}
+
+function ToolbarChip({
+  label,
+  active,
+  theme,
+  onPress,
+}: {
+  label: string;
+  active: boolean;
+  theme: PluginSidebarViewProps["theme"];
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      style={{
+        paddingHorizontal: 8,
+        paddingVertical: 3,
+        borderRadius: 5,
+        borderWidth: 1,
+        borderColor: active ? theme.colors.accent : theme.colors.border,
+        backgroundColor: active ? theme.colors.surface2 : "transparent",
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 11,
+          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+          fontWeight: active ? "600" : "400",
+        }}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
