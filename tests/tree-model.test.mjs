@@ -14,6 +14,7 @@ import {
   compareWorkspaceSnapshots,
   decodeProjectGroupMeta,
   encodeProjectGroupMeta,
+  isActiveWorkspace,
   isVisibleWorkspace,
   matchesProjectQuery,
   matchesWorkspaceQuery,
@@ -84,7 +85,10 @@ function runSidebarQuery({ hosts, projects, workspaces, prefs, queryText }) {
     groupBy: (ws) => ({ key: ws.project.key, title: encodeProjectGroupMeta(ws) }),
   });
   const projectIndicatorGroups = indicatorQuery(workspaces, {
-    where: (ws) => isVisibleWorkspace(ws) && ws.indicator !== "done",
+    where: (ws) =>
+      isVisibleWorkspace(ws) &&
+      isActiveWorkspace(ws) &&
+      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, terms),
     orderBy: (a, b) => compareIndicatorSeverity(a.indicator, b.indicator),
     groupBy: (ws) => ({ key: ws.project.key, title: ws.indicator }),
   });
@@ -407,4 +411,74 @@ test("builds cross-host top pinned refs and non-pinned status sections in fixed 
     filtered.statusSections.map((s) => s.indicator),
     ["needs_input"],
   );
+});
+
+test("aggregates active counts and highest severity per project, host, and pinned section", () => {
+  const hosts = [
+    { serverId: "h1", label: "公司-pc", status: "online" },
+    { serverId: "h2", label: "家-pc", status: "offline" },
+  ];
+  const p1 = makeProject("h1", "p1", "alpha");
+  const p2 = makeProject("h1", "p2", "beta");
+  const p3 = makeProject("h2", "p3", "empty");
+
+  const workspaces = [
+    makeWorkspace("h1", p1, "ws1", { indicator: "running", pinnedAt: "2026-12-01T00:00:00Z" }),
+    makeWorkspace("h1", p1, "ws2", { indicator: "needs_input" }),
+    makeWorkspace("h1", p1, "ws3", { indicator: "done" }),
+    makeWorkspace("h1", p1, "ws-bg-active", { indicator: "running", background: true }),
+    makeWorkspace("h1", p2, "ws4", { indicator: "done", pinnedAt: "2026-12-02T00:00:00Z" }),
+    makeWorkspace("h1", p2, "ws5", { indicator: "attention" }),
+  ];
+
+  const fullTree = runSidebarQuery({
+    hosts,
+    projects: [p1, p2, p3],
+    workspaces,
+    prefs: defaultHostTreePreferences(),
+    queryText: "",
+  });
+
+  const h1 = fullTree[0];
+  assert.equal(h1.workspaceCount, 5);
+  assert.equal(h1.activeCount, 3);
+  assert.equal(h1.indicator, "needs_input");
+
+  const projAlpha = h1.projects.find((p) => p.projectRef.id === "p1");
+  const projBeta = h1.projects.find((p) => p.projectRef.id === "p2");
+  assert.equal(projAlpha.workspaceRefs.length, 3);
+  assert.equal(projAlpha.activeCount, 2);
+  assert.equal(projAlpha.indicator, "needs_input");
+  assert.equal(projBeta.workspaceRefs.length, 2);
+  assert.equal(projBeta.activeCount, 1);
+  assert.equal(projBeta.indicator, "attention");
+
+  const h2 = fullTree[1];
+  assert.equal(h2.workspaceCount, 0);
+  assert.equal(h2.activeCount, 0);
+  assert.equal(h2.indicator, "done");
+  assert.equal(h2.projects[0].activeCount, 0);
+
+  // Search narrows both workspaceCount and activeCount consistently.
+  const filteredTree = runSidebarQuery({
+    hosts,
+    projects: [p1, p2, p3],
+    workspaces,
+    prefs: defaultHostTreePreferences(),
+    queryText: "beta",
+  });
+  assert.equal(filteredTree.length, 1);
+  assert.equal(filteredTree[0].workspaceCount, 2);
+  assert.equal(filteredTree[0].activeCount, 1);
+  assert.equal(filteredTree[0].indicator, "attention");
+
+  // Pinned active group counts only active pinned workspaces.
+  const activePinnedQuery = createCollectionQuery();
+  const activePinnedGroups = activePinnedQuery(workspaces, {
+    where: (ws) => isVisibleWorkspace(ws) && Boolean(ws.pinnedAt) && isActiveWorkspace(ws),
+    orderBy: (a, b) => compareIndicatorSeverity(a.indicator, b.indicator),
+    groupBy: (ws) => ({ key: "pinned", title: ws.indicator }),
+  });
+  assert.equal(activePinnedGroups[0]?.items.length ?? 0, 1);
+  assert.equal(activePinnedGroups[0]?.title, "running");
 });

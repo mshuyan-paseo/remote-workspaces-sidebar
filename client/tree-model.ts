@@ -53,6 +53,12 @@ export function isVisibleWorkspace(
   return !ws.background && !ws.archivingAt;
 }
 
+export function isActiveWorkspace(
+  ws: Pick<PluginWorkspaceSnapshot, "indicator">,
+): boolean {
+  return ws.indicator !== "done";
+}
+
 export function matchesTerms(text: string, terms: readonly string[]): boolean {
   if (terms.length === 0) return true;
   const lower = text.toLocaleLowerCase();
@@ -177,6 +183,7 @@ export function decodeProjectGroupMeta(title: string | null): ProjectGroupSummar
 export interface ProjectSectionModel {
   projectRef: ProjectRef;
   workspaceRefs: readonly WorkspaceRef[];
+  activeCount: number;
   indicator: WorkspaceIndicator;
 }
 
@@ -184,6 +191,8 @@ export interface HostSectionModel {
   host: PluginHostSummary;
   projects: ProjectSectionModel[];
   workspaceCount: number;
+  activeCount: number;
+  indicator: WorkspaceIndicator;
 }
 
 export function assembleHostTree(input: {
@@ -199,11 +208,13 @@ export function assembleHostTree(input: {
     projectRefByKey.set(ref.key, ref);
   }
 
-  const aggregatedIndicatorByProject = new Map<string, WorkspaceIndicator>();
+  const hasIndicatorGroups = input.projectIndicatorGroups !== undefined;
+  const activeGroupByProject = new Map<string, { indicator: WorkspaceIndicator; count: number }>();
   for (const group of input.projectIndicatorGroups ?? []) {
-    if (group.title) {
-      aggregatedIndicatorByProject.set(group.key, group.title as WorkspaceIndicator);
-    }
+    activeGroupByProject.set(group.key, {
+      indicator: (group.title as WorkspaceIndicator | null) ?? "done",
+      count: group.items.length,
+    });
   }
 
   const hostSections = new Map<string, HostSectionModel>();
@@ -212,6 +223,8 @@ export function assembleHostTree(input: {
       host,
       projects: [],
       workspaceCount: 0,
+      activeCount: 0,
+      indicator: "done",
     });
   }
 
@@ -222,6 +235,8 @@ export function assembleHostTree(input: {
         host: { serverId: hostId, label: hostId, status: "online" },
         projects: [],
         workspaceCount: 0,
+        activeCount: 0,
+        indicator: "done",
       };
       hostSections.set(hostId, section);
     }
@@ -237,13 +252,22 @@ export function assembleHostTree(input: {
 
     const section = ensureHostSection(hostId);
     seenProjectKeys.add(projectRef.key);
+    const activeInfo = activeGroupByProject.get(projectRef.key);
+    const indicator = activeInfo?.indicator ?? (hasIndicatorGroups ? "done" : meta?.indicator ?? "done");
+    const activeCount = hasIndicatorGroups
+      ? Math.min(activeInfo?.count ?? 0, group.items.length)
+      : 0;
     section.projects.push({
       projectRef,
       workspaceRefs: group.items,
-      indicator:
-        aggregatedIndicatorByProject.get(projectRef.key) ?? meta?.indicator ?? "done",
+      activeCount,
+      indicator,
     });
     section.workspaceCount += group.items.length;
+    section.activeCount += activeCount;
+    if (compareIndicatorSeverity(indicator, section.indicator) < 0) {
+      section.indicator = indicator;
+    }
   }
 
   // Append projects without matching workspaces only when no search query is active
@@ -256,6 +280,7 @@ export function assembleHostTree(input: {
     section.projects.push({
       projectRef,
       workspaceRefs: [],
+      activeCount: 0,
       indicator: "done",
     });
   }

@@ -31,6 +31,7 @@ import {
   compareWorkspaceSnapshots,
   encodeProjectGroupMeta,
   indicatorColor,
+  isActiveWorkspace,
   isVisibleWorkspace,
   matchesProjectQuery,
   matchesWorkspaceQuery,
@@ -160,6 +161,35 @@ function WorkspaceRow({
   );
 }
 
+function CountBadge({
+  activeCount,
+  totalCount,
+  indicator,
+  theme,
+}: {
+  activeCount: number;
+  totalCount: number;
+  indicator: WorkspaceIndicator;
+  theme: PluginSidebarViewProps["theme"];
+}) {
+  if (activeCount <= 0) {
+    return <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{totalCount}</Text>;
+  }
+  const activeColor =
+    indicator === "done" ? theme.colors.accent : indicatorColor(indicator, theme.colors);
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center" }}>
+      <Text style={{ fontSize: 11, fontWeight: "600", color: activeColor }}>
+        {activeCount} 活跃
+      </Text>
+      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+        {" / "}
+        {totalCount}
+      </Text>
+    </View>
+  );
+}
+
 function ProjectSection({
   section,
   collapsed,
@@ -203,7 +233,7 @@ function ProjectSection({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`切换项目 ${project.displayName}`}
+          accessibilityLabel={`切换项目 ${project.displayName}${section.activeCount > 0 ? `，${section.activeCount} 活跃，共 ${section.workspaceRefs.length} 个` : `，共 ${section.workspaceRefs.length} 个`}`}
           onPress={() => onToggle(section.projectRef.key)}
           style={{
             flex: 1,
@@ -239,9 +269,12 @@ function ProjectSection({
           >
             {project.displayName}
           </Text>
-          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-            {section.workspaceRefs.length}
-          </Text>
+          <CountBadge
+            activeCount={section.activeCount}
+            totalCount={section.workspaceRefs.length}
+            indicator={section.indicator}
+            theme={theme}
+          />
         </Pressable>
         {hostOnline && (
           <Pressable
@@ -284,6 +317,8 @@ function ProjectSection({
 
 function PinnedSection({
   pinnedRefs,
+  activeCount,
+  indicator,
   collapsed,
   searching,
   hostLabelMap,
@@ -295,6 +330,8 @@ function PinnedSection({
   onOpenWorkspaceMenu,
 }: {
   pinnedRefs: readonly WorkspaceRef[];
+  activeCount: number;
+  indicator: WorkspaceIndicator;
   collapsed: boolean;
   searching: boolean;
   hostLabelMap: ReadonlyMap<string, string>;
@@ -311,7 +348,7 @@ function PinnedSection({
     <View style={{ marginBottom: 4 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="切换置顶分组"
+        accessibilityLabel={`切换置顶分组${activeCount > 0 ? `，${activeCount} 活跃，共 ${pinnedRefs.length} 个` : `，共 ${pinnedRefs.length} 个`}`}
         onPress={onToggle}
         style={{
           flexDirection: "row",
@@ -339,9 +376,12 @@ function PinnedSection({
         >
           置顶
         </Text>
-        <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-          {pinnedRefs.length}
-        </Text>
+        <CountBadge
+          activeCount={activeCount}
+          totalCount={pinnedRefs.length}
+          indicator={indicator}
+          theme={theme}
+        />
       </Pressable>
       {expanded && (
         <View
@@ -396,6 +436,7 @@ function StatusSection({
 }) {
   const expanded = searching || !collapsed;
   const dotColor = indicatorColor(section.indicator, theme.colors);
+  const activeStatus = section.indicator !== "done";
   return (
     <View style={{ marginBottom: 4 }}>
       <Pressable
@@ -435,7 +476,13 @@ function StatusSection({
         >
           {section.label}
         </Text>
-        <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+        <Text
+          style={{
+            fontSize: 11,
+            fontWeight: activeStatus ? "600" : "400",
+            color: activeStatus ? dotColor : theme.colors.foregroundMuted,
+          }}
+        >
           {section.workspaceRefs.length}
         </Text>
       </Pressable>
@@ -469,6 +516,8 @@ function StatusSection({
 function HostHeader({
   host,
   workspaceCount,
+  activeCount,
+  indicator,
   expanded,
   compact,
   theme,
@@ -476,6 +525,8 @@ function HostHeader({
 }: {
   host: PluginHostSummary;
   workspaceCount: number;
+  activeCount: number;
+  indicator: WorkspaceIndicator;
   expanded: boolean;
   compact: boolean;
   theme: PluginSidebarViewProps["theme"];
@@ -485,7 +536,7 @@ function HostHeader({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`主机 ${host.label}`}
+      accessibilityLabel={`主机 ${host.label}${activeCount > 0 ? `，${activeCount} 活跃，共 ${workspaceCount} 个` : `，共 ${workspaceCount} 个`}`}
       onPress={onToggle}
       style={{
         flexDirection: "row",
@@ -520,7 +571,12 @@ function HostHeader({
       {!online && (
         <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>离线</Text>
       )}
-      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{workspaceCount}</Text>
+      <CountBadge
+        activeCount={activeCount}
+        totalCount={workspaceCount}
+        indicator={indicator}
+        theme={theme}
+      />
     </Pressable>
   );
 }
@@ -847,13 +903,31 @@ export function HostTreeSidebarView({
     }),
   });
   const projectIndicatorGroups = useWorkspaces({
-    where: (ws) => isVisibleWorkspace(ws) && ws.indicator !== "done",
+    where: (ws) =>
+      isVisibleWorkspace(ws) &&
+      isActiveWorkspace(ws) &&
+      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
     orderBy: (left, right) => compareIndicatorSeverity(left.indicator, right.indicator),
     groupBy: (ws) => ({
       key: ws.project.key,
       title: ws.indicator,
     }),
   });
+  const activePinnedGroups = useWorkspaces({
+    where: (ws) =>
+      isVisibleWorkspace(ws) &&
+      Boolean(ws.pinnedAt) &&
+      isActiveWorkspace(ws) &&
+      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
+    orderBy: (left, right) => compareIndicatorSeverity(left.indicator, right.indicator),
+    groupBy: (ws) => ({
+      key: "pinned",
+      title: ws.indicator,
+    }),
+  });
+  const activePinnedCount = activePinnedGroups[0]?.items.length ?? 0;
+  const pinnedIndicator =
+    (activePinnedGroups[0]?.title as WorkspaceIndicator | undefined) ?? "done";
 
   const tree = useMemo(
     () =>
@@ -1029,6 +1103,8 @@ export function HostTreeSidebarView({
       >
         <PinnedSection
           pinnedRefs={pinnedRefs}
+          activeCount={activePinnedCount}
+          indicator={pinnedIndicator}
           collapsed={collapsedGroupSet.has("pinned")}
           searching={searching}
           hostLabelMap={hostLabelMap}
@@ -1086,6 +1162,8 @@ export function HostTreeSidebarView({
                 <HostHeader
                   host={hostSection.host}
                   workspaceCount={hostSection.workspaceCount}
+                  activeCount={hostSection.activeCount}
+                  indicator={hostSection.indicator}
                   expanded={hostExpanded}
                   compact={layout.compact}
                   theme={theme}
