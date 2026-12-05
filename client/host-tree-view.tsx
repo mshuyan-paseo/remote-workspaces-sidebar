@@ -180,11 +180,10 @@ function CountBadge({
   return (
     <View style={{ flexDirection: "row", alignItems: "center" }}>
       <Text style={{ fontSize: 11, fontWeight: "600", color: activeColor }}>
-        {activeCount} 活跃
+        {activeCount}
       </Text>
       <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-        {" / "}
-        {totalCount}
+        /{totalCount}
       </Text>
     </View>
   );
