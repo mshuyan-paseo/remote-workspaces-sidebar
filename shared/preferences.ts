@@ -9,9 +9,31 @@ export const hostTreePreferencesSchema = z.object({
   collapsedHosts: z.array(z.string()).default([]),
   collapsedProjects: z.array(z.string()).default([]),
   collapsedGroups: z.array(z.string()).default([]),
+  textSize: z.enum(["small", "standard", "large", "xlarge", "xxlarge"]).catch("standard").default("standard"),
 });
 
 export type HostTreePreferences = z.infer<typeof hostTreePreferencesSchema>;
+export type TextSize = HostTreePreferences["textSize"];
+
+/**
+ * Body text size per option. "standard" matches Paseo's default UI base size
+ * (14). The plugin SDK does not expose the app's font-size setting, so the
+ * sidebar keeps its own per-device choice.
+ */
+export const TEXT_SIZE_OPTIONS: readonly { value: TextSize; label: string; base: number }[] = [
+  { value: "small", label: "小（13）", base: 13 },
+  { value: "standard", label: "标准（14，与 Paseo 默认一致）", base: 14 },
+  { value: "large", label: "大（16）", base: 16 },
+  { value: "xlarge", label: "特大（18）", base: 18 },
+  { value: "xxlarge", label: "超大（20）", base: 20 },
+];
+
+/** Layout sizes in the view were designed for a 13px body; scale relative to that. */
+const DESIGN_BASE = 13;
+
+export function textScaleFor(size: TextSize): number {
+  return (TEXT_SIZE_OPTIONS.find((option) => option.value === size)?.base ?? 14) / DESIGN_BASE;
+}
 
 export const defaultHostTreePreferences = (): HostTreePreferences =>
   hostTreePreferencesSchema.parse({});
@@ -28,6 +50,7 @@ export type PreferenceChange =
   | { type: "sort"; value: HostTreePreferences["sort"] }
   | { type: "direction"; value: HostTreePreferences["direction"] }
   | { type: "runningFirst"; value: boolean }
+  | { type: "textSize"; value: TextSize }
   | { type: "toggleHost"; hostId: string }
   | { type: "toggleProject"; projectKey: string }
   | { type: "toggleGroup"; groupKey: string }
@@ -64,6 +87,8 @@ export function applyPreferenceChange(
       return current.runningFirst === change.value
         ? current
         : { ...current, runningFirst: change.value };
+    case "textSize":
+      return current.textSize === change.value ? current : { ...current, textSize: change.value };
     case "toggleHost":
       return { ...current, collapsedHosts: toggleKey(current.collapsedHosts, change.hostId) };
     case "toggleProject":

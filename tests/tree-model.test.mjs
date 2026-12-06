@@ -5,6 +5,8 @@ import {
   applyPreferenceChange,
   defaultHostTreePreferences,
   hostTreePreferencesSchema,
+  TEXT_SIZE_OPTIONS,
+  textScaleFor,
   toggleKey,
 } from "../shared/preferences.ts";
 import {
@@ -481,4 +483,19 @@ test("aggregates active counts and highest severity per project, host, and pinne
   });
   assert.equal(activePinnedGroups[0]?.items.length ?? 0, 1);
   assert.equal(activePinnedGroups[0]?.title, "running");
+});
+
+test("text size preference defaults to standard, survives legacy or invalid documents, and scales from a 13px design base", () => {
+  assert.equal(defaultHostTreePreferences().textSize, "standard");
+  assert.equal(hostTreePreferencesSchema.parse({ viewMode: "status" }).textSize, "standard");
+  assert.equal(hostTreePreferencesSchema.parse({ textSize: "huge" }).textSize, "standard");
+  assert.equal(hostTreePreferencesSchema.parse({ textSize: "huge" }).viewMode, "host");
+  assert.deepEqual(TEXT_SIZE_OPTIONS.map((option) => option.base), [13, 14, 16, 18, 20]);
+  assert.equal(textScaleFor("small"), 1);
+  assert.equal(Math.round(12 * textScaleFor("standard")), 13);
+  assert.equal(Math.round(12 * textScaleFor("xlarge")), 17);
+  const current = defaultHostTreePreferences();
+  const next = applyPreferenceChange(current, { type: "textSize", value: "large" });
+  assert.equal(next.textSize, "large");
+  assert.equal(applyPreferenceChange(next, { type: "textSize", value: "large" }), next);
 });

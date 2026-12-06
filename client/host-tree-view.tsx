@@ -12,6 +12,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useState } from "react";
+import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   type HostTreePreferences,
@@ -19,6 +20,7 @@ import {
   applyPreferenceChange,
   defaultHostTreePreferences,
   hostTreePreferences,
+  textScaleFor,
 } from "../shared/preferences.ts";
 import {
   STATUS_GROUP_LABELS,
@@ -63,6 +65,7 @@ function WorkspaceRow({
   hostLabelMap?: ReadonlyMap<string, string>;
   showStatusFallback?: boolean;
 }) {
+  const fs = useScaleSize();
   const workspace = useWorkspace(reference);
   if (!workspace) return null;
 
@@ -116,14 +119,14 @@ function WorkspaceRow({
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             {Boolean(workspace.pinnedAt) && (
-              <Icon name="Pin" size={11} color={theme.colors.accent} />
+              <Icon name="Pin" size={fs(11)} color={theme.colors.accent} />
             )}
             <Text
               numberOfLines={1}
               style={{
                 flex: 1,
-                fontSize: 12,
-                lineHeight: 16,
+                fontSize: fs(12),
+                lineHeight: fs(16),
                 fontWeight: active ? "600" : "400",
                 color: theme.colors.foreground,
               }}
@@ -135,8 +138,8 @@ function WorkspaceRow({
             <Text
               numberOfLines={1}
               style={{
-                fontSize: 11,
-                lineHeight: 14,
+                fontSize: fs(11),
+                lineHeight: fs(14),
                 color: theme.colors.foregroundMuted,
               }}
             >
@@ -155,7 +158,7 @@ function WorkspaceRow({
           borderRadius: 4,
         }}
       >
-        <Icon name="MoreHorizontal" size={14} color={theme.colors.foregroundMuted} />
+        <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
       </Pressable>
     </View>
   );
@@ -172,17 +175,18 @@ function CountBadge({
   indicator: WorkspaceIndicator;
   theme: PluginSidebarViewProps["theme"];
 }) {
+  const fs = useScaleSize();
   if (activeCount <= 0) {
-    return <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{totalCount}</Text>;
+    return <Text style={{ fontSize: fs(11), color: theme.colors.foregroundMuted }}>{totalCount}</Text>;
   }
   const activeColor =
     indicator === "done" ? theme.colors.accent : indicatorColor(indicator, theme.colors);
   return (
     <View style={{ flexDirection: "row", alignItems: "center" }}>
-      <Text style={{ fontSize: 11, fontWeight: "600", color: activeColor }}>
+      <Text style={{ fontSize: fs(11), fontWeight: "600", color: activeColor }}>
         {activeCount}
       </Text>
-      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+      <Text style={{ fontSize: fs(11), color: theme.colors.foregroundMuted }}>
         /{totalCount}
       </Text>
     </View>
@@ -212,6 +216,7 @@ function ProjectSection({
   onToggle: (projectKey: string) => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
 }) {
+  const fs = useScaleSize();
   const project = useProject(section.projectRef);
   if (!project) return null;
 
@@ -245,7 +250,7 @@ function ProjectSection({
         >
           <Icon
             name={expanded ? "ChevronDown" : "ChevronRight"}
-            size={12}
+            size={fs(12)}
             color={theme.colors.foregroundMuted}
           />
           <View
@@ -260,8 +265,8 @@ function ProjectSection({
             numberOfLines={1}
             style={{
               flex: 1,
-              fontSize: 12,
-              lineHeight: 16,
+              fontSize: fs(12),
+              lineHeight: fs(16),
               fontWeight: "600",
               color: theme.colors.foreground,
             }}
@@ -283,7 +288,7 @@ function ProjectSection({
             hitSlop={6}
             style={{ padding: 4, borderRadius: 4 }}
           >
-            <Icon name="Plus" size={13} color={theme.colors.foregroundMuted} />
+            <Icon name="Plus" size={fs(13)} color={theme.colors.foregroundMuted} />
           </Pressable>
         )}
       </View>
@@ -341,6 +346,7 @@ function PinnedSection({
   onToggle: () => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
 }) {
+  const fs = useScaleSize();
   if (pinnedRefs.length === 0) return null;
   const expanded = searching || !collapsed;
   return (
@@ -359,16 +365,16 @@ function PinnedSection({
       >
         <Icon
           name={expanded ? "ChevronDown" : "ChevronRight"}
-          size={12}
+          size={fs(12)}
           color={theme.colors.foregroundMuted}
         />
-        <Icon name="Pin" size={12} color={theme.colors.accent} />
+        <Icon name="Pin" size={fs(12)} color={theme.colors.accent} />
         <Text
           numberOfLines={1}
           style={{
             flex: 1,
-            fontSize: 12,
-            lineHeight: 16,
+            fontSize: fs(12),
+            lineHeight: fs(16),
             fontWeight: "600",
             color: theme.colors.foreground,
           }}
@@ -433,6 +439,7 @@ function StatusSection({
   onToggle: (groupKey: string) => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
 }) {
+  const fs = useScaleSize();
   const expanded = searching || !collapsed;
   const dotColor = indicatorColor(section.indicator, theme.colors);
   const activeStatus = section.indicator !== "done";
@@ -452,7 +459,7 @@ function StatusSection({
       >
         <Icon
           name={expanded ? "ChevronDown" : "ChevronRight"}
-          size={12}
+          size={fs(12)}
           color={theme.colors.foregroundMuted}
         />
         <View
@@ -467,8 +474,8 @@ function StatusSection({
           numberOfLines={1}
           style={{
             flex: 1,
-            fontSize: 12,
-            lineHeight: 16,
+            fontSize: fs(12),
+            lineHeight: fs(16),
             fontWeight: "600",
             color: theme.colors.foreground,
           }}
@@ -477,7 +484,7 @@ function StatusSection({
         </Text>
         <Text
           style={{
-            fontSize: 11,
+            fontSize: fs(11),
             fontWeight: activeStatus ? "600" : "400",
             color: activeStatus ? dotColor : theme.colors.foregroundMuted,
           }}
@@ -531,6 +538,7 @@ function HostHeader({
   theme: PluginSidebarViewProps["theme"];
   onToggle: () => void;
 }) {
+  const fs = useScaleSize();
   const online = host.status === "online";
   return (
     <Pressable
@@ -547,20 +555,20 @@ function HostHeader({
     >
       <Icon
         name={expanded ? "ChevronDown" : "ChevronRight"}
-        size={12}
+        size={fs(12)}
         color={theme.colors.foregroundMuted}
       />
       <Icon
         name="Server"
-        size={13}
+        size={fs(13)}
         color={online ? theme.colors.foreground : theme.colors.foregroundMuted}
       />
       <Text
         numberOfLines={1}
         style={{
           flex: 1,
-          fontSize: 12,
-          lineHeight: 16,
+          fontSize: fs(12),
+          lineHeight: fs(16),
           fontWeight: "600",
           color: online ? theme.colors.foreground : theme.colors.foregroundMuted,
         }}
@@ -568,7 +576,7 @@ function HostHeader({
         {host.label}
       </Text>
       {!online && (
-        <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>离线</Text>
+        <Text style={{ fontSize: fs(11), color: theme.colors.foregroundMuted }}>离线</Text>
       )}
       <CountBadge
         activeCount={activeCount}
@@ -591,6 +599,7 @@ function WorkspaceActionModal({
   onChangeAction: (next: ModalAction) => void;
   onClose: () => void;
 }) {
+  const fs = useScaleSize();
   const paseo = usePaseo();
   const toast = useToast();
   const workspace = useWorkspace(action.ref);
@@ -705,7 +714,7 @@ function WorkspaceActionModal({
                 borderRadius: 6,
                 paddingHorizontal: 10,
                 paddingVertical: 8,
-                fontSize: 13,
+                fontSize: fs(13),
                 color: theme.colors.foreground,
                 backgroundColor: theme.colors.surface1,
               }}
@@ -739,7 +748,7 @@ function WorkspaceActionModal({
 
         {action.kind === "archive" && (
           <View style={{ gap: 12 }}>
-            <Text style={{ fontSize: 13, color: theme.colors.foreground }}>
+            <Text style={{ fontSize: fs(13), color: theme.colors.foreground }}>
               确定要归档「{title}」吗？归档后工作区会从侧边栏隐藏。
             </Text>
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
@@ -787,6 +796,7 @@ function ActionItem({
   disabled: boolean;
   onPress: () => void;
 }) {
+  const fs = useScaleSize();
   return (
     <Pressable
       accessibilityRole="menuitem"
@@ -803,8 +813,8 @@ function ActionItem({
         opacity: disabled ? 0.5 : 1,
       }}
     >
-      <Icon name={icon} size={15} color={color} />
-      <Text style={{ fontSize: 13, color }}>{label}</Text>
+      <Icon name={icon} size={fs(15)} color={color} />
+      <Text style={{ fontSize: fs(13), color }}>{label}</Text>
     </Pressable>
   );
 }
@@ -824,6 +834,7 @@ function ActionButton({
   disabled: boolean;
   onPress: () => void;
 }) {
+  const fs = useScaleSize();
   return (
     <Pressable
       accessibilityRole="button"
@@ -840,7 +851,7 @@ function ActionButton({
         opacity: disabled ? 0.5 : 1,
       }}
     >
-      <Text style={{ fontSize: 13, fontWeight: "600", color: textColor }}>{label}</Text>
+      <Text style={{ fontSize: fs(13), fontWeight: "600", color: textColor }}>{label}</Text>
     </Pressable>
   );
 }
@@ -858,6 +869,8 @@ export function HostTreeSidebarView({
 
   const prefs: HostTreePreferences =
     settings.status === "ready" ? settings.values : defaultHostTreePreferences();
+  const textScale = textScaleFor(prefs.textSize);
+  const fs = makeScaleSize(textScale);
   const searchTerms = useMemo(() => parseSearchTerms(searchQuery), [searchQuery]);
   const searching = searchTerms.length > 0;
 
@@ -980,6 +993,7 @@ export function HostTreeSidebarView({
   const isEmpty = !hasMainSections && pinnedRefs.length === 0;
 
   return (
+    <TextScaleContext.Provider value={textScale}>
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View
         style={{
@@ -1004,7 +1018,7 @@ export function HostTreeSidebarView({
             backgroundColor: theme.colors.surface1,
           }}
         >
-          <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+          <Icon name="Search" size={fs(13)} color={theme.colors.foregroundMuted} />
           <TextInput
             value={searchQuery}
             onChangeText={setSearchQuery}
@@ -1013,7 +1027,7 @@ export function HostTreeSidebarView({
             accessibilityLabel="搜索主机与工作区"
             style={{
               flex: 1,
-              fontSize: 12,
+              fontSize: fs(12),
               paddingVertical: 4,
               color: theme.colors.foreground,
             }}
@@ -1025,7 +1039,7 @@ export function HostTreeSidebarView({
               onPress={() => setSearchQuery("")}
               hitSlop={6}
             >
-              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+              <Icon name="X" size={fs(13)} color={theme.colors.foregroundMuted} />
             </Pressable>
           )}
         </View>
@@ -1089,7 +1103,7 @@ export function HostTreeSidebarView({
           >
             <Icon
               name={allCollapsed ? "ChevronsDownUp" : "ChevronsUpDown"}
-              size={13}
+              size={fs(13)}
               color={theme.colors.foregroundMuted}
             />
           </Pressable>
@@ -1126,7 +1140,7 @@ export function HostTreeSidebarView({
         )}
         {isEmpty ? (
           <View style={{ padding: 16, alignItems: "center" }}>
-            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+            <Text style={{ fontSize: fs(12), color: theme.colors.foregroundMuted }}>
               {searching
                 ? isStatusView
                   ? "没有匹配的工作区"
@@ -1184,7 +1198,7 @@ export function HostTreeSidebarView({
                         style={{
                           paddingHorizontal: 10,
                           paddingVertical: 4,
-                          fontSize: 11,
+                          fontSize: fs(11),
                           color: theme.colors.foregroundMuted,
                         }}
                       >
@@ -1226,6 +1240,7 @@ export function HostTreeSidebarView({
         />
       )}
     </View>
+    </TextScaleContext.Provider>
   );
 }
 
@@ -1240,6 +1255,7 @@ function ToolbarChip({
   theme: PluginSidebarViewProps["theme"];
   onPress: () => void;
 }) {
+  const fs = useScaleSize();
   return (
     <Pressable
       accessibilityRole="button"
@@ -1256,7 +1272,7 @@ function ToolbarChip({
     >
       <Text
         style={{
-          fontSize: 11,
+          fontSize: fs(11),
           color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
           fontWeight: active ? "600" : "400",
         }}
