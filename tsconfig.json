@@ -23,6 +23,7 @@
     "index.*.tsx",
     "client/**/*.ts",
     "client/**/*.tsx",
+    "server/**/*.ts",
     "shared/**/*.ts"
   ]
 }

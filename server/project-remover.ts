@@ -1,0 +1,518 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+const LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+interface DaemonPidInfo {
+  listen: string;
+  serverId?: string;
+}
+
+interface RemoveProjectOptions {
+  serverId: string;
+  projectId: string;
+  paseoHome?: string;
+  timeoutMs?: number;
+}
+
+interface EnvelopeMessage {
+  type?: unknown;
+  message?: {
+    type?: unknown;
+    payload?: Record<string, unknown>;
+  };
+  reason?: unknown;
+}
+
+/** Expands `~` and resolves the active Paseo home directory. */
+export function resolvePaseoHome(env: Record<string, string | undefined> = process.env): string {
+  const configured = env.PASEO_HOME?.trim();
+  if (!configured) return join(homedir(), ".paseo");
+  if (configured === "~") return homedir();
+  if (configured.startsWith("~/") || configured.startsWith("~\\")) {
+    return resolve(join(homedir(), configured.slice(2)));
+  }
+  return resolve(configured);
+}
+
+/** Validates a local-credential token so malformed values fail cleanly. */
+export function parseLocalCredential(raw: string): string | null {
+  const trimmed = raw.trim();
+  return LOCAL_CREDENTIAL_PATTERN.test(trimmed) ? trimmed : null;
+}
+
+/** Converts Paseo's `listen` string into a WebSocket URL for the local daemon. */
+export function resolveListenWsUrl(listen: string): string {
+  const trimmed = listen.trim();
+  if (!trimmed) {
+    throw new Error("本机 Paseo daemon 监听地址为空");
+  }
+  if (
+    trimmed.startsWith("unix://") ||
+    trimmed.startsWith("pipe://") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\\\.\\pipe\\")
+  ) {
+    throw new Error("当前主机使用本地管道或 Unix Socket 监听，暂不支持通过该通道移除项目");
+  }
+
+  let candidate = trimmed;
+  if (candidate.startsWith("tcp://")) {
+    candidate = `ws://${candidate.slice("tcp://".length)}`;
+  } else if (!candidate.startsWith("ws://") && !candidate.startsWith("wss://")) {
+    candidate = `ws://${candidate}`;
+  }
+
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    throw new Error(`不支持的 daemon 监听协议：${parsed.protocol}`);
+  }
+  if (!parsed.pathname || parsed.pathname === "/") {
+    parsed.pathname = "/ws";
+  }
+  return parsed.toString();
+}
+
+/** Formats daemon/transport errors cleanly while redacting any sensitive tokens. */
+export function formatRemovalError(
+  error: unknown,
+  targetServerId: string,
+  sensitiveTokens: readonly string[] = [],
+): string {
+  let message = error instanceof Error ? error.message : String(error);
+  for (const token of sensitiveTokens) {
+    if (token) {
+      message = message.replaceAll(token, "[REDACTED]");
+    }
+  }
+  message = message.replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"');
+  if (!message.trim()) {
+    return `移除目标主机 ${targetServerId} 上的项目失败`;
+  }
+  return message;
+}
+
+async function readDaemonPid(paseoHome: string): Promise<DaemonPidInfo> {
+  const pidPath = join(paseoHome, "paseo.pid");
+  const raw = await readFile(pidPath, "utf8");
+  const parsed = JSON.parse(raw) as Partial<DaemonPidInfo>;
+  if (!parsed || typeof parsed.listen !== "string" || !parsed.listen.trim()) {
+    throw new Error("未检测到运行中的 Paseo daemon 监听地址（paseo.pid 缺失或无效）");
+  }
+  return {
+    listen: parsed.listen,
+    ...(typeof parsed.serverId === "string" ? { serverId: parsed.serverId } : {}),
+  };
+}
+
+async function readLocalCredential(paseoHome: string): Promise<string> {
+  const credPath = join(paseoHome, "local-credential");
+  const raw = await readFile(credPath, "utf8");
+  const token = parseLocalCredential(raw);
+  if (!token) {
+    throw new Error("本机 Paseo local-credential 凭据格式无效");
+  }
+  return token;
+}
+
+function parseEnvelope(raw: unknown): EnvelopeMessage | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as EnvelopeMessage) : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractPayloadString(payload: Record<string, unknown> | undefined, key: string): string | null {
+  const value = payload?.[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function extractRemovedWorkspaceIds(payload: Record<string, unknown> | undefined): string[] {
+  const raw = payload?.removedWorkspaceIds;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string");
+}
+
+function createMessageReader(ws: WebSocket, timeoutMs: number) {
+  const queue: EnvelopeMessage[] = [];
+  const waiters: Array<{
+    predicate: (msg: EnvelopeMessage) => boolean;
+    resolve: (msg: EnvelopeMessage) => void;
+    reject: (err: Error) => void;
+  }> = [];
+  let terminalError: Error | null = null;
+  let closed = false;
+
+  const failAll = (err: Error) => {
+    if (terminalError) return;
+    terminalError = err;
+    while (waiters.length > 0) {
+      const waiter = waiters.shift()!;
+      waiter.reject(err);
+    }
+  };
+
+  ws.addEventListener("message", (event) => {
+    const msg = parseEnvelope(event.data);
+    if (!msg) return;
+    for (let index = 0; index < waiters.length; index += 1) {
+      const waiter = waiters[index]!;
+      if (waiter.predicate(msg)) {
+        waiters.splice(index, 1);
+        waiter.resolve(msg);
+        return;
+      }
+    }
+    queue.push(msg);
+  });
+
+  ws.addEventListener("error", () => {
+    failAll(new Error("与 Paseo daemon 的连接发生错误"));
+  });
+
+  ws.addEventListener("close", (event) => {
+    closed = true;
+    const closeReason = event.reason ? `（${event.reason}）` : "";
+    failAll(new Error(`Paseo daemon 连接已关闭${closeReason}`));
+  });
+
+  const waitForOpen = () =>
+    new Promise<void>((resolveOpen, rejectOpen) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        resolveOpen();
+        return;
+      }
+      if (terminalError || closed) {
+        rejectOpen(terminalError ?? new Error("Paseo daemon 连接已关闭"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        cleanup();
+        rejectOpen(new Error("连接本机 Paseo daemon 超时"));
+      }, timeoutMs);
+      const onOpen = () => {
+        cleanup();
+        resolveOpen();
+      };
+      const onError = () => {
+        cleanup();
+        rejectOpen(new Error("无法连接到本机 Paseo daemon"));
+      };
+      const onClose = () => {
+        cleanup();
+        rejectOpen(new Error("连接到本机 Paseo daemon 时连接被关闭"));
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        ws.removeEventListener("open", onOpen);
+        ws.removeEventListener("error", onError);
+        ws.removeEventListener("close", onClose);
+      };
+      ws.addEventListener("open", onOpen);
+      ws.addEventListener("error", onError);
+      ws.addEventListener("close", onClose);
+    });
+
+  const nextMatching = (predicate: (msg: EnvelopeMessage) => boolean, timeoutLabel: string) =>
+    new Promise<EnvelopeMessage>((resolveMsg, rejectMsg) => {
+      for (let index = 0; index < queue.length; index += 1) {
+        const queued = queue[index]!;
+        if (predicate(queued)) {
+          queue.splice(index, 1);
+          resolveMsg(queued);
+          return;
+        }
+      }
+      if (terminalError || closed) {
+        rejectMsg(terminalError ?? new Error("Paseo daemon 连接已关闭"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry);
+        if (idx !== -1) waiters.splice(idx, 1);
+        rejectMsg(new Error(timeoutLabel));
+      }, timeoutMs);
+      const entry = {
+        predicate,
+        resolve: (msg: EnvelopeMessage) => {
+          clearTimeout(timer);
+          resolveMsg(msg);
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          rejectMsg(err);
+        },
+      };
+      waiters.push(entry);
+    });
+
+  return { waitForOpen, nextMatching };
+}
+
+function sendJson(ws: WebSocket, payload: unknown): void {
+  ws.send(JSON.stringify(payload));
+}
+
+function isHelloRejection(msg: EnvelopeMessage): boolean {
+  return msg.type === "hello.rejected";
+}
+
+function isServerInfoSession(msg: EnvelopeMessage): boolean {
+  return (
+    msg.type === "session" &&
+    msg.message?.type === "status" &&
+    msg.message?.payload?.status === "server_info"
+  );
+}
+
+/**
+ * Removes a project (and archives its Paseo workspaces without modifying files on disk)
+ * either directly on the local daemon or by routing through Paseo's `hosts.route` protocol.
+ */
+export async function removeProjectOnHost({
+  serverId,
+  projectId,
+  paseoHome,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+}: RemoveProjectOptions): Promise<{ removedWorkspaceIds: string[] }> {
+  const targetServerId = serverId.trim();
+  const targetProjectId = projectId.trim();
+  if (!targetServerId || !targetProjectId) {
+    throw new Error("缺少目标主机 ID 或项目 ID");
+  }
+
+  const home = paseoHome ? resolvePaseoHome({ PASEO_HOME: paseoHome }) : resolvePaseoHome();
+  let token = "";
+  let ws: WebSocket | null = null;
+  let openedRouteId: string | null = null;
+
+  try {
+    const [pidInfo, credToken] = await Promise.all([
+      readDaemonPid(home),
+      readLocalCredential(home),
+    ]);
+    token = credToken;
+    const wsUrl = resolveListenWsUrl(pidInfo.listen);
+
+    if (typeof globalThis.WebSocket !== "function") {
+      throw new Error("当前插件运行时不支持 WebSocket");
+    }
+
+    ws = new globalThis.WebSocket(wsUrl);
+    const reader = createMessageReader(ws, timeoutMs);
+    await reader.waitForOpen();
+
+    sendJson(ws, {
+      type: "hello",
+      clientId: `rws_${randomUUID().replace(/-/g, "")}`,
+      clientType: "cli",
+      protocolVersion: 1,
+      auth: { kind: "localCredential", token },
+      capabilities: {},
+    });
+
+    const outerHandshake = await reader.nextMatching(
+      (msg) => isHelloRejection(msg) || isServerInfoSession(msg),
+      "等待本机 Paseo daemon 握手超时",
+    );
+    if (isHelloRejection(outerHandshake)) {
+      const reason = typeof outerHandshake.reason === "string" ? outerHandshake.reason : "auth_rejected";
+      throw new Error(`本机 Paseo daemon 拒绝连接：${reason}`);
+    }
+
+    const localServerId =
+      extractPayloadString(outerHandshake.message?.payload, "serverId") ?? pidInfo.serverId ?? "";
+    if (!localServerId) {
+      throw new Error("无法识别当前 Paseo daemon 的 serverId");
+    }
+
+    if (targetServerId === localServerId) {
+      const requestId = randomUUID();
+      sendJson(ws, {
+        type: "session",
+        message: {
+          type: "project.remove.request",
+          requestId,
+          projectId: targetProjectId,
+        },
+      });
+
+      const response = await reader.nextMatching(
+        (msg) =>
+          msg.type === "session" &&
+          msg.message?.payload?.requestId === requestId &&
+          (msg.message?.type === "project.remove.response" || msg.message?.type === "error"),
+        "等待本机移除项目响应超时",
+      );
+
+      const payload = response.message?.payload;
+      if (response.message?.type === "error") {
+        throw new Error(extractPayloadString(payload, "message") ?? "本机移除项目失败");
+      }
+      if (payload?.accepted !== true) {
+        throw new Error(extractPayloadString(payload, "error") ?? "本机拒绝移除该项目");
+      }
+      return { removedWorkspaceIds: extractRemovedWorkspaceIds(payload) };
+    }
+
+    const openReqId = randomUUID();
+    const scopeId = randomUUID();
+    sendJson(ws, {
+      type: "session",
+      message: {
+        type: "hosts.route.open.request",
+        requestId: openReqId,
+        serverId: targetServerId,
+        scopeId,
+      },
+    });
+
+    const openResp = await reader.nextMatching(
+      (msg) =>
+        msg.type === "session" &&
+        msg.message?.payload?.requestId === openReqId &&
+        (msg.message?.type === "hosts.route.open.response" || msg.message?.type === "error"),
+      `连接目标主机 ${targetServerId} 超时`,
+    );
+
+    const openPayload = openResp.message?.payload;
+    if (openResp.message?.type === "error") {
+      throw new Error(
+        extractPayloadString(openPayload, "message") ??
+          `无法路由到目标主机 ${targetServerId}（请确认该主机已配对且在线）`,
+      );
+    }
+
+    const routeId = extractPayloadString(openPayload, "routeId");
+    if (!routeId) {
+      throw new Error(
+        extractPayloadString(openPayload, "error") ??
+          `目标主机 ${targetServerId} 路由建立失败`,
+      );
+    }
+    openedRouteId = routeId;
+
+    const sendInner = (payload: unknown) => {
+      sendJson(ws!, {
+        type: "session",
+        message: {
+          type: "hosts.route.frame.request",
+          routeId,
+          data: JSON.stringify(payload),
+          binary: false,
+        },
+      });
+    };
+
+    const waitInner = async (
+      predicate: (inner: EnvelopeMessage) => boolean,
+      timeoutLabel: string,
+    ): Promise<EnvelopeMessage> => {
+      while (true) {
+        const frame = await reader.nextMatching((msg) => {
+          if (msg.type !== "session") return false;
+          const m = msg.message;
+          if (!m) return false;
+          if (
+            m.type === "hosts.route.closed" &&
+            (extractPayloadString(m.payload, "subscriptionId") === routeId ||
+              extractPayloadString(m.payload, "routeId") === routeId)
+          ) {
+            return true;
+          }
+          return (
+            m.type === "hosts.route.frame" &&
+            extractPayloadString(m.payload, "subscriptionId") === routeId &&
+            typeof m.payload?.data === "string"
+          );
+        }, timeoutLabel);
+
+        if (frame.message?.type === "hosts.route.closed") {
+          throw new Error(
+            extractPayloadString(frame.message.payload, "message") ??
+              `到目标主机 ${targetServerId} 的路由已断开`,
+          );
+        }
+
+        const inner = parseEnvelope(frame.message?.payload?.data);
+        if (inner && predicate(inner)) {
+          return inner;
+        }
+      }
+    };
+
+    sendInner({
+      type: "hello",
+      clientId: `rws_r_${randomUUID().replace(/-/g, "")}`,
+      clientType: "cli",
+      protocolVersion: 1,
+      capabilities: {},
+    });
+
+    const innerHandshake = await waitInner(
+      (inner) => isHelloRejection(inner) || isServerInfoSession(inner),
+      `等待目标主机 ${targetServerId} 握手超时`,
+    );
+    if (isHelloRejection(innerHandshake)) {
+      const reason = typeof innerHandshake.reason === "string" ? innerHandshake.reason : "rejected";
+      throw new Error(`目标主机 ${targetServerId} 拒绝连接：${reason}`);
+    }
+
+    const removeReqId = randomUUID();
+    sendInner({
+      type: "session",
+      message: {
+        type: "project.remove.request",
+        requestId: removeReqId,
+        projectId: targetProjectId,
+      },
+    });
+
+    const removeResp = await waitInner(
+      (inner) =>
+        inner.type === "session" &&
+        inner.message?.payload?.requestId === removeReqId &&
+        (inner.message?.type === "project.remove.response" || inner.message?.type === "error"),
+      `等待目标主机 ${targetServerId} 移除项目响应超时`,
+    );
+
+    const removePayload = removeResp.message?.payload;
+    if (removeResp.message?.type === "error") {
+      throw new Error(
+        extractPayloadString(removePayload, "message") ?? `目标主机 ${targetServerId} 移除项目失败`,
+      );
+    }
+    if (removePayload?.accepted !== true) {
+      throw new Error(
+        extractPayloadString(removePayload, "error") ?? `目标主机 ${targetServerId} 拒绝移除该项目`,
+      );
+    }
+    return { removedWorkspaceIds: extractRemovedWorkspaceIds(removePayload) };
+  } catch (error) {
+    throw new Error(formatRemovalError(error, targetServerId, token ? [token] : []));
+  } finally {
+    if (ws && ws.readyState === WebSocket.OPEN && openedRouteId) {
+      try {
+        sendJson(ws, {
+          type: "session",
+          message: { type: "hosts.route.close.request", routeId: openedRouteId },
+        });
+      } catch {
+        // Best-effort cleanup before socket close.
+      }
+    }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors during teardown.
+      }
+    }
+  }
+}

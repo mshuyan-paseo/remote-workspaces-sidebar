@@ -1,0 +1,62 @@
+export interface AnchorRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PopoverPositionInput {
+  anchor: AnchorRect;
+  menuWidth: number;
+  menuHeight: number;
+  windowWidth: number;
+  windowHeight: number;
+  margin?: number;
+  gap?: number;
+}
+
+export interface PopoverPositionResult {
+  left: number;
+  top: number;
+  placement: "below" | "above";
+}
+
+function clamp(value: number, min: number, max: number): number {
+  if (max <= min) return min;
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Computes screen coordinates for a compact menu anchored to a trigger rectangle.
+ * Aligns the menu's right edge with the trigger by default, keeps it inside the
+ * viewport margin, and flips above the trigger when bottom space is insufficient.
+ */
+export function computePopoverPosition({
+  anchor,
+  menuWidth,
+  menuHeight,
+  windowWidth,
+  windowHeight,
+  margin = 8,
+  gap = 4,
+}: PopoverPositionInput): PopoverPositionResult {
+  const maxLeft = Math.max(margin, windowWidth - menuWidth - margin);
+  const preferredLeft = anchor.x + anchor.width - menuWidth;
+  const left = Math.round(clamp(preferredLeft, margin, maxLeft));
+
+  const belowTop = anchor.y + anchor.height + gap;
+  const spaceBelow = windowHeight - margin - (anchor.y + anchor.height);
+  const spaceAbove = anchor.y - margin;
+  const maxTop = Math.max(margin, windowHeight - menuHeight - margin);
+
+  if (belowTop + menuHeight <= windowHeight - margin) {
+    return { left, top: Math.round(clamp(belowTop, margin, maxTop)), placement: "below" };
+  }
+
+  if (spaceAbove > spaceBelow) {
+    const aboveTop = anchor.y - gap - menuHeight;
+    return { left, top: Math.round(clamp(aboveTop, margin, maxTop)), placement: "above" };
+  }
+
+  return { left, top: Math.round(clamp(belowTop, margin, maxTop)), placement: "below" };
+}

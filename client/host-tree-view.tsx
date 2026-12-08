@@ -1,19 +1,36 @@
 import {
   type PluginHostSummary,
   type PluginSidebarViewProps,
+  type ProjectRef,
   type WorkspaceRef,
   useHosts,
   usePaseo,
   useProject,
   useProjects,
+  useRpc,
   useSettings,
   useWorkspace,
   useWorkspaces,
 } from "@getpaseo/plugin/client";
-import { Icon, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useState } from "react";
+import { Icon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
+import {
+  ActivityIndicator,
+  type GestureResponderEvent,
+  Pressable,
+  ScrollView,
+  Text,
+  View,
+} from "react-native";
+import { removeProjectRpc } from "../shared/contracts.ts";
+import {
+  type AnchorRect,
+  AnchorCompactButton,
+  AnchorMenu,
+  AnchorMenuDivider,
+  AnchorMenuItem,
+} from "./anchor-menu.tsx";
 import {
   type HostTreePreferences,
   type PreferenceChange,
@@ -43,10 +60,54 @@ import {
   workspaceDisplayTitle,
 } from "./tree-model.ts";
 
-type ModalAction =
-  | { kind: "menu"; ref: WorkspaceRef }
-  | { kind: "rename"; ref: WorkspaceRef; draft: string }
-  | { kind: "archive"; ref: WorkspaceRef };
+type MenuAction =
+  | { target: "workspace"; kind: "menu"; ref: WorkspaceRef; anchor: AnchorRect }
+  | { target: "workspace"; kind: "rename"; ref: WorkspaceRef; draft: string; anchor: AnchorRect }
+  | { target: "workspace"; kind: "archive"; ref: WorkspaceRef; anchor: AnchorRect }
+  | {
+      target: "project";
+      kind: "menu";
+      ref: ProjectRef;
+      workspaceCount: number;
+      hostOnline: boolean;
+      anchor: AnchorRect;
+    }
+  | {
+      target: "project";
+      kind: "remove";
+      ref: ProjectRef;
+      workspaceCount: number;
+      hostOnline: boolean;
+      anchor: AnchorRect;
+      errorMessage?: string;
+    };
+
+function measureTriggerAnchor(
+  triggerView: View | null,
+  event: GestureResponderEvent | undefined,
+  onMeasured: (anchor: AnchorRect) => void,
+): void {
+  const pageX = event?.nativeEvent?.pageX;
+  const pageY = event?.nativeEvent?.pageY;
+  const fallback = (): AnchorRect => ({
+    x: Math.max(8, (typeof pageX === "number" ? pageX : 220) - 12),
+    y: Math.max(8, (typeof pageY === "number" ? pageY : 120) - 12),
+    width: 24,
+    height: 24,
+  });
+
+  if (triggerView && typeof triggerView.measureInWindow === "function") {
+    triggerView.measureInWindow((x, y, width, height) => {
+      if (width > 0 && height > 0) {
+        onMeasured({ x, y, width, height });
+      } else {
+        onMeasured(fallback());
+      }
+    });
+    return;
+  }
+  onMeasured(fallback());
+}
 
 function StatusGlyph({
   indicator,
@@ -200,12 +261,13 @@ function WorkspaceRow({
   compact: boolean;
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
-  onOpenMenu: (ref: WorkspaceRef) => void;
+  onOpenMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
   hostLabelMap?: ReadonlyMap<string, string>;
   showStatusFallback?: boolean;
   hideRedundantBadge?: boolean;
 }) {
   const fs = useScaleSize();
+  const menuTriggerRef = useRef<View>(null);
   const workspace = useWorkspace(reference);
   if (!workspace) return null;
 
@@ -242,7 +304,11 @@ function WorkspaceRow({
         accessibilityRole="button"
         accessibilityLabel={`打开工作区 ${title}，${badgeLabel ?? metaStatusLabel ?? visual.label}`}
         onPress={() => navigation.openWorkspace(reference)}
-        onLongPress={() => onOpenMenu(reference)}
+        onLongPress={(event) =>
+          measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
+            onOpenMenu(reference, anchor),
+          )
+        }
         style={{
           flex: 1,
           flexDirection: "row",
@@ -286,18 +352,24 @@ function WorkspaceRow({
         </View>
         {badgeLabel && <StatusBadge label={badgeLabel} visual={visual} />}
       </Pressable>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`工作区操作 ${title}`}
-        onPress={() => onOpenMenu(reference)}
-        hitSlop={6}
-        style={{
-          padding: 4,
-          borderRadius: 4,
-        }}
-      >
-        <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
-      </Pressable>
+      <View ref={menuTriggerRef} collapsable={false}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`工作区操作 ${title}`}
+          onPress={(event) =>
+            measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
+              onOpenMenu(reference, anchor),
+            )
+          }
+          hitSlop={6}
+          style={{
+            padding: 4,
+            borderRadius: 4,
+          }}
+        >
+          <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -342,6 +414,7 @@ function ProjectSection({
   navigation,
   onToggle,
   onOpenWorkspaceMenu,
+  onOpenProjectMenu,
 }: {
   section: ProjectSectionModel;
   collapsed: boolean;
@@ -352,9 +425,16 @@ function ProjectSection({
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   onToggle: (projectKey: string) => void;
-  onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
+  onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
+  onOpenProjectMenu: (
+    ref: ProjectRef,
+    workspaceCount: number,
+    hostOnline: boolean,
+    anchor: AnchorRect,
+  ) => void;
 }) {
   const fs = useScaleSize();
+  const menuTriggerRef = useRef<View>(null);
   const project = useProject(section.projectRef);
   if (!project) return null;
 
@@ -421,6 +501,26 @@ function ProjectSection({
             <Icon name="Plus" size={fs(13)} color={theme.colors.foregroundMuted} />
           </Pressable>
         )}
+        <View ref={menuTriggerRef} collapsable={false}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`项目操作 ${project.displayName}`}
+            onPress={(event) =>
+              measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
+                onOpenProjectMenu(
+                  section.projectRef,
+                  section.workspaceRefs.length,
+                  hostOnline,
+                  anchor,
+                ),
+              )
+            }
+            hitSlop={6}
+            style={{ padding: 4, borderRadius: 4 }}
+          >
+            <Icon name="MoreHorizontal" size={fs(13)} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        </View>
       </View>
 
       {expanded && section.workspaceRefs.length > 0 && (
@@ -474,7 +574,7 @@ function PinnedSection({
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   onToggle: () => void;
-  onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
+  onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
 }) {
   const fs = useScaleSize();
   if (pinnedRefs.length === 0) return null;
@@ -567,7 +667,7 @@ function StatusSection({
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   onToggle: (groupKey: string) => void;
-  onOpenWorkspaceMenu: (ref: WorkspaceRef) => void;
+  onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
 }) {
   const fs = useScaleSize();
   const expanded = searching || !collapsed;
@@ -712,15 +812,46 @@ function HostHeader({
   );
 }
 
-function WorkspaceActionModal({
+function AnchoredActionMenu({
   action,
   theme,
   onChangeAction,
   onClose,
 }: {
-  action: ModalAction;
+  action: MenuAction;
   theme: PluginSidebarViewProps["theme"];
-  onChangeAction: (next: ModalAction) => void;
+  onChangeAction: (next: MenuAction) => void;
+  onClose: () => void;
+}) {
+  if (action.target === "project") {
+    return (
+      <ProjectPopoverMenu
+        action={action}
+        theme={theme}
+        onChangeAction={onChangeAction}
+        onClose={onClose}
+      />
+    );
+  }
+  return (
+    <WorkspacePopoverMenu
+      action={action}
+      theme={theme}
+      onChangeAction={onChangeAction}
+      onClose={onClose}
+    />
+  );
+}
+
+function WorkspacePopoverMenu({
+  action,
+  theme,
+  onChangeAction,
+  onClose,
+}: {
+  action: Extract<MenuAction, { target: "workspace" }>;
+  theme: PluginSidebarViewProps["theme"];
+  onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
 }) {
   const fs = useScaleSize();
@@ -747,236 +878,356 @@ function WorkspaceActionModal({
     }
   };
 
-  const modalTitle =
+  const width = action.kind === "rename" ? 244 : action.kind === "archive" ? 232 : 184;
+  const estimatedHeight =
     action.kind === "rename"
-      ? "重命名工作区"
+      ? 128
       : action.kind === "archive"
-        ? "归档工作区"
-        : title;
+        ? 124
+        : workspace.branch
+          ? 186
+          : 150;
 
   return (
-    <Modal
-      title={modalTitle}
-      open
-      onOpenChange={(open) => {
-        if (!open && !busy) onClose();
-      }}
+    <AnchorMenu
+      anchor={action.anchor}
+      width={width}
+      estimatedHeight={estimatedHeight}
+      busy={busy}
+      theme={theme}
+      onClose={onClose}
     >
-      <Modal.Content>
-        {action.kind === "menu" && (
-          <View style={{ gap: 6 }}>
-            <ActionItem
-              icon={pinned ? "PinOff" : "Pin"}
-              label={pinned ? "取消置顶" : "置顶工作区"}
+      {action.kind === "menu" && (
+        <View>
+          <AnchorMenuItem
+            icon={pinned ? "PinOff" : "Pin"}
+            label={pinned ? "取消置顶" : "置顶工作区"}
+            color={theme.colors.foreground}
+            theme={theme}
+            disabled={busy}
+            onPress={() =>
+              void runAction(async () => {
+                await paseo.workspaces.ref(action.ref).setPinned(!pinned);
+                toast.show(pinned ? "已取消置顶" : "已置顶", { variant: "success" });
+              })
+            }
+          />
+          <AnchorMenuItem
+            icon="Pencil"
+            label="重命名"
+            color={theme.colors.foreground}
+            theme={theme}
+            disabled={busy}
+            onPress={() =>
+              onChangeAction({
+                target: "workspace",
+                kind: "rename",
+                ref: action.ref,
+                draft: title,
+                anchor: action.anchor,
+              })
+            }
+          />
+          <AnchorMenuItem
+            icon="Copy"
+            label="复制路径"
+            color={theme.colors.foreground}
+            theme={theme}
+            disabled={busy}
+            onPress={() =>
+              void runAction(async () => {
+                await copyText(workspace.directory);
+                toast.show("已复制工作区路径", { variant: "success" });
+              })
+            }
+          />
+          {Boolean(workspace.branch) && (
+            <AnchorMenuItem
+              icon="GitBranch"
+              label="复制分支名"
               color={theme.colors.foreground}
+              theme={theme}
               disabled={busy}
               onPress={() =>
                 void runAction(async () => {
-                  await paseo.workspaces.ref(action.ref).setPinned(!pinned);
-                  toast.show(pinned ? "已取消置顶" : "已置顶", { variant: "success" });
+                  await copyText(workspace.branch!);
+                  toast.show("已复制分支名", { variant: "success" });
                 })
               }
             />
-            <ActionItem
-              icon="Pencil"
-              label="重命名"
-              color={theme.colors.foreground}
+          )}
+          <AnchorMenuDivider theme={theme} />
+          <AnchorMenuItem
+            icon="Archive"
+            label="归档工作区"
+            color={theme.colors.statusDanger}
+            theme={theme}
+            disabled={busy}
+            onPress={() =>
+              onChangeAction({
+                target: "workspace",
+                kind: "archive",
+                ref: action.ref,
+                anchor: action.anchor,
+              })
+            }
+          />
+        </View>
+      )}
+
+      {action.kind === "rename" && (
+        <View style={{ padding: 6, gap: 8 }}>
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
+          >
+            重命名工作区
+          </Text>
+          <TextInput
+            value={action.draft}
+            onChangeText={(text) => onChangeAction({ ...action, draft: text })}
+            placeholder="输入新名称（留空则恢复默认）"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            editable={!busy}
+            style={{
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              borderRadius: 6,
+              paddingHorizontal: 8,
+              paddingVertical: 6,
+              fontSize: fs(12),
+              color: theme.colors.foreground,
+              backgroundColor: theme.colors.surface1,
+            }}
+          />
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
+            <AnchorCompactButton
+              label="取消"
+              borderColor={theme.colors.border}
+              backgroundColor="transparent"
+              textColor={theme.colors.foreground}
               disabled={busy}
-              onPress={() =>
-                onChangeAction({ kind: "rename", ref: action.ref, draft: title })
-              }
+              onPress={onClose}
             />
-            <ActionItem
-              icon="Copy"
-              label="复制路径"
-              color={theme.colors.foreground}
+            <AnchorCompactButton
+              label={busy ? "保存中..." : "保存"}
+              borderColor={theme.colors.accent}
+              backgroundColor={theme.colors.accent}
+              textColor={theme.colors.accentForeground}
               disabled={busy}
               onPress={() =>
                 void runAction(async () => {
-                  await copyText(workspace.directory);
-                  toast.show("已复制工作区路径", { variant: "success" });
+                  const next = action.draft.trim();
+                  await paseo.workspaces.ref(action.ref).setTitle(next || null);
+                  toast.show("名称已更新", { variant: "success" });
                 })
               }
             />
-            {Boolean(workspace.branch) && (
-              <ActionItem
-                icon="GitBranch"
-                label="复制分支名"
+          </View>
+        </View>
+      )}
+
+      {action.kind === "archive" && (
+        <View style={{ padding: 6, gap: 8 }}>
+          <Text
+            numberOfLines={2}
+            style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
+          >
+            归档「{title}」？
+          </Text>
+          <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
+            归档后从侧边栏隐藏，不删除磁盘文件夹。
+          </Text>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
+            <AnchorCompactButton
+              label="取消"
+              borderColor={theme.colors.border}
+              backgroundColor="transparent"
+              textColor={theme.colors.foreground}
+              disabled={busy}
+              onPress={onClose}
+            />
+            <AnchorCompactButton
+              label={busy ? "归档中..." : "确认归档"}
+              borderColor={theme.colors.statusDanger}
+              backgroundColor={theme.colors.statusDanger}
+              textColor={theme.colors.accentForeground}
+              disabled={busy}
+              onPress={() =>
+                void runAction(async () => {
+                  const result = await paseo.workspaces.ref(action.ref).archive();
+                  if (result.error) throw new Error(result.error);
+                  if (!result.archivedAt) throw new Error("主机未确认工作区归档");
+                  toast.show("已归档工作区", { variant: "success" });
+                })
+              }
+            />
+          </View>
+        </View>
+      )}
+    </AnchorMenu>
+  );
+}
+
+function ProjectPopoverMenu({
+  action,
+  theme,
+  onChangeAction,
+  onClose,
+}: {
+  action: Extract<MenuAction, { target: "project" }>;
+  theme: PluginSidebarViewProps["theme"];
+  onChangeAction: (next: MenuAction) => void;
+  onClose: () => void;
+}) {
+  const fs = useScaleSize();
+  const toast = useToast();
+  const project = useProject(action.ref);
+  const removeProject = useRpc(removeProjectRpc);
+  const [busy, setBusy] = useState(false);
+
+  if (!project) return null;
+
+  const width = action.kind === "remove" ? 244 : 184;
+  const estimatedHeight =
+    action.kind === "remove" ? (action.errorMessage ? 188 : 140) : 84;
+  const cliDeleteCommand = `paseo project delete ${action.ref.id}`;
+
+  const handleCopyPath = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await copyText(project.rootPath);
+      toast.show("已复制项目路径", { variant: "success" });
+      onClose();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmRemove = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await removeProject({ serverId: action.ref.hostId, projectId: action.ref.id });
+      toast.show("已移除项目（磁盘文件未改动）", { variant: "success" });
+      onClose();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error(message);
+      onChangeAction({
+        target: "project",
+        kind: "remove",
+        ref: action.ref,
+        workspaceCount: action.workspaceCount,
+        hostOnline: action.hostOnline,
+        anchor: action.anchor,
+        errorMessage: message,
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AnchorMenu
+      anchor={action.anchor}
+      width={width}
+      estimatedHeight={estimatedHeight}
+      busy={busy}
+      theme={theme}
+      onClose={onClose}
+    >
+      {action.kind === "menu" && (
+        <View>
+          <AnchorMenuItem
+            icon="Copy"
+            label="复制路径"
+            color={theme.colors.foreground}
+            theme={theme}
+            disabled={busy}
+            onPress={() => void handleCopyPath()}
+          />
+          <AnchorMenuDivider theme={theme} />
+          <AnchorMenuItem
+            icon="Trash2"
+            label={action.hostOnline ? "移除项目" : "移除项目（主机离线）"}
+            color={action.hostOnline ? theme.colors.statusDanger : theme.colors.foregroundMuted}
+            theme={theme}
+            disabled={busy || !action.hostOnline}
+            onPress={() =>
+              onChangeAction({
+                target: "project",
+                kind: "remove",
+                ref: action.ref,
+                workspaceCount: action.workspaceCount,
+                hostOnline: action.hostOnline,
+                anchor: action.anchor,
+              })
+            }
+          />
+        </View>
+      )}
+
+      {action.kind === "remove" && (
+        <View style={{ padding: 6, gap: 8 }}>
+          <Text
+            numberOfLines={2}
+            style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
+          >
+            移除「{project.displayName}」？
+          </Text>
+          <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
+            仅从 Paseo 移除记录，不会删除磁盘上的工作目录文件夹。
+            {action.workspaceCount > 0
+              ? ` 其下 ${action.workspaceCount} 个工作区将被归档。`
+              : ""}
+          </Text>
+          {Boolean(action.errorMessage) && (
+            <View style={{ gap: 4 }}>
+              <Text
+                numberOfLines={3}
+                style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusDanger }}
+              >
+                {action.errorMessage}
+              </Text>
+              <AnchorMenuItem
+                icon="Copy"
+                label="复制 CLI 删除命令"
                 color={theme.colors.foreground}
+                theme={theme}
                 disabled={busy}
-                onPress={() =>
-                  void runAction(async () => {
-                    await copyText(workspace.branch!);
-                    toast.show("已复制分支名", { variant: "success" });
-                  })
-                }
+                onPress={() => {
+                  void copyText(cliDeleteCommand).then(() => {
+                    toast.show("已复制 CLI 删除命令", { variant: "success" });
+                  });
+                }}
               />
-            )}
-            <ActionItem
-              icon="Archive"
-              label="归档工作区"
-              color={theme.colors.statusDanger}
+            </View>
+          )}
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
+            <AnchorCompactButton
+              label="取消"
+              borderColor={theme.colors.border}
+              backgroundColor="transparent"
+              textColor={theme.colors.foreground}
               disabled={busy}
-              onPress={() => onChangeAction({ kind: "archive", ref: action.ref })}
+              onPress={onClose}
+            />
+            <AnchorCompactButton
+              label={busy ? "移除中..." : "确认移除"}
+              borderColor={theme.colors.statusDanger}
+              backgroundColor={theme.colors.statusDanger}
+              textColor={theme.colors.accentForeground}
+              disabled={busy}
+              onPress={() => void handleConfirmRemove()}
             />
           </View>
-        )}
-
-        {action.kind === "rename" && (
-          <View style={{ gap: 12 }}>
-            <TextInput
-              value={action.draft}
-              onChangeText={(text) =>
-                onChangeAction({ ...action, draft: text })
-              }
-              placeholder="输入新名称（留空则恢复默认）"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              editable={!busy}
-              style={{
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                borderRadius: 6,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                fontSize: fs(13),
-                color: theme.colors.foreground,
-                backgroundColor: theme.colors.surface1,
-              }}
-            />
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-              <ActionButton
-                label="取消"
-                borderColor={theme.colors.border}
-                backgroundColor="transparent"
-                textColor={theme.colors.foreground}
-                disabled={busy}
-                onPress={onClose}
-              />
-              <ActionButton
-                label={busy ? "保存中..." : "保存"}
-                borderColor={theme.colors.accent}
-                backgroundColor={theme.colors.accent}
-                textColor={theme.colors.accentForeground}
-                disabled={busy}
-                onPress={() =>
-                  void runAction(async () => {
-                    const next = action.draft.trim();
-                    await paseo.workspaces.ref(action.ref).setTitle(next || null);
-                    toast.show("名称已更新", { variant: "success" });
-                  })
-                }
-              />
-            </View>
-          </View>
-        )}
-
-        {action.kind === "archive" && (
-          <View style={{ gap: 12 }}>
-            <Text style={{ fontSize: fs(13), color: theme.colors.foreground }}>
-              确定要归档「{title}」吗？归档后工作区会从侧边栏隐藏。
-            </Text>
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-              <ActionButton
-                label="取消"
-                borderColor={theme.colors.border}
-                backgroundColor="transparent"
-                textColor={theme.colors.foreground}
-                disabled={busy}
-                onPress={onClose}
-              />
-              <ActionButton
-                label={busy ? "归档中..." : "确认归档"}
-                borderColor={theme.colors.statusDanger}
-                backgroundColor={theme.colors.statusDanger}
-                textColor={theme.colors.accentForeground}
-                disabled={busy}
-                onPress={() =>
-                  void runAction(async () => {
-                    const result = await paseo.workspaces.ref(action.ref).archive();
-                    if (result.error) throw new Error(result.error);
-                    if (!result.archivedAt) throw new Error("主机未确认工作区归档");
-                    toast.show("已归档工作区", { variant: "success" });
-                  })
-                }
-              />
-            </View>
-          </View>
-        )}
-      </Modal.Content>
-    </Modal>
-  );
-}
-
-function ActionItem({
-  icon,
-  label,
-  color,
-  disabled,
-  onPress,
-}: {
-  icon: string;
-  label: string;
-  color: string;
-  disabled: boolean;
-  onPress: () => void;
-}) {
-  const fs = useScaleSize();
-  return (
-    <Pressable
-      accessibilityRole="menuitem"
-      accessibilityLabel={label}
-      disabled={disabled}
-      onPress={onPress}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        minHeight: 38,
-        paddingHorizontal: 10,
-        borderRadius: 6,
-        opacity: disabled ? 0.5 : 1,
-      }}
-    >
-      <Icon name={icon} size={fs(15)} color={color} />
-      <Text style={{ fontSize: fs(13), color }}>{label}</Text>
-    </Pressable>
-  );
-}
-
-function ActionButton({
-  label,
-  borderColor,
-  backgroundColor,
-  textColor,
-  disabled,
-  onPress,
-}: {
-  label: string;
-  borderColor: string;
-  backgroundColor: string;
-  textColor: string;
-  disabled: boolean;
-  onPress: () => void;
-}) {
-  const fs = useScaleSize();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      disabled={disabled}
-      onPress={onPress}
-      style={{
-        paddingHorizontal: 14,
-        paddingVertical: 8,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor,
-        backgroundColor,
-        opacity: disabled ? 0.5 : 1,
-      }}
-    >
-      <Text style={{ fontSize: fs(13), fontWeight: "600", color: textColor }}>{label}</Text>
-    </Pressable>
+        </View>
+      )}
+    </AnchorMenu>
   );
 }
 
@@ -989,7 +1240,7 @@ export function HostTreeSidebarView({
   const hosts = useHosts();
   const settings = useSettings(hostTreePreferences);
   const [searchQuery, setSearchQuery] = useState("");
-  const [modalAction, setModalAction] = useState<ModalAction | null>(null);
+  const [menuAction, setMenuAction] = useState<MenuAction | null>(null);
 
   const prefs: HostTreePreferences =
     settings.status === "ready" ? settings.values : defaultHostTreePreferences();
@@ -1250,7 +1501,9 @@ export function HostTreeSidebarView({
           theme={theme}
           navigation={navigation}
           onToggle={() => updatePrefs({ type: "toggleGroup", groupKey: "pinned" })}
-          onOpenWorkspaceMenu={(ref) => setModalAction({ kind: "menu", ref })}
+          onOpenWorkspaceMenu={(ref, anchor) =>
+            setMenuAction({ target: "workspace", kind: "menu", ref, anchor })
+          }
         />
         {pinnedRefs.length > 0 && hasMainSections && (
           <View
@@ -1287,7 +1540,9 @@ export function HostTreeSidebarView({
               theme={theme}
               navigation={navigation}
               onToggle={(groupKey) => updatePrefs({ type: "toggleGroup", groupKey })}
-              onOpenWorkspaceMenu={(ref) => setModalAction({ kind: "menu", ref })}
+              onOpenWorkspaceMenu={(ref, anchor) =>
+                setMenuAction({ target: "workspace", kind: "menu", ref, anchor })
+              }
             />
           ))
         ) : (
@@ -1343,7 +1598,19 @@ export function HostTreeSidebarView({
                           onToggle={(projectKey) =>
                             updatePrefs({ type: "toggleProject", projectKey })
                           }
-                          onOpenWorkspaceMenu={(ref) => setModalAction({ kind: "menu", ref })}
+                          onOpenWorkspaceMenu={(ref, anchor) =>
+                            setMenuAction({ target: "workspace", kind: "menu", ref, anchor })
+                          }
+                          onOpenProjectMenu={(ref, workspaceCount, projectHostOnline, anchor) =>
+                            setMenuAction({
+                              target: "project",
+                              kind: "menu",
+                              ref,
+                              workspaceCount,
+                              hostOnline: projectHostOnline,
+                              anchor,
+                            })
+                          }
                         />
                       ))
                     )}
@@ -1355,12 +1622,12 @@ export function HostTreeSidebarView({
         )}
       </ScrollView>
 
-      {modalAction && (
-        <WorkspaceActionModal
-          action={modalAction}
+      {menuAction && (
+        <AnchoredActionMenu
+          action={menuAction}
           theme={theme}
-          onChangeAction={setModalAction}
-          onClose={() => setModalAction(null)}
+          onChangeAction={setMenuAction}
+          onClose={() => setMenuAction(null)}
         />
       )}
     </View>
