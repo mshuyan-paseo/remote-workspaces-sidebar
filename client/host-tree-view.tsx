@@ -13,7 +13,7 @@ import {
 import { Icon, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useState } from "react";
 import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
 import {
   type HostTreePreferences,
   type PreferenceChange,
@@ -23,7 +23,7 @@ import {
   textScaleFor,
 } from "../shared/preferences.ts";
 import {
-  STATUS_GROUP_LABELS,
+  type IndicatorVisual,
   type ProjectSectionModel,
   type StatusSectionModel,
   type WorkspaceIndicator,
@@ -33,11 +33,13 @@ import {
   compareWorkspaceSnapshots,
   encodeProjectGroupMeta,
   indicatorColor,
+  indicatorVisual,
   isActiveWorkspace,
   isVisibleWorkspace,
   matchesProjectQuery,
   matchesWorkspaceQuery,
   parseSearchTerms,
+  resolveWorkspaceStatusDisplay,
   workspaceDisplayTitle,
 } from "./tree-model.ts";
 
@@ -45,6 +47,142 @@ type ModalAction =
   | { kind: "menu"; ref: WorkspaceRef }
   | { kind: "rename"; ref: WorkspaceRef; draft: string }
   | { kind: "archive"; ref: WorkspaceRef };
+
+function StatusGlyph({
+  indicator,
+  theme,
+  size = "row",
+}: {
+  indicator: WorkspaceIndicator;
+  theme: PluginSidebarViewProps["theme"];
+  size?: "row" | "header";
+}) {
+  const fs = useScaleSize();
+  const visual = indicatorVisual(indicator, theme.colors);
+  const boxSize = size === "row" ? Math.max(16, fs(16)) : Math.max(14, fs(14));
+  const iconSize = size === "row" ? Math.max(13, fs(13)) : Math.max(11, fs(11));
+
+  let content;
+  switch (visual.glyphKind) {
+    case "spinner": {
+      const scale =
+        size === "row"
+          ? Math.min(0.85, Math.max(0.64, fs(14) / 20))
+          : Math.min(0.76, Math.max(0.56, fs(12) / 20));
+      content = (
+        <ActivityIndicator
+          size="small"
+          color={visual.color}
+          style={{ transform: [{ scale }] }}
+        />
+      );
+      break;
+    }
+    case "warning":
+      content = <Icon name="AlertCircle" size={iconSize} color={visual.color} />;
+      break;
+    case "error":
+      content = (
+        <View
+          style={{
+            width: iconSize,
+            height: iconSize,
+            borderRadius: iconSize / 2,
+            backgroundColor: visual.color,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon
+            name="X"
+            size={Math.max(8, Math.round(iconSize * 0.65))}
+            color="#FFFFFF"
+          />
+        </View>
+      );
+      break;
+    case "attention":
+      content = (
+        <View
+          style={{
+            width: iconSize,
+            height: iconSize,
+            borderRadius: iconSize / 2,
+            backgroundColor: visual.color,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon
+            name="Check"
+            size={Math.max(8, Math.round(iconSize * 0.65))}
+            color="#FFFFFF"
+          />
+        </View>
+      );
+      break;
+    case "done":
+      content = (
+        <View style={{ opacity: visual.iconOpacity }}>
+          <Icon
+            name="Check"
+            size={Math.max(11, iconSize - 1)}
+            color={visual.color}
+          />
+        </View>
+      );
+      break;
+  }
+
+  return (
+    <View
+      style={{
+        width: boxSize,
+        height: boxSize,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      {content}
+    </View>
+  );
+}
+
+function StatusBadge({
+  label,
+  visual,
+}: {
+  label: string;
+  visual: IndicatorVisual;
+}) {
+  const fs = useScaleSize();
+  return (
+    <View
+      style={{
+        flexShrink: 0,
+        borderWidth: 1,
+        borderRadius: 999,
+        paddingHorizontal: 6,
+        paddingVertical: 1,
+        backgroundColor: visual.badgeBackground,
+        borderColor: visual.badgeBorder,
+      }}
+    >
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: fs(10),
+          lineHeight: fs(13),
+          fontWeight: "600",
+          color: visual.color,
+        }}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+}
 
 function WorkspaceRow({
   reference,
@@ -55,6 +193,7 @@ function WorkspaceRow({
   onOpenMenu,
   hostLabelMap,
   showStatusFallback = false,
+  hideRedundantBadge = false,
 }: {
   reference: WorkspaceRef;
   active: boolean;
@@ -64,13 +203,20 @@ function WorkspaceRow({
   onOpenMenu: (ref: WorkspaceRef) => void;
   hostLabelMap?: ReadonlyMap<string, string>;
   showStatusFallback?: boolean;
+  hideRedundantBadge?: boolean;
 }) {
   const fs = useScaleSize();
   const workspace = useWorkspace(reference);
   if (!workspace) return null;
 
   const title = workspaceDisplayTitle(workspace);
-  const dotColor = indicatorColor(workspace.indicator, theme.colors);
+  const visual = indicatorVisual(workspace.indicator, theme.colors);
+  const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
+    indicator: workspace.indicator,
+    indicatorLabel: workspace.indicatorLabel,
+    showStatusFallback,
+    hideRedundantBadge,
+  });
   const diffText =
     workspace.diffStat && (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
       ? `+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`
@@ -78,9 +224,7 @@ function WorkspaceRow({
   const contextLabel = hostLabelMap
     ? `${hostLabelMap.get(workspace.hostId) ?? workspace.hostId} · ${workspace.projectDisplayName}`
     : null;
-  const statusText =
-    workspace.indicatorLabel ?? (showStatusFallback ? STATUS_GROUP_LABELS[workspace.indicator] : null);
-  const metaParts = [contextLabel, workspace.branch, diffText, statusText].filter(Boolean);
+  const metaParts = [contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
 
   return (
     <View
@@ -88,34 +232,27 @@ function WorkspaceRow({
         flexDirection: "row",
         alignItems: "center",
         minHeight: compact ? 36 : 28,
-        paddingLeft: 12,
+        paddingLeft: 10,
         paddingRight: 6,
         borderRadius: 6,
-        backgroundColor: active ? theme.colors.surface2 : "transparent",
+        backgroundColor: active ? theme.colors.surface2 : visual.rowTint,
       }}
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`打开工作区 ${title}`}
+        accessibilityLabel={`打开工作区 ${title}，${badgeLabel ?? metaStatusLabel ?? visual.label}`}
         onPress={() => navigation.openWorkspace(reference)}
         onLongPress={() => onOpenMenu(reference)}
         style={{
           flex: 1,
           flexDirection: "row",
           alignItems: "center",
-          gap: 8,
+          gap: 7,
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
         }}
       >
-        <View
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 4,
-            backgroundColor: dotColor,
-          }}
-        />
+        <StatusGlyph indicator={workspace.indicator} theme={theme} size="row" />
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             {Boolean(workspace.pinnedAt) && (
@@ -127,7 +264,7 @@ function WorkspaceRow({
                 flex: 1,
                 fontSize: fs(12),
                 lineHeight: fs(16),
-                fontWeight: active ? "600" : "400",
+                fontWeight: active ? "600" : visual.isActive ? "500" : "400",
                 color: theme.colors.foreground,
               }}
             >
@@ -147,6 +284,7 @@ function WorkspaceRow({
             </Text>
           )}
         </View>
+        {badgeLabel && <StatusBadge label={badgeLabel} visual={visual} />}
       </Pressable>
       <Pressable
         accessibilityRole="button"
@@ -221,7 +359,6 @@ function ProjectSection({
   if (!project) return null;
 
   const expanded = searching || !collapsed;
-  const dotColor = indicatorColor(section.indicator, theme.colors);
 
   return (
     <View style={{ marginBottom: 2 }}>
@@ -253,14 +390,7 @@ function ProjectSection({
             size={fs(12)}
             color={theme.colors.foregroundMuted}
           />
-          <View
-            style={{
-              width: 6,
-              height: 6,
-              borderRadius: 3,
-              backgroundColor: dotColor,
-            }}
-          />
+          <StatusGlyph indicator={section.indicator} theme={theme} size="header" />
           <Text
             numberOfLines={1}
             style={{
@@ -462,14 +592,7 @@ function StatusSection({
           size={fs(12)}
           color={theme.colors.foregroundMuted}
         />
-        <View
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 4,
-            backgroundColor: dotColor,
-          }}
-        />
+        <StatusGlyph indicator={section.indicator} theme={theme} size="header" />
         <Text
           numberOfLines={1}
           style={{
@@ -511,6 +634,7 @@ function StatusSection({
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
               hostLabelMap={hostLabelMap}
+              hideRedundantBadge
             />
           ))}
         </View>

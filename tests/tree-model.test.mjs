@@ -16,11 +16,16 @@ import {
   compareWorkspaceSnapshots,
   decodeProjectGroupMeta,
   encodeProjectGroupMeta,
+  indicatorColor,
+  indicatorVisual,
   isActiveWorkspace,
+  isDarkColor,
   isVisibleWorkspace,
   matchesProjectQuery,
   matchesWorkspaceQuery,
   parseSearchTerms,
+  resolveWorkspaceStatusDisplay,
+  withColorAlpha,
 } from "../client/tree-model.ts";
 
 function makeProject(hostId, id, displayName, rootPath = `/work/${id}`) {
@@ -498,4 +503,107 @@ test("text size preference defaults to standard, survives legacy or invalid docu
   const next = applyPreferenceChange(current, { type: "textSize", value: "large" });
   assert.equal(next.textSize, "large");
   assert.equal(applyPreferenceChange(next, { type: "textSize", value: "large" }), next);
+});
+
+test("color utilities parse hex and rgb/rgba inputs safely and detect dark surfaces", () => {
+  assert.equal(isDarkColor("#111"), true);
+  assert.equal(isDarkColor("#18181b"), true);
+  assert.equal(isDarkColor("#18181bff"), true);
+  assert.equal(isDarkColor("rgb(15, 23, 42)"), true);
+  assert.equal(isDarkColor("rgba(255, 255, 255, 0.9)"), false);
+  assert.equal(isDarkColor("#f8fafc"), false);
+  assert.equal(isDarkColor("not-a-color"), false);
+
+  assert.equal(withColorAlpha("#2563EB", 0.12, "#eee"), "rgba(37, 99, 235, 0.12)");
+  assert.equal(withColorAlpha("#2563EBCC", 2, "#eee"), "rgba(37, 99, 235, 1)");
+  assert.equal(withColorAlpha("rgb(10, 20, 30)", -0.5, "#eee"), "rgba(10, 20, 30, 0)");
+  assert.equal(withColorAlpha("bad", 0.2, "transparent"), "transparent");
+});
+
+test("indicatorColor and indicatorVisual separate running blue from green accent and give each state a distinct glyph", () => {
+  const lightGreenTheme = {
+    surface0: "#ffffff",
+    surface1: "#f4f4f5",
+    surface2: "#e4e4e7",
+    border: "#d4d4d8",
+    foreground: "#09090b",
+    foregroundMuted: "#71717a",
+    accent: "#16a34a",
+    accentForeground: "#ffffff",
+    statusSuccess: "#22c55e",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+  };
+  const darkGreenTheme = {
+    ...lightGreenTheme,
+    surface0: "#111827",
+    surface2: "#1f2937",
+    border: "#374151",
+    foreground: "#f9fafb",
+    foregroundMuted: "#9ca3af",
+  };
+
+  assert.equal(indicatorColor("running", lightGreenTheme), "#2563EB");
+  assert.equal(indicatorColor("running", darkGreenTheme), "#60A5FA");
+  assert.notEqual(indicatorColor("running", lightGreenTheme), lightGreenTheme.accent);
+  assert.notEqual(indicatorColor("running", lightGreenTheme), lightGreenTheme.statusSuccess);
+  assert.notEqual(indicatorColor("running", lightGreenTheme), lightGreenTheme.foregroundMuted);
+
+  const states = ["running", "needs_input", "failed", "attention", "done"];
+  const visuals = states.map((s) => indicatorVisual(s, lightGreenTheme));
+  assert.deepEqual(
+    visuals.map((v) => v.glyphKind),
+    ["spinner", "warning", "error", "attention", "done"],
+  );
+  assert.equal(new Set(visuals.map((v) => v.glyphKind)).size, 5);
+
+  for (const activeVisual of visuals.slice(0, 4)) {
+    assert.equal(activeVisual.isActive, true);
+    assert.equal(activeVisual.iconOpacity, 1);
+    assert.ok(activeVisual.badgeBackground.startsWith("rgba("));
+    assert.ok(activeVisual.badgeBorder.startsWith("rgba("));
+    assert.ok(activeVisual.rowTint.startsWith("rgba("));
+  }
+
+  const doneVisual = visuals[4];
+  assert.equal(doneVisual.isActive, false);
+  assert.equal(doneVisual.badgeBackground, "transparent");
+  assert.equal(doneVisual.badgeBorder, "transparent");
+  assert.equal(doneVisual.rowTint, "transparent");
+  assert.equal(doneVisual.iconOpacity, 0.45);
+});
+
+test("resolveWorkspaceStatusDisplay avoids duplicate meta labels and handles status-group redundancy", () => {
+  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "running" }), {
+    badgeLabel: "运行中",
+    metaStatusLabel: null,
+  });
+  assert.deepEqual(
+    resolveWorkspaceStatusDisplay({ indicator: "running", indicatorLabel: "正在执行构建", showStatusFallback: true }),
+    { badgeLabel: "正在执行构建", metaStatusLabel: null },
+  );
+  assert.deepEqual(
+    resolveWorkspaceStatusDisplay({ indicator: "needs_input", hideRedundantBadge: true }),
+    { badgeLabel: null, metaStatusLabel: null },
+  );
+  assert.deepEqual(
+    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "等待输入", hideRedundantBadge: true }),
+    { badgeLabel: null, metaStatusLabel: null },
+  );
+  assert.deepEqual(
+    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "待审批命令", hideRedundantBadge: true }),
+    { badgeLabel: "待审批命令", metaStatusLabel: null },
+  );
+  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "done" }), {
+    badgeLabel: null,
+    metaStatusLabel: null,
+  });
+  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "done", showStatusFallback: true }), {
+    badgeLabel: null,
+    metaStatusLabel: "已完成",
+  });
+  assert.deepEqual(
+    resolveWorkspaceStatusDisplay({ indicator: "done", indicatorLabel: "已停止", showStatusFallback: false }),
+    { badgeLabel: null, metaStatusLabel: "已停止" },
+  );
 });

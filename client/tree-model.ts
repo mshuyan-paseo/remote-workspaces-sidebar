@@ -344,6 +344,78 @@ export function assembleStatusSections(input: {
   return sections;
 }
 
+const RUNNING_LIGHT_COLOR = "#2563EB";
+const RUNNING_DARK_COLOR = "#60A5FA";
+
+export type StatusGlyphKind = "spinner" | "warning" | "error" | "attention" | "done";
+
+export interface IndicatorVisual {
+  indicator: WorkspaceIndicator;
+  glyphKind: StatusGlyphKind;
+  color: string;
+  label: string;
+  isActive: boolean;
+  badgeBackground: string;
+  badgeBorder: string;
+  rowTint: string;
+  iconOpacity: number;
+}
+
+const INDICATOR_GLYPH_KINDS: Record<WorkspaceIndicator, StatusGlyphKind> = {
+  running: "spinner",
+  needs_input: "warning",
+  failed: "error",
+  attention: "attention",
+  done: "done",
+};
+
+export function parseRgbChannels(color: string): [number, number, number] | null {
+  const trimmed = color.trim();
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(trimmed);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    if (hex.length === 3) {
+      return [
+        Number.parseInt(hex[0] + hex[0], 16),
+        Number.parseInt(hex[1] + hex[1], 16),
+        Number.parseInt(hex[2] + hex[2], 16),
+      ];
+    }
+    return [
+      Number.parseInt(hex.slice(0, 2), 16),
+      Number.parseInt(hex.slice(2, 4), 16),
+      Number.parseInt(hex.slice(4, 6), 16),
+    ];
+  }
+
+  const rgbMatch =
+    /^rgba?\(\s*([+-]?\d+(?:\.\d+)?)\s*[,\s]\s*([+-]?\d+(?:\.\d+)?)\s*[,\s]\s*([+-]?\d+(?:\.\d+)?)(?:\s*[,/]\s*([+-]?\d*(?:\.\d+)?%?))?\s*\)$/i.exec(
+      trimmed,
+    );
+  if (!rgbMatch) return null;
+
+  const r = Math.min(255, Math.max(0, Math.round(Number(rgbMatch[1]))));
+  const g = Math.min(255, Math.max(0, Math.round(Number(rgbMatch[2]))));
+  const b = Math.min(255, Math.max(0, Math.round(Number(rgbMatch[3]))));
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+  return [r, g, b];
+}
+
+export function isDarkColor(color: string): boolean {
+  const rgb = parseRgbChannels(color);
+  if (!rgb) return false;
+  const [r, g, b] = rgb;
+  return 0.299 * r + 0.587 * g + 0.114 * b < 128;
+}
+
+export function withColorAlpha(color: string, alpha: number, fallback: string): string {
+  const rgb = parseRgbChannels(color);
+  if (!rgb) return fallback;
+  const clamped = Math.min(1, Math.max(0, alpha));
+  const normalizedAlpha = Math.round(clamped * 1000) / 1000;
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${normalizedAlpha})`;
+}
+
 export function indicatorColor(
   indicator: WorkspaceIndicator,
   colors: PluginTheme["colors"],
@@ -354,10 +426,73 @@ export function indicatorColor(
     case "failed":
       return colors.statusDanger;
     case "running":
-      return colors.accent;
+      return isDarkColor(colors.surface0) ? RUNNING_DARK_COLOR : RUNNING_LIGHT_COLOR;
     case "attention":
       return colors.statusSuccess;
     case "done":
       return colors.foregroundMuted;
   }
+}
+
+export function indicatorVisual(
+  indicator: WorkspaceIndicator,
+  colors: PluginTheme["colors"],
+): IndicatorVisual {
+  const dark = isDarkColor(colors.surface0);
+  const color = indicatorColor(indicator, colors);
+  const isActive = indicator !== "done";
+  const rowTintAlpha =
+    indicator === "done"
+      ? 0
+      : indicator === "attention"
+        ? dark
+          ? 0.07
+          : 0.04
+        : dark
+          ? 0.09
+          : 0.05;
+
+  return {
+    indicator,
+    glyphKind: INDICATOR_GLYPH_KINDS[indicator],
+    color,
+    label: STATUS_GROUP_LABELS[indicator],
+    isActive,
+    badgeBackground: isActive
+      ? withColorAlpha(color, dark ? 0.18 : 0.12, colors.surface2)
+      : "transparent",
+    badgeBorder: isActive
+      ? withColorAlpha(color, dark ? 0.4 : 0.3, colors.border)
+      : "transparent",
+    rowTint: isActive ? withColorAlpha(color, rowTintAlpha, "transparent") : "transparent",
+    iconOpacity: isActive ? 1 : 0.45,
+  };
+}
+
+export function resolveWorkspaceStatusDisplay(input: {
+  indicator: WorkspaceIndicator;
+  indicatorLabel?: string | null;
+  showStatusFallback?: boolean;
+  hideRedundantBadge?: boolean;
+}): { badgeLabel: string | null; metaStatusLabel: string | null } {
+  const customLabel = input.indicatorLabel?.trim() || null;
+  if (input.indicator === "done") {
+    return {
+      badgeLabel: null,
+      metaStatusLabel: customLabel ?? (input.showStatusFallback ? STATUS_GROUP_LABELS.done : null),
+    };
+  }
+
+  const defaultLabel = STATUS_GROUP_LABELS[input.indicator];
+  const resolved = customLabel ?? defaultLabel;
+  if (input.hideRedundantBadge) {
+    return {
+      badgeLabel: customLabel && customLabel !== defaultLabel ? customLabel : null,
+      metaStatusLabel: null,
+    };
+  }
+  return {
+    badgeLabel: resolved,
+    metaStatusLabel: null,
+  };
 }
