@@ -17,7 +17,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { executeProjectRemovalWithRetry, formatProjectRemovalError } from "./project-removal.ts";
+import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
 import {
   ActivityIndicator,
@@ -1261,6 +1261,9 @@ function ProjectPopoverMenu({
   // Live hosts feed the offline-host diagnostic; the hook is read here so the
   // parent props stay unchanged for older callers.
   const hosts = useHosts();
+  // Removal re-reads host status on every round, so hand it the latest list lazily.
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
   const [busy, setBusy] = useState(false);
   const [retrying, setRetrying] = useState(false);
   // Async RPC callbacks must not touch state or props after the popover closes.
@@ -1300,13 +1303,16 @@ function ProjectPopoverMenu({
     if (busy) return;
     setBusy(true);
     try {
-      await executeProjectRemovalWithRetry({
-        invoke: () => {
-          if (mountedRef.current) setRetrying(false);
-          return removeProject({ serverId: action.ref.hostId, projectId: action.ref.id });
-        },
+      await executeProjectRemoval({
+        targetServerId: action.ref.hostId,
+        projectId: action.ref.id,
         hostOnline: action.hostOnline,
+        getHosts: () => hostsRef.current,
+        fallbackInvoke: removeProject,
         isCancelled: () => !mountedRef.current,
+        onAttempting: () => {
+          if (mountedRef.current) setRetrying(false);
+        },
         onRetrying: () => {
           if (mountedRef.current) setRetrying(true);
         },
@@ -1316,9 +1322,11 @@ function ProjectPopoverMenu({
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
+      const latestHost = hostsRef.current.find((h) => h.serverId === action.ref.hostId);
+      const liveHostOnline = latestHost ? latestHost.status === "online" : action.hostOnline;
       const message = formatProjectRemovalError(err, {
-        hostOnline: action.hostOnline,
-        hosts,
+        hostOnline: liveHostOnline,
+        hosts: hostsRef.current,
       });
       toast.error(message);
       onChangeAction({

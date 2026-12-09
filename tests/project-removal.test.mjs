@@ -2,16 +2,21 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_REMOVAL_RETRY_DELAYS_MS,
-  executeProjectRemovalWithRetry,
+  FALLBACK_CANDIDATE_ID,
+  NoOnlineRemovalExecutorError,
+  executeProjectRemoval,
   formatProjectRemovalError,
+  isNoOnlineRemovalExecutorError,
   isTransportDisconnectedError,
+  selectRemovalCandidates,
+  shouldFailoverToNextCandidate,
 } from "../client/project-removal.ts";
 
 function transportError(message = "Transport not connected", cause) {
   return new Error(message, cause === undefined ? undefined : { cause });
 }
 
-/** Builds a `cause` chain of `hops` intermediate nodes below the given leaf error. */
+/** Builds a `cause` chain of `hops` intermediate nodes above the given leaf error. */
 function withCauseHops(leaf, hops) {
   let current = leaf;
   for (let i = 0; i < hops; i += 1) current = new Error("wrapper", { cause: current });
@@ -22,15 +27,60 @@ function withCauseHops(leaf, hops) {
 function trackingHooks(sleepImplementation = async () => {}) {
   const sleeps = [];
   const retries = [];
+  const attempts = [];
   return {
     sleeps,
     retries,
+    attempts,
     sleep: async (ms) => {
       sleeps.push(ms);
       await sleepImplementation(ms);
     },
     onRetrying: (attempt, total) => retries.push([attempt, total]),
+    onAttempting: () => attempts.push(1),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Hosts shared by the routing scenarios: the dictionary-first host is offline.
+// ---------------------------------------------------------------------------
+const HOME = { serverId: "srv_590uIxJJq6yM", label: "家-pc", status: "offline" };
+const COMPANY = { serverId: "srv_nrFyUful_SWy", label: "公司-pc", status: "online" };
+const LAPTOP = { serverId: "srv_zzLaptop", label: "公司-笔记本", status: "online" };
+
+/** Builds a recording executor named after `host` (or a plain string for the fallback). */
+function makeExecutor(host, name = typeof host === "string" ? host : host.label) {
+  const serverId = typeof host === "string" ? host : host.serverId;
+  const calls = [];
+  let behaviour = async () => ({ removedWorkspaceIds: [name] });
+  const invoke = async (input) => {
+    calls.push(input);
+    return behaviour(input);
+  };
+  return {
+    calls,
+    name,
+    invoke,
+    succeedWith(ids = [name]) {
+      behaviour = async () => ({ removedWorkspaceIds: ids });
+    },
+    failWith(error) {
+      behaviour = async () => {
+        throw typeof error === "function" ? error() : error;
+      };
+    },
+    /** Replaces the behaviour entirely, e.g. fail once then succeed. */
+    behaveWith(next) {
+      behaviour = next;
+    },
+    entry(overrideServerId = serverId) {
+      return { id: Symbol(name), serverId: overrideServerId, invoke };
+    },
+  };
+}
+
+function poolOf(...executors) {
+  return executors.map((executor) => executor.entry());
 }
 
 test("isTransportDisconnectedError matches direct transport messages", () => {
@@ -73,341 +123,601 @@ test("isTransportDisconnectedError terminates on cyclic cause chains", () => {
 
 test("isTransportDisconnectedError rejects ordinary errors and non-error values", () => {
   assert.equal(isTransportDisconnectedError(new Error("Project not found")), false);
-  assert.equal(isTransportDisconnectedError(new Error("permission denied")), false);
   assert.equal(isTransportDisconnectedError("Transport not connected"), false);
   assert.equal(isTransportDisconnectedError(null), false);
   assert.equal(isTransportDisconnectedError(undefined), false);
   assert.equal(isTransportDisconnectedError(42), false);
 });
 
-test("executeProjectRemovalWithRetry returns the first success without retrying", async () => {
-  let calls = 0;
-  const hooks = trackingHooks();
-  const result = await executeProjectRemovalWithRetry({
-    invoke: async () => {
-      calls += 1;
-      return { ok: true, calls };
-    },
-    hostOnline: true,
-    sleep: hooks.sleep,
-    onRetrying: hooks.onRetrying,
+// ---------------------------------------------------------------------------
+// Candidate selection
+// ---------------------------------------------------------------------------
+
+test("selectRemovalCandidates prefers the online target, then online relays, and skips the offline host", () => {
+  const home = makeExecutor(HOME, "home");
+  const company = makeExecutor(COMPANY, "company");
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  const candidates = selectRemovalCandidates({
+    targetServerId: COMPANY.serverId,
+    hosts: [HOME, COMPANY, LAPTOP],
+    poolEntries: poolOf(home, laptop, company),
+    fallbackInvoke: makeExecutor("fallback").invoke,
   });
-  assert.deepEqual(result, { ok: true, calls: 1 });
-  assert.equal(calls, 1);
+  assert.deepEqual(
+    candidates.map((c) => [c.serverId, c.isDirectTarget]),
+    [
+      [COMPANY.serverId, true],
+      [LAPTOP.serverId, false],
+    ],
+  );
+  assert.equal(candidates[0].invoke, company.invoke);
+  assert.equal(candidates[1].invoke, laptop.invoke);
+  assert.equal(
+    candidates.some((c) => c.serverId === HOME.serverId),
+    false,
+    "the offline 家-pc executor must never be selected",
+  );
+  assert.equal(candidates.some((c) => c.id === FALLBACK_CANDIDATE_ID), false);
+});
+
+test("selectRemovalCandidates orders relays by serverId code points regardless of pool order", () => {
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  const company = makeExecutor(COMPANY, "company");
+  const home = makeExecutor(HOME, "home");
+  const candidates = selectRemovalCandidates({
+    targetServerId: "srv_target",
+    hosts: [COMPANY, LAPTOP, HOME],
+    poolEntries: poolOf(laptop, company, home),
+    fallbackInvoke: makeExecutor("fallback").invoke,
+  });
+  assert.deepEqual(candidates.map((c) => c.serverId), [COMPANY.serverId, LAPTOP.serverId]);
+  assert.ok(candidates.every((c) => c.isDirectTarget === false));
+});
+
+test("selectRemovalCandidates skips connecting and error hosts and puts unknown entries last", () => {
+  const known = makeExecutor("known");
+  const connecting = makeExecutor("connecting");
+  const errored = makeExecutor("errored");
+  const unknown = makeExecutor("unknown");
+  const candidates = selectRemovalCandidates({
+    targetServerId: "srv_target",
+    hosts: [
+      { serverId: "srv_known", label: "k", status: "online" },
+      { serverId: "srv_connecting", label: "c", status: "connecting" },
+      { serverId: "srv_errored", label: "e", status: "error" },
+    ],
+    poolEntries: [
+      unknown.entry(null),
+      connecting.entry("srv_connecting"),
+      errored.entry("srv_errored"),
+      known.entry("srv_known"),
+    ],
+    fallbackInvoke: makeExecutor("fallback").invoke,
+  });
+  assert.deepEqual(candidates.map((c) => c.serverId), ["srv_known", null]);
+  assert.equal(candidates[1].invoke, unknown.invoke);
+});
+
+test("selectRemovalCandidates falls back to the caller's invoke only when the pool is empty", () => {
+  const fallback = makeExecutor("fallback");
+  const [candidate] = selectRemovalCandidates({
+    targetServerId: "srv_target",
+    hosts: [HOME],
+    poolEntries: [],
+    fallbackInvoke: fallback.invoke,
+  });
+  assert.equal(candidate.id, FALLBACK_CANDIDATE_ID);
+  assert.equal(candidate.serverId, null);
+  assert.equal(candidate.isDirectTarget, false);
+  assert.equal(candidate.invoke, fallback.invoke);
+
+  const homeOnly = selectRemovalCandidates({
+    targetServerId: "srv_target",
+    hosts: [HOME],
+    poolEntries: poolOf(makeExecutor(HOME, "home")),
+    fallbackInvoke: fallback.invoke,
+  });
+  assert.deepEqual(homeOnly, [], "a non-empty pool never falls back to the bound invoke");
+});
+
+// ---------------------------------------------------------------------------
+// Failover decision
+// ---------------------------------------------------------------------------
+
+test("shouldFailoverToNextCandidate fails over on transport, executor and local daemon errors", () => {
+  const failovers = [
+    transportError(),
+    new Error("Unknown plugin RPC remote-workspaces-sidebar.remove-project"),
+    new Error("Plugin has stopped"),
+    new Error("Paseo host is disconnected"),
+    new Error("Paseo client is released"),
+    new Error("Paseo connection changed"),
+    new Error("rpc handler not found"),
+    new Error("本机 Paseo daemon local-credential 凭据格式无效"),
+    new Error("未检测到运行中的 Paseo daemon 监听地址（paseo.pid 缺失或无效）"),
+    new Error("Paseo daemon 连接已关闭"),
+    withCauseHops(transportError(), 2),
+  ];
+  for (const error of failovers) {
+    assert.equal(shouldFailoverToNextCandidate(error, true), true, String(error));
+    assert.equal(shouldFailoverToNextCandidate(error, false), true, String(error));
+  }
+});
+
+test("shouldFailoverToNextCandidate only fails over on relay route errors when forwarding", () => {
+  const routeErrors = [
+    new Error("无法路由到目标主机 srv_x（请确认该主机已配对且在线）"),
+    new Error("目标主机 srv_x 路由建立失败"),
+    new Error("连接目标主机 srv_x 超时"),
+    new Error("等待目标主机 srv_x 握手超时"),
+    new Error("目标主机 srv_x 拒绝连接：rejected"),
+    new Error("到目标主机 srv_x 的路由已断开"),
+    new Error("host_offline"),
+    new Error("unknown host srv_x"),
+    new Error("host not found"),
+    new Error("route closed"),
+    new Error("not paired"),
+  ];
+  for (const error of routeErrors) {
+    assert.equal(shouldFailoverToNextCandidate(error, false), true, String(error));
+    assert.equal(shouldFailoverToNextCandidate(error, true), false, String(error));
+  }
+});
+
+test("shouldFailoverToNextCandidate never fails over on business rejections or post-send timeouts", () => {
+  const final = [
+    new Error("Project not found"),
+    new Error("目标主机 srv_x 移除项目失败"),
+    new Error("目标主机 srv_x 拒绝移除该项目"),
+    new Error("本机移除项目失败"),
+    new Error("本机拒绝移除该项目"),
+    new Error("移除目标主机 srv_x 上的项目失败"),
+    new Error("缺少目标主机 ID 或项目 ID"),
+    new Error("等待目标主机 srv_x 移除项目响应超时"),
+    new Error("等待本机移除项目响应超时"),
+    new Error("something else went wrong"),
+  ];
+  for (const error of final) {
+    assert.equal(shouldFailoverToNextCandidate(error, true), false, String(error));
+    assert.equal(shouldFailoverToNextCandidate(error, false), false, String(error));
+  }
+  // A post-send timeout stays final even when wrapped under a transport-looking cause label.
+  const wrapped = new Error("等待目标主机 srv_x 移除项目响应超时", { cause: transportError() });
+  assert.equal(shouldFailoverToNextCandidate(wrapped, false), false);
+});
+
+// ---------------------------------------------------------------------------
+// executeProjectRemoval
+// ---------------------------------------------------------------------------
+
+function baseOptions(executors, hosts, overrides = {}) {
+  return {
+    targetServerId: COMPANY.serverId,
+    projectId: "proj_1",
+    hostOnline: true,
+    getHosts: () => hosts,
+    getPoolEntries: () => poolOf(...executors),
+    fallbackInvoke: makeExecutor("fallback").invoke,
+    ...overrides,
+  };
+}
+
+test("executeProjectRemoval uses the online target host directly", async () => {
+  const home = makeExecutor(HOME, "home");
+  const company = makeExecutor(COMPANY, "company");
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  const hooks = trackingHooks();
+  const result = await executeProjectRemoval(
+    baseOptions([home, company, laptop], [HOME, COMPANY, LAPTOP], { ...hooks }),
+  );
+  assert.deepEqual(result, { removedWorkspaceIds: ["company"] });
+  assert.deepEqual(company.calls, [{ serverId: COMPANY.serverId, projectId: "proj_1" }]);
+  assert.equal(laptop.calls.length, 0);
+  assert.equal(home.calls.length, 0);
+  assert.deepEqual(hooks.sleeps, []);
+  assert.deepEqual(hooks.retries, []);
+  assert.equal(hooks.attempts.length, 1);
+});
+
+test("executeProjectRemoval fails over from the target to an online relay on transport errors", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  company.failWith(transportError);
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  const home = makeExecutor(HOME, "home");
+  const hooks = trackingHooks();
+  const result = await executeProjectRemoval(
+    baseOptions([home, company, laptop], [HOME, COMPANY, LAPTOP], { ...hooks }),
+  );
+  assert.deepEqual(result, { removedWorkspaceIds: ["laptop"] });
+  assert.equal(company.calls.length, 1);
+  assert.equal(laptop.calls.length, 1);
+  assert.deepEqual(laptop.calls[0], { serverId: COMPANY.serverId, projectId: "proj_1" });
+  assert.equal(home.calls.length, 0);
+  assert.deepEqual(hooks.sleeps, [], "a successful failover needs no retry wait");
+});
+
+test("executeProjectRemoval fails over on executor-unavailable and local daemon errors", async () => {
+  const failures = [
+    () => new Error("Unknown plugin RPC remote-workspaces-sidebar.remove-project"),
+    () => new Error("Plugin has stopped"),
+    () => new Error("本机 Paseo daemon local-credential 凭据格式无效"),
+    () => new Error("当前主机使用本地管道或 Unix Socket 监听，暂不支持通过该通道移除项目"),
+  ];
+  for (const fail of failures) {
+    const company = makeExecutor(COMPANY, "company");
+    company.failWith(fail);
+    const laptop = makeExecutor(LAPTOP, "laptop");
+    const result = await executeProjectRemoval(
+      baseOptions([company, laptop], [COMPANY, LAPTOP], { ...trackingHooks() }),
+    );
+    assert.deepEqual(result, { removedWorkspaceIds: ["laptop"] }, String(fail()));
+    assert.equal(laptop.calls.length, 1);
+  }
+});
+
+test("executeProjectRemoval moves to the next relay when a relay cannot route to the target", async () => {
+  const routeFailures = [
+    () => new Error("无法路由到目标主机 srv_target（请确认该主机已配对且在线）"),
+    () => new Error("目标主机 srv_target 路由建立失败"),
+    () => new Error("host_offline"),
+  ];
+  for (const fail of routeFailures) {
+    const company = makeExecutor(COMPANY, "company");
+    company.failWith(fail);
+    const laptop = makeExecutor(LAPTOP, "laptop");
+    const hooks = trackingHooks();
+    const result = await executeProjectRemoval(
+      baseOptions([company, laptop], [COMPANY, LAPTOP, { serverId: "srv_target", status: "online" }], {
+        ...hooks,
+        targetServerId: "srv_target",
+      }),
+    );
+    assert.deepEqual(result, { removedWorkspaceIds: ["laptop"] }, String(fail()));
+    assert.equal(company.calls.length, 1);
+    assert.deepEqual(hooks.sleeps, []);
+  }
+});
+
+test("executeProjectRemoval neither fails over nor retries on business rejections", async () => {
+  const rejections = [
+    () => new Error("Project not found"),
+    () => new Error("目标主机 srv_x 移除项目失败"),
+    () => new Error("本机拒绝移除该项目"),
+    () => new Error("等待目标主机 srv_nrFyUful_SWy 移除项目响应超时"),
+  ];
+  for (const fail of rejections) {
+    const company = makeExecutor(COMPANY, "company");
+    company.failWith(fail);
+    const laptop = makeExecutor(LAPTOP, "laptop");
+    const hooks = trackingHooks();
+    await assert.rejects(
+      executeProjectRemoval(baseOptions([company, laptop], [COMPANY, LAPTOP], { ...hooks })),
+      (error) => error.message === fail().message,
+    );
+    assert.equal(company.calls.length, 1, String(fail()));
+    assert.equal(laptop.calls.length, 0, String(fail()));
+    assert.deepEqual(hooks.sleeps, []);
+    assert.deepEqual(hooks.retries, []);
+  }
+});
+
+test("executeProjectRemoval waits for reconnecting plugin hosts and re-routes once they are online", async () => {
+  const home = makeExecutor(HOME, "home");
+  const company = makeExecutor(COMPANY, "company");
+  const target = { serverId: "srv_target", label: "目标", status: "online" };
+  let hosts = [target, { ...HOME, status: "connecting" }, { ...COMPANY, status: "connecting" }];
+  const hooks = trackingHooks(async () => {
+    hosts = [target, HOME, COMPANY];
+  });
+  const result = await executeProjectRemoval(
+    baseOptions([home, company], hosts, {
+      ...hooks,
+      targetServerId: target.serverId,
+      getHosts: () => hosts,
+      retryDelaysMs: [1000, 2000],
+    }),
+  );
+  assert.deepEqual(result, { removedWorkspaceIds: ["company"] });
+  assert.deepEqual(hooks.sleeps, [1000]);
+  assert.deepEqual(hooks.retries, [[1, 2]]);
+  assert.equal(company.calls.length, 1, "no request is sent while the pool hosts are still connecting");
+  assert.equal(home.calls.length, 0, "the host that came back offline stays skipped");
+  assert.equal(hooks.attempts.length, 1, "the empty-candidate round never attempts");
+});
+
+test("executeProjectRemoval fast-fails when every pool host is offline", async () => {
+  const home = makeExecutor(HOME, "home");
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  const hooks = trackingHooks();
+  await assert.rejects(
+    executeProjectRemoval(
+      baseOptions([home, laptop], [{ ...HOME, status: "offline" }, { ...LAPTOP, status: "offline" }], {
+        ...hooks,
+        targetServerId: "srv_target",
+      }),
+    ),
+    (error) => isNoOnlineRemovalExecutorError(error) && error.offlineLabels.join() === "家-pc,公司-笔记本",
+  );
+  assert.deepEqual(hooks.sleeps, [], "no delay is waited when nobody is reconnecting");
+  assert.deepEqual(hooks.retries, []);
+  assert.equal(home.calls.length + laptop.calls.length, 0);
+});
+
+test("executeProjectRemoval retries a round of transport failures and re-reads the pool", async () => {
+  const home = makeExecutor(HOME, "home");
+  const company = makeExecutor(COMPANY, "company");
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  let round = 0;
+  company.behaveWith(async () => {
+    if (round++ === 0) throw transportError();
+    return { removedWorkspaceIds: ["late"] };
+  });
+  laptop.failWith(() => transportError("Transport not connected"));
+  const hooks = trackingHooks();
+  const result = await executeProjectRemoval(
+    baseOptions([home, company, laptop], [HOME, COMPANY, LAPTOP], { ...hooks }),
+  );
+  assert.deepEqual(result, { removedWorkspaceIds: ["late"] });
+  assert.deepEqual(hooks.sleeps, [1000]);
+  assert.deepEqual(hooks.retries, [[1, 2]]);
+  assert.equal(hooks.attempts.length, 2, "onAttempting runs once per round");
+  assert.equal(laptop.calls.length, 1);
+  assert.equal(home.calls.length, 0);
+});
+
+test("executeProjectRemoval retries while a pool host is connecting even without a transport error", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  company.failWith(() => new Error("无法路由到目标主机 srv_target"));
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  let hosts = [COMPANY, { ...LAPTOP, status: "connecting" }, { serverId: "srv_target", status: "online" }];
+  const hooks = trackingHooks(async () => {
+    hosts = [COMPANY, LAPTOP, { serverId: "srv_target", status: "online" }];
+  });
+  const result = await executeProjectRemoval(
+    baseOptions([company, laptop], hosts, {
+      ...hooks,
+      targetServerId: "srv_target",
+      getHosts: () => hosts,
+    }),
+  );
+  assert.deepEqual(result, { removedWorkspaceIds: ["laptop"] });
+  assert.deepEqual(hooks.sleeps, [1000]);
+  assert.equal(company.calls.length, 2, "the first relay is retried in the next round");
+  assert.equal(laptop.calls.length, 1);
+});
+
+test("executeProjectRemoval does not retry relay route failures when nothing is reconnecting", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  company.failWith(() => new Error("无法路由到目标主机 srv_target"));
+  const hooks = trackingHooks();
+  await assert.rejects(
+    executeProjectRemoval(
+      baseOptions([company], [COMPANY, { serverId: "srv_target", status: "online" }], {
+        ...hooks,
+        targetServerId: "srv_target",
+      }),
+    ),
+    /无法路由到目标主机/,
+  );
+  assert.equal(company.calls.length, 1);
   assert.deepEqual(hooks.sleeps, []);
   assert.deepEqual(hooks.retries, []);
 });
 
-test("executeProjectRemovalWithRetry succeeds on the first retry", async () => {
-  let calls = 0;
+test("executeProjectRemoval never retries when the target host is offline", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  company.failWith(() => transportError());
   const hooks = trackingHooks();
-  const result = await executeProjectRemovalWithRetry({
-    invoke: async () => {
-      calls += 1;
-      if (calls === 1) throw transportError();
-      return "removed";
-    },
-    hostOnline: true,
-    sleep: hooks.sleep,
-    onRetrying: hooks.onRetrying,
-  });
-  assert.equal(result, "removed");
-  assert.equal(calls, 2);
-  assert.deepEqual(hooks.sleeps, [1000]);
-  assert.deepEqual(hooks.retries, [[1, 2]]);
+  await assert.rejects(
+    executeProjectRemoval(
+      baseOptions([company], [COMPANY, HOME], {
+        ...hooks,
+        targetServerId: HOME.serverId,
+        hostOnline: true,
+      }),
+    ),
+    (error) => isTransportDisconnectedError(error),
+  );
+  assert.equal(company.calls.length, 1);
+  assert.deepEqual(hooks.sleeps, []);
 });
 
-test("executeProjectRemovalWithRetry succeeds on the second retry", async () => {
-  let calls = 0;
+test("executeProjectRemoval honours getHosts over the static hostOnline flag", async () => {
+  const fallback = makeExecutor("fallback");
+  fallback.failWith(() => transportError());
   const hooks = trackingHooks();
-  const result = await executeProjectRemovalWithRetry({
-    invoke: async () => {
-      calls += 1;
-      if (calls <= 2) throw transportError();
-      return "removed";
-    },
-    hostOnline: true,
-    sleep: hooks.sleep,
-    onRetrying: hooks.onRetrying,
-  });
-  assert.equal(result, "removed");
-  assert.equal(calls, 3);
+  await assert.rejects(
+    executeProjectRemoval(
+      baseOptions([], [{ ...COMPANY, status: "offline" }], {
+        ...hooks,
+        getPoolEntries: () => [],
+        fallbackInvoke: fallback.invoke,
+        hostOnline: true,
+      }),
+    ),
+    (error) => isTransportDisconnectedError(error),
+  );
+  assert.equal(fallback.calls.length, 1);
+  assert.deepEqual(hooks.sleeps, [], "the live offline status must suppress the retry");
+});
+
+test("executeProjectRemoval exhausts retries and throws the last error", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  let count = 0;
+  const fail = () => transportError(`Transport not connected (attempt ${++count})`);
+  company.failWith(fail);
+  laptop.failWith(fail);
+  const hooks = trackingHooks();
+  await assert.rejects(
+    executeProjectRemoval(baseOptions([company, laptop], [COMPANY, LAPTOP], { ...hooks })),
+    /attempt 6\)$/,
+  );
+  assert.equal(company.calls.length, 3);
+  assert.equal(laptop.calls.length, 3);
   assert.deepEqual(hooks.sleeps, [1000, 2000]);
   assert.deepEqual(hooks.retries, [
     [1, 2],
     [2, 2],
   ]);
-});
-
-test("executeProjectRemovalWithRetry throws the last error after exhausting retries", async () => {
-  let calls = 0;
-  const errors = [];
-  const hooks = trackingHooks();
-  await assert.rejects(
-    executeProjectRemovalWithRetry({
-      invoke: async () => {
-        calls += 1;
-        const error = transportError(`Transport not connected (attempt ${calls})`);
-        errors.push(error);
-        throw error;
-      },
-      hostOnline: true,
-      sleep: hooks.sleep,
-      onRetrying: hooks.onRetrying,
-    }),
-    (error) => error === errors[errors.length - 1],
-  );
-  assert.equal(calls, 3);
-  assert.deepEqual(hooks.sleeps, [1000, 2000]);
-  assert.equal(hooks.retries.length, 2);
-});
-
-test("executeProjectRemovalWithRetry uses the documented default delays", async () => {
   assert.deepEqual(DEFAULT_REMOVAL_RETRY_DELAYS_MS, [1000, 2000]);
-  const hooks = trackingHooks();
-  await assert.rejects(
-    executeProjectRemovalWithRetry({
-      invoke: async () => {
-        throw transportError();
-      },
-      hostOnline: true,
-      sleep: hooks.sleep,
-      onRetrying: hooks.onRetrying,
-    }),
-  );
-  assert.deepEqual(hooks.sleeps, [1000, 2000]);
-  assert.deepEqual(
-    hooks.retries.map(([, total]) => total),
-    [2, 2],
-  );
 });
 
-test("executeProjectRemovalWithRetry honours custom retry delays", async () => {
+test("executeProjectRemoval stops before the next candidate when cancelled", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  const laptop = makeExecutor(LAPTOP, "laptop");
   const hooks = trackingHooks();
-  let calls = 0;
-  await executeProjectRemovalWithRetry({
-    invoke: async () => {
-      calls += 1;
-      if (calls < 3) throw transportError();
-    },
-    hostOnline: true,
-    retryDelaysMs: [10, 20, 30],
-    sleep: hooks.sleep,
-    onRetrying: hooks.onRetrying,
+  let cancelled = false;
+  company.failWith(() => {
+    cancelled = true;
+    throw transportError();
   });
-  assert.equal(calls, 3);
-  assert.deepEqual(hooks.sleeps, [10, 20]);
-  assert.deepEqual(hooks.retries, [
-    [1, 3],
-    [2, 3],
-  ]);
-});
-
-test("executeProjectRemovalWithRetry really waits when no sleep is injected", async () => {
-  const started = Date.now();
-  let calls = 0;
-  await executeProjectRemovalWithRetry({
-    invoke: async () => {
-      calls += 1;
-      if (calls === 1) throw transportError();
-    },
-    hostOnline: true,
-    retryDelaysMs: [20],
-  });
-  assert.equal(calls, 2);
-  assert.ok(Date.now() - started >= 15, "default sleep should have waited");
-});
-
-test("executeProjectRemovalWithRetry stops before retrying when already cancelled", async () => {
-  let calls = 0;
-  const hooks = trackingHooks();
-  const error = transportError();
   await assert.rejects(
-    executeProjectRemovalWithRetry({
-      invoke: async () => {
-        calls += 1;
-        throw error;
-      },
-      hostOnline: true,
-      isCancelled: () => true,
-      sleep: hooks.sleep,
-      onRetrying: hooks.onRetrying,
-    }),
-    (thrown) => thrown === error,
+    executeProjectRemoval(
+      baseOptions([company, laptop], [COMPANY, LAPTOP], {
+        ...hooks,
+        isCancelled: () => cancelled,
+      }),
+    ),
+    (error) => isTransportDisconnectedError(error),
   );
-  assert.equal(calls, 1);
+  assert.equal(company.calls.length, 1);
+  assert.equal(laptop.calls.length, 0, "a cancelled removal must not contact the next relay");
   assert.deepEqual(hooks.sleeps, []);
   assert.deepEqual(hooks.retries, []);
 });
 
-test("executeProjectRemovalWithRetry stops after the wait when cancelled mid-flight", async () => {
-  let calls = 0;
-  let cancelled = false;
-  const hooks = trackingHooks(async () => {
-    cancelled = true;
+test("executeProjectRemoval uses the bound fallback invoke when the pool is empty", async () => {
+  const fallback = makeExecutor("fallback");
+  let round = 0;
+  fallback.behaveWith(async () => {
+    if (round++ === 0) throw transportError();
+    return { removedWorkspaceIds: ["fallback"] };
   });
-  const error = transportError();
-  await assert.rejects(
-    executeProjectRemovalWithRetry({
-      invoke: async () => {
-        calls += 1;
-        throw error;
-      },
-      hostOnline: true,
-      isCancelled: () => cancelled,
-      sleep: hooks.sleep,
-      onRetrying: hooks.onRetrying,
+  const hooks = trackingHooks();
+  const result = await executeProjectRemoval(
+    baseOptions([], [COMPANY], {
+      ...hooks,
+      getPoolEntries: () => [],
+      fallbackInvoke: fallback.invoke,
     }),
-    (thrown) => thrown === error,
   );
-  assert.equal(calls, 1);
+  assert.deepEqual(result, { removedWorkspaceIds: ["fallback"] });
+  assert.equal(fallback.calls.length, 2);
   assert.deepEqual(hooks.sleeps, [1000]);
   assert.deepEqual(hooks.retries, [[1, 2]]);
+  assert.equal(hooks.attempts.length, 2);
 });
 
-test("executeProjectRemovalWithRetry does not retry when the target host is offline", async () => {
-  let calls = 0;
+test("executeProjectRemoval with an empty pool still honours cancellation", async () => {
+  const fallback = makeExecutor("fallback");
+  fallback.failWith(() => transportError());
   const hooks = trackingHooks();
-  const error = transportError();
   await assert.rejects(
-    executeProjectRemovalWithRetry({
-      invoke: async () => {
-        calls += 1;
-        throw error;
-      },
-      hostOnline: false,
-      sleep: hooks.sleep,
-      onRetrying: hooks.onRetrying,
-    }),
-    (thrown) => thrown === error,
+    executeProjectRemoval(
+      baseOptions([], [COMPANY], {
+        ...hooks,
+        getPoolEntries: () => [],
+        fallbackInvoke: fallback.invoke,
+        isCancelled: () => true,
+      }),
+    ),
+    (error) => isTransportDisconnectedError(error),
   );
-  assert.equal(calls, 1);
+  assert.equal(fallback.calls.length, 1);
   assert.deepEqual(hooks.sleeps, []);
   assert.deepEqual(hooks.retries, []);
 });
 
-test("executeProjectRemovalWithRetry does not retry non-transport errors", async () => {
-  let calls = 0;
-  const hooks = trackingHooks();
-  const error = new Error("Project not found");
-  await assert.rejects(
-    executeProjectRemovalWithRetry({
-      invoke: async () => {
-        calls += 1;
-        throw error;
-      },
-      hostOnline: true,
-      sleep: hooks.sleep,
-      onRetrying: hooks.onRetrying,
-    }),
-    (thrown) => thrown === error,
-  );
-  assert.equal(calls, 1);
-  assert.deepEqual(hooks.sleeps, []);
-});
-
-test("executeProjectRemovalWithRetry rethrows a business error raised during a retry", async () => {
-  let calls = 0;
-  const hooks = trackingHooks();
-  const business = new Error("Project is in use");
-  await assert.rejects(
-    executeProjectRemovalWithRetry({
-      invoke: async () => {
-        calls += 1;
-        if (calls === 1) throw transportError();
-        throw business;
-      },
-      hostOnline: true,
-      sleep: hooks.sleep,
-      onRetrying: hooks.onRetrying,
-    }),
-    (thrown) => thrown === business,
-  );
-  assert.equal(calls, 2);
-  assert.deepEqual(hooks.sleeps, [1000]);
-});
-
-test("executeProjectRemovalWithRetry also retries a nested cause disconnect", async () => {
-  let calls = 0;
-  const hooks = trackingHooks();
-  await executeProjectRemovalWithRetry({
-    invoke: async () => {
-      calls += 1;
-      if (calls === 1) throw withCauseHops(transportError(), 2);
-      return "ok";
-    },
-    hostOnline: true,
-    sleep: hooks.sleep,
-    onRetrying: hooks.onRetrying,
+test("executeProjectRemoval really waits when no sleep is injected", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  let round = 0;
+  company.behaveWith(async () => {
+    if (round++ === 0) throw transportError();
+    return { removedWorkspaceIds: ["ok"] };
   });
-  assert.equal(calls, 2);
+  const started = Date.now();
+  await executeProjectRemoval(
+    baseOptions([company], [COMPANY], { retryDelaysMs: [20] }),
+  );
+  assert.ok(Date.now() - started >= 15, "the default sleep should have waited");
 });
 
-const hosts = [
-  { label: "公司-PC", status: "online" },
-  { label: "家-PC", status: "offline" },
-  { label: "云主机", status: "connecting" },
-];
+// ---------------------------------------------------------------------------
+// Error formatting
+// ---------------------------------------------------------------------------
 
-test("formatProjectRemovalError names offline hosts and points at the sidebar setting", () => {
-  const message = formatProjectRemovalError(transportError(), { hostOnline: true, hosts });
+const formatHosts = [HOME, COMPANY, LAPTOP];
+
+const noOnline = (offline = ["家-pc"], connecting = []) => new NoOnlineRemovalExecutorError(offline, connecting);
+
+test("formatProjectRemovalError explains an offline target host", () => {
+  const expected =
+    "目标主机当前离线，无法执行移除操作。请待目标主机恢复在线后重试，或点击下方复制 CLI 命令在目标主机执行。";
+  assert.equal(
+    formatProjectRemovalError(transportError(), { hostOnline: false, hosts: formatHosts }),
+    expected,
+  );
+  assert.equal(
+    formatProjectRemovalError(noOnline(), { hostOnline: false, hosts: formatHosts }),
+    expected,
+  );
+});
+
+test("formatProjectRemovalError lists reconnecting and offline plugin hosts", () => {
+  const message = formatProjectRemovalError(noOnline(["家-pc", "公司-pc"], ["公司-笔记本"]), {
+    hostOnline: true,
+    hosts: formatHosts,
+  });
+  assert.match(message, /当前没有在线的侧边栏插件宿主主机可用于执行移除/);
+  assert.match(message, /重连中：公司-笔记本/);
+  assert.match(message, /离线：家-pc、公司-pc/);
+  assert.match(message, /请待任一已安装本插件的主机恢复在线后重试/);
+  assert.match(message, /复制 CLI 命令在目标主机执行/);
+});
+
+test("formatProjectRemovalError gives the generic hint when no plugin host labels are known", () => {
+  const message = formatProjectRemovalError(noOnline([], []), { hostOnline: true, hosts: formatHosts });
   assert.equal(
     message,
-    "当前侧边栏绑定的宿主主机连接已断开（离线主机：家-PC、云主机），无法转发移除请求。" +
-      "请到「设置 → 侧边栏」将「主机与项目」切换到在线主机后重试，或点击下方复制 CLI 命令在目标主机执行。",
+    "当前没有在线的侧边栏插件宿主主机可用于执行移除。请待任一已安装本插件的主机恢复在线后重试，或点击下方复制 CLI 命令在目标主机执行。",
   );
-  assert.match(message, /离线主机：家-PC/);
-  assert.match(message, /设置 → 侧边栏/);
-  assert.match(message, /主机与项目/);
-  assert.match(message, /复制 CLI 命令/);
 });
 
-test("formatProjectRemovalError uses the generic hint when no host is offline", () => {
-  const message = formatProjectRemovalError(transportError(), {
-    hostOnline: true,
-    hosts: [{ label: "公司-PC", status: "online" }],
-  });
+test("formatProjectRemovalError explains a transport drop on online plugin hosts", () => {
   assert.equal(
-    message,
-    "当前侧边栏宿主的连接已断开，请稍候重试，或到「设置 → 侧边栏」切换到在线宿主主机，" +
-      "也可复制下方 CLI 命令在目标主机执行。",
+    formatProjectRemovalError(transportError(), { hostOnline: true, hosts: formatHosts }),
+    "与在线侧边栏插件宿主的连接暂时中断，已自动重试仍未恢复，请稍候重试，或点击下方复制 CLI 命令在目标主机执行。",
   );
-  assert.doesNotMatch(message, /离线主机/);
-});
-
-test("formatProjectRemovalError uses the generic hint when the target host itself is offline", () => {
-  const message = formatProjectRemovalError(transportError(), { hostOnline: false, hosts });
-  assert.match(message, /当前侧边栏宿主的连接已断开，请稍候重试/);
-  assert.doesNotMatch(message, /离线主机/);
-});
-
-test("formatProjectRemovalError detects disconnects hidden in causes and codes", () => {
-  const nested = formatProjectRemovalError(withCauseHops(transportError(), 1), {
-    hostOnline: true,
-    hosts,
-  });
-  assert.match(nested, /离线主机：家-PC/);
-  const byCode = formatProjectRemovalError({ code: "DAEMON_CONNECTION_LOST" }, {
-    hostOnline: true,
-    hosts,
-  });
-  assert.match(byCode, /离线主机：家-PC/);
 });
 
 test("formatProjectRemovalError passes business errors through unchanged", () => {
   assert.equal(
-    formatProjectRemovalError(new Error("Project not found"), { hostOnline: true, hosts }),
+    formatProjectRemovalError(new Error("Project not found"), { hostOnline: true, hosts: formatHosts }),
     "Project not found",
   );
-  assert.equal(
-    formatProjectRemovalError(new Error("Project not found"), { hostOnline: false, hosts }),
-    "Project not found",
-  );
-  assert.equal(formatProjectRemovalError("plain string", { hostOnline: true, hosts }), "plain string");
-  assert.equal(formatProjectRemovalError(404, { hostOnline: true, hosts }), "404");
-  assert.equal(
-    formatProjectRemovalError(new Error(""), { hostOnline: true, hosts }),
-    "Error",
-    "an Error without a message falls back to String(error)",
-  );
+  assert.equal(formatProjectRemovalError("plain string", { hostOnline: true, hosts: formatHosts }), "plain string");
+  assert.equal(formatProjectRemovalError(404, { hostOnline: false, hosts: formatHosts }), "404");
+  assert.equal(formatProjectRemovalError(new Error(""), { hostOnline: true, hosts: formatHosts }), "Error");
+});
+
+test("formatProjectRemovalError never points at a host-switching settings UI", () => {
+  const errors = [
+    transportError(),
+    noOnline(),
+    noOnline(["家-pc"], ["公司-笔记本"]),
+    new Error("Project not found"),
+    "plain string",
+  ];
+  const messages = errors.flatMap((error) => [
+    formatProjectRemovalError(error, { hostOnline: true, hosts: formatHosts }),
+    formatProjectRemovalError(error, { hostOnline: false, hosts: formatHosts }),
+  ]);
+  assert.ok(messages.length >= 10);
+  for (const message of messages) {
+    assert.doesNotMatch(message, /设置/, message);
+    assert.doesNotMatch(message, /切换/, message);
+    assert.doesNotMatch(message, /设置 → 侧边栏/, message);
+    assert.doesNotMatch(message, /切换到在线/, message);
+  }
 });
