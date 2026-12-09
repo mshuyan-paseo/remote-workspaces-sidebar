@@ -1299,6 +1299,18 @@ function ProjectPopoverMenu({
     }
   };
 
+  const handleCopyCliCommand = async () => {
+    if (busy) return;
+    try {
+      await copyText(cliDeleteCommand);
+      if (!mountedRef.current) return;
+      toast.show("已复制 CLI 删除命令", { variant: "success" });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleConfirmRemove = async () => {
     if (busy) return;
     setBusy(true);
@@ -1329,12 +1341,14 @@ function ProjectPopoverMenu({
         hosts: hostsRef.current,
       });
       toast.error(message);
+      // Persist the freshly-read status so a retry does not fall back to the
+      // value captured when the menu was opened.
       onChangeAction({
         target: "project",
         kind: "remove",
         ref: action.ref,
         workspaceCount: action.workspaceCount,
-        hostOnline: action.hostOnline,
+        hostOnline: liveHostOnline,
         anchor: action.anchor,
         errorMessage: message,
       });
@@ -1414,11 +1428,7 @@ function ProjectPopoverMenu({
                 color={theme.colors.foreground}
                 theme={theme}
                 disabled={busy}
-                onPress={() => {
-                  void copyText(cliDeleteCommand).then(() => {
-                    toast.show("已复制 CLI 删除命令", { variant: "success" });
-                  });
-                }}
+                onPress={() => void handleCopyCliCommand()}
               />
             </View>
           )}
@@ -1470,7 +1480,7 @@ export function HostTreeSidebarView({
     return map;
   }, [hosts]);
 
-  // Feature-guard useAgents for older hosts that may not expose it (manifest requires >=0.17.3).
+  // Feature-guard useAgents defensively; 0.20.3 hosts expose it, but the guard costs nothing.
   const useAgentsHook = typeof useAgents === "function" ? useAgents : undefined;
 
   // One subscription carries workspace membership and cross-host lineage metadata alike:
