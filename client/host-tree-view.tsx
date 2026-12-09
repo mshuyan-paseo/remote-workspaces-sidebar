@@ -16,7 +16,8 @@ import {
   useWorkspaces,
 } from "@getpaseo/plugin/client";
 import { Icon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { executeProjectRemovalWithRetry, formatProjectRemovalError } from "./project-removal.ts";
 import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
 import {
   ActivityIndicator,
@@ -1257,13 +1258,26 @@ function ProjectPopoverMenu({
   const toast = useToast();
   const project = useProject(action.ref);
   const removeProject = useRpc(removeProjectRpc);
+  // Live hosts feed the offline-host diagnostic; the hook is read here so the
+  // parent props stay unchanged for older callers.
+  const hosts = useHosts();
   const [busy, setBusy] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  // Async RPC callbacks must not touch state or props after the popover closes.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   if (!project) return null;
 
   const width = action.kind === "remove" ? 244 : 184;
+  // Error state needs room for a multi-line Chinese diagnostic plus the CLI copy row.
   const estimatedHeight =
-    action.kind === "remove" ? (action.errorMessage ? 188 : 140) : 84;
+    action.kind === "remove" ? (action.errorMessage ? 268 : 140) : 84;
   const cliDeleteCommand = `paseo project delete ${action.ref.id}`;
 
   const handleCopyPath = async () => {
@@ -1271,12 +1285,14 @@ function ProjectPopoverMenu({
     setBusy(true);
     try {
       await copyText(project.rootPath);
+      if (!mountedRef.current) return;
       toast.show("已复制项目路径", { variant: "success" });
       onClose();
     } catch (err) {
+      if (!mountedRef.current) return;
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -1284,11 +1300,26 @@ function ProjectPopoverMenu({
     if (busy) return;
     setBusy(true);
     try {
-      await removeProject({ serverId: action.ref.hostId, projectId: action.ref.id });
+      await executeProjectRemovalWithRetry({
+        invoke: () => {
+          if (mountedRef.current) setRetrying(false);
+          return removeProject({ serverId: action.ref.hostId, projectId: action.ref.id });
+        },
+        hostOnline: action.hostOnline,
+        isCancelled: () => !mountedRef.current,
+        onRetrying: () => {
+          if (mountedRef.current) setRetrying(true);
+        },
+      });
+      if (!mountedRef.current) return;
       toast.show("已移除项目（磁盘文件未改动）", { variant: "success" });
       onClose();
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      if (!mountedRef.current) return;
+      const message = formatProjectRemovalError(err, {
+        hostOnline: action.hostOnline,
+        hosts,
+      });
       toast.error(message);
       onChangeAction({
         target: "project",
@@ -1300,7 +1331,10 @@ function ProjectPopoverMenu({
         errorMessage: message,
       });
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setRetrying(false);
+        setBusy(false);
+      }
     }
   };
 
@@ -1361,7 +1395,7 @@ function ProjectPopoverMenu({
           {Boolean(action.errorMessage) && (
             <View style={{ gap: 4 }}>
               <Text
-                numberOfLines={3}
+                numberOfLines={6}
                 style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusDanger }}
               >
                 {action.errorMessage}
@@ -1390,7 +1424,7 @@ function ProjectPopoverMenu({
               onPress={onClose}
             />
             <AnchorCompactButton
-              label={busy ? "移除中..." : "确认移除"}
+              label={busy ? (retrying ? "重连中..." : "移除中...") : "确认移除"}
               borderColor={theme.colors.statusDanger}
               backgroundColor={theme.colors.statusDanger}
               textColor={theme.colors.accentForeground}
