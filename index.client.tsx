@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { HostTreeSidebarView } from "./client/host-tree-view.tsx";
 import { HostTreeSettingsScreen } from "./client/settings-screen.tsx";
+import { registerWorkspaceSubagentsHeaderButtons } from "./client/workspace-subagents-button.tsx";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
@@ -16,6 +17,7 @@ export default function contribute(client: PluginClientContext) {
       icon: "Server",
       Component: HostTreeSettingsScreen,
     }),
+    registerWorkspaceSubagentsHeaderButtons(client),
   ];
   return () => {
     for (const cleanup of cleanups.reverse()) cleanup();

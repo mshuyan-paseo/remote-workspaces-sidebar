@@ -21,8 +21,11 @@ import {
   decodeProjectGroupMeta,
   deriveCrossHostRelationships,
   deriveCrossHostRelationshipsFromAgents,
+  deriveWorkspaceAgentActivity,
+  deriveWorkspaceAgentActivityFromAgents,
   encodeAgentLineageMeta,
   encodeProjectGroupMeta,
+  formatWorkspaceAgentsButtonText,
   indicatorColor,
   indicatorVisual,
   isActiveWorkspace,
@@ -91,7 +94,7 @@ function makeAgent(hostId, id, workspace, opts = {}) {
     provider: "default",
     status: opts.status ?? "running",
     backgroundWork: opts.backgroundWork ?? { count: 0 },
-    background: false,
+    background: opts.background ?? false,
     createdAt: opts.createdAt ?? "2026-12-01T00:00:00Z",
     updatedAt: opts.updatedAt ?? "2026-12-01T00:00:00Z",
     lastActivityAt: opts.lastActivityAt ?? "2026-12-01T00:00:00Z",
@@ -852,6 +855,9 @@ test("agent lineage metadata round-trips, prefers explicit parent id, and falls 
     indicator: "running",
     activeIndicator: "running",
     title: "子任务",
+    workspaceId: "ws1",
+    background: false,
+    lastActivityAt: Date.parse("2026-12-01T00:00:00Z"),
   });
 
   const explicit = makeAgent("h1", "child2", ws, {
@@ -1238,4 +1244,505 @@ test("assembleHostTree counts cross-host-activated workspaces exactly once", () 
   assert.equal(tree[0].indicator, "running");
   assert.equal(tree[0].projects[0].activeCount, 1);
   assert.equal(tree[0].projects[0].indicator, "running");
+});
+
+// --- Workspace session & subagent header-button overview (v0.6.0 dispatch) ---
+
+function makeOverviewScenario() {
+  const pA = makeProject("hA", "pA", "main-repo");
+  const pB = makeProject("hB", "pB", "worker-repo");
+  const wsA = makeWorkspace("hA", pA, "ws-a");
+  const wsB = makeWorkspace("hB", pB, "ws-b");
+  return { pA, pB, wsA, wsB };
+}
+
+function overviewOf(agents, hostId, workspaceId, onlineHostIds) {
+  return deriveWorkspaceAgentActivityFromAgents({ agents, hostId, workspaceId, onlineHostIds });
+}
+
+test("overview: empty workspace yields zero counts, null subagent indicator, done effective", () => {
+  const { wsB } = makeOverviewScenario();
+  const empty = overviewOf([], "hA", "ws-a");
+  assert.deepEqual(empty, {
+    sessions: [],
+    totalSessionCount: 0,
+    activeSubagentCount: 0,
+    crossHostSubagentCount: 0,
+    localSubagentCount: 0,
+    activeSessionCount: 0,
+    subagentIndicator: null,
+    effectiveIndicator: "done",
+  });
+
+  // Agents living in another workspace must not leak into this overview.
+  const elsewhere = makeAgent("hA", "agent-elsewhere", wsB, { status: "running" });
+  const stillEmpty = overviewOf([elsewhere], "hA", "ws-a");
+  assert.equal(stillEmpty.totalSessionCount, 0);
+  assert.equal(stillEmpty.activeSubagentCount, 0);
+  assert.equal(stillEmpty.effectiveIndicator, "done");
+});
+
+test("overview: lone top-level sessions keep their own indicator across all five states", () => {
+  const { wsA } = makeOverviewScenario();
+  const cases = [
+    { opts: { status: "idle" }, own: "done" },
+    { opts: { status: "running" }, own: "running" },
+    { opts: { status: "error" }, own: "failed" },
+    { opts: { status: "idle", requiresAttention: true, attentionReason: "finished" }, own: "attention" },
+    { opts: { status: "idle", requiresAttention: true, attentionReason: "permission" }, own: "needs_input" },
+  ];
+  for (const { opts, own } of cases) {
+    const agent = makeAgent("hA", "agent-solo", wsA, opts);
+    const overview = overviewOf([agent], "hA", "ws-a");
+    assert.equal(overview.totalSessionCount, 1);
+    const session = overview.sessions[0];
+    assert.equal(session.agentId, "agent-solo");
+    assert.deepEqual(session.activeChildren, []);
+    assert.equal(session.ownIndicator, own);
+    assert.equal(session.childrenIndicator, null);
+    assert.equal(session.effectiveIndicator, own);
+    assert.equal(session.localActiveCount, 0);
+    assert.equal(session.crossHostActiveCount, 0);
+    assert.equal(session.isDelegatedFromOtherHost, false);
+    assert.equal(overview.activeSubagentCount, 0);
+    assert.equal(overview.subagentIndicator, null);
+    assert.equal(overview.effectiveIndicator, own);
+    assert.equal(overview.activeSessionCount, own === "running" || own === "needs_input" ? 1 : 0);
+  }
+});
+
+test("overview: same-workspace child folds into its parent instead of listing twice", () => {
+  const { wsA } = makeOverviewScenario();
+  const parent = makeAgent("hA", "agent-parent", wsA, { status: "running", title: "主会话" });
+  const child = makeAgent("hA", "agent-child", wsA, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    title: "本地子任务",
+  });
+  const overview = overviewOf([parent, child], "hA", "ws-a");
+  assert.equal(overview.totalSessionCount, 1);
+  const session = overview.sessions[0];
+  assert.equal(session.agentId, "agent-parent");
+  assert.equal(session.activeChildren.length, 1);
+  assert.equal(session.activeChildren[0].agentId, "agent-child");
+  assert.equal(session.activeChildren[0].isCrossHost, false);
+  assert.equal(session.activeChildren[0].workspaceId, "ws-a");
+  assert.equal(session.localActiveCount, 1);
+  assert.equal(session.crossHostActiveCount, 0);
+  assert.equal(session.childrenIndicator, "running");
+  assert.equal(overview.activeSubagentCount, 1);
+  assert.equal(overview.localSubagentCount, 1);
+  assert.equal(overview.crossHostSubagentCount, 0);
+  assert.equal(overview.subagentIndicator, "running");
+
+  // An idle parent is elevated to running by its local active child.
+  const idleParent = makeAgent("hA", "agent-parent", wsA, { status: "idle" });
+  const elevated = overviewOf([idleParent, child], "hA", "ws-a");
+  assert.equal(elevated.sessions[0].ownIndicator, "done");
+  assert.equal(elevated.sessions[0].effectiveIndicator, "running");
+
+  // A needs_input local child also folds in and wins severity.
+  const permChild = makeAgent("hA", "agent-perm", wsA, {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    parentAgentId: "agent-parent",
+  });
+  const mixed = overviewOf([parent, child, permChild], "hA", "ws-a");
+  assert.equal(mixed.totalSessionCount, 1);
+  assert.equal(mixed.sessions[0].activeChildren.length, 2);
+  assert.equal(mixed.sessions[0].activeChildren[0].agentId, "agent-perm");
+  assert.equal(mixed.sessions[0].effectiveIndicator, "needs_input");
+  assert.equal(mixed.subagentIndicator, "needs_input");
+});
+
+test("overview: cross-host direct child elevates an idle parent and is flagged cross-host", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const parent = makeAgent("hA", "agent-parent", wsA, { status: "idle" });
+  const child = makeAgent("hB", "agent-child", wsB, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+    title: "跨主机子任务",
+  });
+  const overview = overviewOf([parent, child], "hA", "ws-a");
+  assert.equal(overview.totalSessionCount, 1);
+  const session = overview.sessions[0];
+  assert.equal(session.ownIndicator, "done");
+  assert.equal(session.effectiveIndicator, "running");
+  assert.equal(session.childrenIndicator, "running");
+  assert.equal(session.crossHostActiveCount, 1);
+  assert.equal(session.localActiveCount, 0);
+  assert.equal(session.activeChildren[0].isCrossHost, true);
+  assert.equal(session.activeChildren[0].hostId, "hB");
+  assert.equal(session.activeChildren[0].title, "跨主机子任务");
+  assert.equal(overview.activeSubagentCount, 1);
+  assert.equal(overview.crossHostSubagentCount, 1);
+  assert.equal(overview.localSubagentCount, 0);
+  assert.equal(overview.subagentIndicator, "running");
+  assert.equal(overview.effectiveIndicator, "running");
+  assert.equal(overview.activeSessionCount, 1);
+
+  // The child's own workspace overview lists the child as a delegated top-level session.
+  const childSide = overviewOf([parent, child], "hB", "ws-b");
+  assert.equal(childSide.totalSessionCount, 1);
+  assert.equal(childSide.sessions[0].agentId, "agent-child");
+  assert.equal(childSide.sessions[0].isDelegatedFromOtherHost, true);
+  assert.deepEqual(childSide.sessions[0].activeChildren, []);
+});
+
+test("overview: multi-hop cross-host chains penetrate idle intermediates and other workspaces", () => {
+  const { pB, wsA, wsB } = makeOverviewScenario();
+  const wsD = makeWorkspace("hB", pB, "ws-d");
+  const agentA = makeAgent("hA", "agent-a", wsA, { status: "idle", title: "主会话 A" });
+  const agentB = makeAgent("hB", "agent-b", wsB, {
+    status: "idle",
+    parentAgentId: "agent-a",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const agentC = makeAgent("hB", "agent-c", wsB, { status: "running", parentAgentId: "agent-b" });
+  const agentD = makeAgent("hB", "agent-d", wsD, { status: "running", parentAgentId: "agent-b" });
+  const agents = [agentA, agentB, agentC, agentD];
+
+  const top = overviewOf(agents, "hA", "ws-a");
+  assert.equal(top.totalSessionCount, 1);
+  assert.equal(top.sessions[0].agentId, "agent-a");
+  assert.deepEqual(
+    top.sessions[0].activeChildren.map((c) => c.agentId).sort(),
+    ["agent-c", "agent-d"],
+  );
+  assert.ok(top.sessions[0].activeChildren.every((c) => c.isCrossHost));
+  assert.equal(top.sessions[0].crossHostActiveCount, 2);
+  assert.equal(top.activeSubagentCount, 2);
+  assert.equal(top.crossHostSubagentCount, 2);
+  assert.equal(top.localSubagentCount, 0);
+  assert.equal(top.effectiveIndicator, "running");
+
+  // The intermediate's own workspace sees both of its local children (C in ws-b, D in ws-d:
+  // descendant aggregation follows lineage, not the descendant's workspace); B is delegated from hA.
+  const mid = overviewOf(agents, "hB", "ws-b");
+  assert.equal(mid.totalSessionCount, 1);
+  assert.equal(mid.sessions[0].agentId, "agent-b");
+  assert.equal(mid.sessions[0].isDelegatedFromOtherHost, true);
+  assert.deepEqual(mid.sessions[0].activeChildren.map((c) => c.agentId), ["agent-c", "agent-d"]);
+  assert.ok(mid.sessions[0].activeChildren.every((c) => !c.isCrossHost));
+  assert.equal(mid.sessions[0].localActiveCount, 2);
+  assert.equal(mid.activeSubagentCount, 2);
+
+  // The sibling workspace sees only D.
+  const sibling = overviewOf(agents, "hB", "ws-d");
+  assert.equal(sibling.totalSessionCount, 1);
+  assert.equal(sibling.sessions[0].agentId, "agent-d");
+  assert.deepEqual(sibling.sessions[0].activeChildren, []);
+});
+
+test("overview: failed parent is never downgraded by a running cross-host child", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const parent = makeAgent("hA", "agent-parent", wsA, { status: "error" });
+  const child = makeAgent("hB", "agent-child", wsB, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const overview = overviewOf([parent, child], "hA", "ws-a");
+  const session = overview.sessions[0];
+  assert.equal(session.ownIndicator, "failed");
+  assert.equal(session.effectiveIndicator, "failed");
+  assert.equal(session.childrenIndicator, "running");
+  assert.equal(session.activeChildren.length, 1);
+  assert.equal(overview.subagentIndicator, "running");
+  assert.equal(overview.activeSubagentCount, 1);
+  assert.equal(overview.effectiveIndicator, "failed");
+  // failed is not an "active session" for the running/needs_input counter.
+  assert.equal(overview.activeSessionCount, 0);
+});
+
+test("overview: needs_input outranks running and failed everywhere", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const parent = makeAgent("hA", "agent-parent", wsA, { status: "error" });
+  const runningChild = makeAgent("hB", "agent-run", wsB, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const permChild = makeAgent("hB", "agent-perm", wsB, {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const overview = overviewOf([parent, runningChild, permChild], "hA", "ws-a");
+  const session = overview.sessions[0];
+  assert.equal(session.effectiveIndicator, "needs_input");
+  assert.equal(session.childrenIndicator, "needs_input");
+  assert.deepEqual(session.activeChildren.map((c) => c.indicator), ["needs_input", "running"]);
+  assert.equal(overview.subagentIndicator, "needs_input");
+  assert.equal(overview.effectiveIndicator, "needs_input");
+  assert.equal(overview.activeSessionCount, 1);
+});
+
+test("overview: offline hosts' stale active descendants are ignored when onlineHostIds is given", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const parent = makeAgent("hA", "agent-parent", wsA, { status: "idle" });
+  const child = makeAgent("hB", "agent-child", wsB, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const agents = [parent, child];
+  const onlyParentOnline = overviewOf(agents, "hA", "ws-a", new Set(["hA"]));
+  assert.equal(onlyParentOnline.activeSubagentCount, 0);
+  assert.equal(onlyParentOnline.sessions[0].effectiveIndicator, "done");
+  assert.deepEqual(onlyParentOnline.sessions[0].activeChildren, []);
+  const noneOnline = overviewOf(agents, "hA", "ws-a", new Set());
+  assert.equal(noneOnline.activeSubagentCount, 0);
+  const bothOnline = overviewOf(agents, "hA", "ws-a", new Set(["hA", "hB"]));
+  assert.equal(bothOnline.activeSubagentCount, 1);
+  const noFilter = overviewOf(agents, "hA", "ws-a");
+  assert.equal(noFilter.activeSubagentCount, 1);
+});
+
+test("overview: self-loops and mutual parent cycles terminate without double listing", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const self = makeAgent("hA", "agent-self", wsA, { status: "running", parentAgentId: "agent-self" });
+  const selfOverview = overviewOf([self], "hA", "ws-a");
+  assert.equal(selfOverview.totalSessionCount, 1);
+  assert.equal(selfOverview.sessions[0].agentId, "agent-self");
+  assert.deepEqual(selfOverview.sessions[0].activeChildren, []);
+  assert.equal(selfOverview.activeSubagentCount, 0);
+
+  const x = makeAgent("hA", "agent-x", wsA, {
+    status: "running",
+    parentAgentId: "agent-y",
+    labels: { "paseo.parent-server-id": "hB" },
+  });
+  const y = makeAgent("hB", "agent-y", wsB, {
+    status: "idle",
+    parentAgentId: "agent-x",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const crossCycle = overviewOf([x, y], "hA", "ws-a");
+  assert.equal(crossCycle.totalSessionCount, 1);
+  assert.equal(crossCycle.sessions[0].agentId, "agent-x");
+  assert.equal(crossCycle.activeSubagentCount, 0);
+
+  // Mutual cycle inside one workspace: both members claim an in-set ancestor, so neither is
+  // listed; the derivation must still terminate with a coherent empty overview.
+  const u = makeAgent("hA", "agent-u", wsA, { status: "running", parentAgentId: "agent-v" });
+  const v = makeAgent("hA", "agent-v", wsA, { status: "running", parentAgentId: "agent-u" });
+  const sameWsCycle = overviewOf([u, v], "hA", "ws-a");
+  assert.equal(sameWsCycle.totalSessionCount, 0);
+  assert.equal(sameWsCycle.activeSubagentCount, 0);
+  assert.equal(sameWsCycle.effectiveIndicator, "done");
+});
+
+test("overview: finished, error, closed, or unread-finished children never count as active", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const parent = makeAgent("hA", "agent-parent", wsA, { status: "idle" });
+  const terminalOpts = [
+    { status: "idle" },
+    { status: "closed" },
+    { status: "error" },
+    { status: "idle", requiresAttention: true, attentionReason: "finished" },
+    { status: "closed", requiresAttention: true, attentionReason: "finished" },
+    { status: "error", requiresAttention: true, attentionReason: "error" },
+  ];
+  for (const opts of terminalOpts) {
+    const child = makeAgent("hB", "agent-child", wsB, {
+      ...opts,
+      parentAgentId: "agent-parent",
+      labels: { "paseo.parent-server-id": "hA" },
+    });
+    const overview = overviewOf([parent, child], "hA", "ws-a");
+    assert.equal(overview.activeSubagentCount, 0);
+    assert.equal(overview.subagentIndicator, null);
+    assert.deepEqual(overview.sessions[0].activeChildren, []);
+    assert.equal(overview.sessions[0].effectiveIndicator, "done");
+  }
+});
+
+test("overview: background agents are neither top-level sessions nor active subagents", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const visible = makeAgent("hA", "agent-visible", wsA, { status: "idle" });
+  const bgTop = makeAgent("hA", "agent-bg-top", wsA, { status: "running", background: true });
+  const bgChild = makeAgent("hB", "agent-bg-child", wsB, {
+    status: "running",
+    background: true,
+    parentAgentId: "agent-visible",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const overview = overviewOf([visible, bgTop, bgChild], "hA", "ws-a");
+  assert.equal(overview.totalSessionCount, 1);
+  assert.equal(overview.sessions[0].agentId, "agent-visible");
+  assert.equal(overview.activeSubagentCount, 0);
+  assert.equal(overview.sessions[0].effectiveIndicator, "done");
+
+  // A background parent does not swallow its visible child into a hidden session: the child
+  // has no non-background in-workspace ancestor, so it stands as its own top-level session.
+  const bgParent = makeAgent("hA", "agent-bg-parent", wsA, { status: "idle", background: true });
+  const visibleChild = makeAgent("hA", "agent-visible-child", wsA, {
+    status: "running",
+    parentAgentId: "agent-bg-parent",
+  });
+  const childOverview = overviewOf([bgParent, visibleChild], "hA", "ws-a");
+  assert.equal(childOverview.totalSessionCount, 1);
+  assert.equal(childOverview.sessions[0].agentId, "agent-visible-child");
+});
+
+test("overview: sessions sort by severity, active-children presence, recency, then title and id", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const mk = (id, opts) => makeAgent("hA", id, wsA, opts);
+  const crossChild = (parentId, id) =>
+    makeAgent("hB", id, wsB, {
+      status: "running",
+      parentAgentId: parentId,
+      labels: { "paseo.parent-server-id": "hA" },
+    });
+
+  const needs = mk("s-needs", {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    lastActivityAt: "2026-12-01T00:00:00Z",
+  });
+  // Same severity (running via child) and same timestamp: the one WITH active children wins.
+  const withChild = mk("s-with-child", { status: "idle", lastActivityAt: "2026-12-05T00:00:00Z" });
+  const plainRunning = mk("s-running", { status: "running", lastActivityAt: "2026-12-05T00:00:00Z" });
+  // Same severity, no children: newer activity first.
+  const doneNew = mk("s-done-new", { status: "idle", lastActivityAt: "2026-12-06T00:00:00Z", title: "Zulu" });
+  const doneOld = mk("s-done-old", { status: "idle", lastActivityAt: "2026-12-02T00:00:00Z", title: "Alpha" });
+  // Same severity and timestamp: title then agentId lexicographic.
+  const doneTieB = mk("s-tie-b", { status: "idle", lastActivityAt: "2026-12-03T00:00:00Z", title: "Beta" });
+  const doneTieA = mk("s-tie-a", { status: "idle", lastActivityAt: "2026-12-03T00:00:00Z", title: "Alpha" });
+
+  const overview = overviewOf(
+    [needs, withChild, crossChild("s-with-child", "c-1"), plainRunning, doneNew, doneOld, doneTieB, doneTieA],
+    "hA",
+    "ws-a",
+  );
+  assert.deepEqual(
+    overview.sessions.map((s) => s.agentId),
+    ["s-needs", "s-with-child", "s-running", "s-done-new", "s-tie-a", "s-tie-b", "s-done-old"],
+  );
+  assert.equal(overview.effectiveIndicator, "needs_input");
+  assert.equal(overview.activeSessionCount, 3);
+});
+
+test("overview: duplicate lineage entries dedupe by agentRef.key per session and globally", () => {
+  const { wsA, wsB } = makeOverviewScenario();
+  const parent = makeAgent("hA", "agent-parent", wsA, { status: "idle" });
+  const child = makeAgent("hB", "agent-child", wsB, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const entries = [parent, child, child].map((agent) => ({
+    ref: agent.ref,
+    meta: decodeAgentLineageMeta(encodeAgentLineageMeta(agent)),
+  }));
+  const overview = deriveWorkspaceAgentActivity({ entries, hostId: "hA", workspaceId: "ws-a" });
+  assert.equal(overview.totalSessionCount, 1);
+  assert.equal(overview.sessions[0].activeChildren.length, 1);
+  assert.equal(overview.activeSubagentCount, 1);
+  assert.equal(overview.crossHostSubagentCount, 1);
+});
+
+test("overview: lineage round-trip carries new fields and legacy metas decode with safe defaults", () => {
+  const { wsA } = makeOverviewScenario();
+  const agent = makeAgent("hA", "agent-new", wsA, {
+    status: "running",
+    background: true,
+    lastActivityAt: "2026-12-05T06:00:00Z",
+  });
+  const meta = decodeAgentLineageMeta(encodeAgentLineageMeta(agent));
+  assert.equal(meta.workspaceId, "ws-a");
+  assert.equal(meta.background, true);
+  assert.equal(meta.lastActivityAt, Date.parse("2026-12-05T06:00:00Z"));
+
+  // lastActivityAt falls back to updatedAt then createdAt when missing.
+  const noActivity = makeAgent("hA", "agent-fallback", wsA, {
+    lastActivityAt: "",
+    updatedAt: "2026-12-04T00:00:00Z",
+  });
+  assert.equal(
+    decodeAgentLineageMeta(encodeAgentLineageMeta(noActivity)).lastActivityAt,
+    Date.parse("2026-12-04T00:00:00Z"),
+  );
+
+  // Legacy JSON without the three new fields decodes with safe defaults and still matches the
+  // workspace through the workspaceKey suffix fallback.
+  const legacyTitle = JSON.stringify({
+    workspaceKey: "hA:workspace:ws-a",
+    parentAgentId: null,
+    parentServerId: null,
+    indicator: "running",
+    activeIndicator: "running",
+    title: "旧格式会话",
+  });
+  const legacyMeta = decodeAgentLineageMeta(legacyTitle);
+  assert.equal(legacyMeta.workspaceId, "");
+  assert.equal(legacyMeta.background, false);
+  assert.equal(legacyMeta.lastActivityAt, 0);
+  const legacyOverview = deriveWorkspaceAgentActivity({
+    entries: [{ ref: agent.ref, meta: legacyMeta }],
+    hostId: "hA",
+    workspaceId: "ws-a",
+  });
+  assert.equal(legacyOverview.totalSessionCount, 1);
+  assert.equal(legacyOverview.sessions[0].title, "旧格式会话");
+  assert.equal(legacyOverview.sessions[0].lastActivityAt, 0);
+
+  // Malformed new-field values fall back to defaults instead of poisoning the overview.
+  const badFields = decodeAgentLineageMeta(
+    JSON.stringify({
+      workspaceKey: "hA:workspace:ws-a",
+      indicator: "done",
+      workspaceId: 42,
+      background: "yes",
+      lastActivityAt: "not-a-number",
+    }),
+  );
+  assert.equal(badFields.workspaceId, "");
+  assert.equal(badFields.background, false);
+  assert.equal(badFields.lastActivityAt, 0);
+});
+
+test("formatWorkspaceAgentsButtonText covers every copy branch", () => {
+  const base = {
+    sessions: [],
+    totalSessionCount: 0,
+    activeSubagentCount: 0,
+    crossHostSubagentCount: 0,
+    localSubagentCount: 0,
+    activeSessionCount: 0,
+    subagentIndicator: null,
+    effectiveIndicator: "done",
+  };
+  assert.deepEqual(formatWorkspaceAgentsButtonText(base), {
+    title: "会话与子任务",
+    label: "会话",
+  });
+  assert.deepEqual(
+    formatWorkspaceAgentsButtonText({ ...base, totalSessionCount: 3 }),
+    { title: "会话与子任务（3）", label: "会话" },
+  );
+  assert.deepEqual(
+    formatWorkspaceAgentsButtonText({
+      ...base,
+      totalSessionCount: 2,
+      activeSubagentCount: 2,
+      subagentIndicator: "running",
+    }),
+    { title: "会话与子任务 · 2 个子任务运行中", label: "子任务 · 2" },
+  );
+  assert.deepEqual(
+    formatWorkspaceAgentsButtonText({
+      ...base,
+      totalSessionCount: 1,
+      activeSubagentCount: 1,
+      subagentIndicator: "needs_input",
+    }),
+    { title: "会话与子任务 · 1 个待确认", label: "子任务待确认 · 1" },
+  );
 });
