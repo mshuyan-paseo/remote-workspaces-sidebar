@@ -4,5 +4,5 @@
   "requirements": {
     "paseo": ">=0.17.3"
   },
-  "description": "v0.4.0 · 使用官方 addSidebarView 提供按主机/按状态切换、顶部置顶区、贴边小菜单与项目移除，以及跨主机搜索、排序与快捷操作。"
+  "description": "v0.5.0 · 使用官方 addSidebarView 提供按主机/按状态切换、顶部置顶区、贴边小菜单与项目移除，以及跨主机搜索、排序与快捷操作。"
 }
