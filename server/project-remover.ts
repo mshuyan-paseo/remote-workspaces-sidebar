@@ -44,6 +44,16 @@ export function parseLocalCredential(raw: string): string | null {
   return LOCAL_CREDENTIAL_PATTERN.test(trimmed) ? trimmed : null;
 }
 
+/**
+ * Wildcard bind addresses accept loopback connections but are not themselves
+ * valid connect targets on every platform, so they map to their loopback
+ * counterpart exactly like Paseo's own `resolvePrimaryLoopbackTarget` does.
+ */
+const WILDCARD_TO_LOOPBACK_HOST: ReadonlyMap<string, string> = new Map([
+  ["0.0.0.0", "127.0.0.1"],
+  ["[::]", "[::1]"],
+]);
+
 /** Converts Paseo's `listen` string into a WebSocket URL for the local daemon. */
 export function resolveListenWsUrl(listen: string): string {
   const trimmed = listen.trim();
@@ -69,6 +79,11 @@ export function resolveListenWsUrl(listen: string): string {
   const parsed = new URL(candidate);
   if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
     throw new Error(`不支持的 daemon 监听协议：${parsed.protocol}`);
+  }
+  // `URL.hostname` is lower-cased and keeps IPv6 brackets, so `[::]` matches as-is.
+  const loopbackHost = WILDCARD_TO_LOOPBACK_HOST.get(parsed.hostname);
+  if (loopbackHost) {
+    parsed.hostname = loopbackHost;
   }
   if (!parsed.pathname || parsed.pathname === "/") {
     parsed.pathname = "/ws";

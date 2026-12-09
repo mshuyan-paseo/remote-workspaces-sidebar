@@ -27,6 +27,23 @@ test("resolveListenWsUrl normalizes supported addresses and rejects sockets", ()
   assert.throws(() => resolveListenWsUrl("\\\\.\\pipe\\paseo"), /Socket|管道/);
 });
 
+test("resolveListenWsUrl maps wildcard bind addresses to their loopback counterpart", () => {
+  // Same mapping as Paseo's `resolvePrimaryLoopbackTarget`: a wildcard listener
+  // accepts loopback connections but is not a reliable connect target.
+  assert.equal(resolveListenWsUrl("0.0.0.0:6767"), "ws://127.0.0.1:6767/ws");
+  assert.equal(resolveListenWsUrl("tcp://0.0.0.0:6768/ws"), "ws://127.0.0.1:6768/ws");
+  assert.equal(resolveListenWsUrl("[::]:6767"), "ws://[::1]:6767/ws");
+  assert.equal(resolveListenWsUrl("tcp://[::]:6768"), "ws://[::1]:6768/ws");
+  assert.equal(resolveListenWsUrl("wss://0.0.0.0:8443"), "wss://127.0.0.1:8443/ws");
+});
+
+test("resolveListenWsUrl leaves explicit loopback and named hosts untouched", () => {
+  assert.equal(resolveListenWsUrl("[::1]:6767"), "ws://[::1]:6767/ws");
+  assert.equal(resolveListenWsUrl("localhost:6767"), "ws://localhost:6767/ws");
+  assert.equal(resolveListenWsUrl("127.0.0.1:6767"), "ws://127.0.0.1:6767/ws");
+  assert.equal(resolveListenWsUrl("192.168.1.20:6767"), "ws://192.168.1.20:6767/ws");
+});
+
 test("parseLocalCredential validates 43-char URL-safe base64 token", () => {
   const valid = "A".repeat(42) + "_";
   assert.equal(parseLocalCredential(`  ${valid}\n`), valid);
