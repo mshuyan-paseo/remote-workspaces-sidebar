@@ -6,6 +6,7 @@ export const hostTreePreferencesSchema = z.object({
   sort: z.enum(["recent", "name"]).default("recent"),
   direction: z.enum(["desc", "asc"]).default("desc"),
   runningFirst: z.boolean().default(true),
+  showBackgroundWorkspaces: z.boolean().default(false),
   collapsedHosts: z.array(z.string()).default([]),
   collapsedProjects: z.array(z.string()).default([]),
   collapsedGroups: z.array(z.string()).default([]),
@@ -50,6 +51,7 @@ export type PreferenceChange =
   | { type: "sort"; value: HostTreePreferences["sort"] }
   | { type: "direction"; value: HostTreePreferences["direction"] }
   | { type: "runningFirst"; value: boolean }
+  | { type: "showBackgroundWorkspaces"; value: boolean }
   | { type: "textSize"; value: TextSize }
   | { type: "toggleHost"; hostId: string }
   | { type: "toggleProject"; projectKey: string }
@@ -87,6 +89,10 @@ export function applyPreferenceChange(
       return current.runningFirst === change.value
         ? current
         : { ...current, runningFirst: change.value };
+    case "showBackgroundWorkspaces":
+      return current.showBackgroundWorkspaces === change.value
+        ? current
+        : { ...current, showBackgroundWorkspaces: change.value };
     case "textSize":
       return current.textSize === change.value ? current : { ...current, textSize: change.value };
     case "toggleHost":

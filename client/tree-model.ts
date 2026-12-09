@@ -1,10 +1,12 @@
 import type {
+  PluginAgentSnapshot,
   PluginProjectSnapshot,
   PluginTheme,
   PluginWorkspaceSnapshot,
   WorkspaceIndicator,
 } from "@getpaseo/plugin";
 import type {
+  AgentRef,
   Group,
   PluginHostSummary,
   ProjectRef,
@@ -48,9 +50,16 @@ export function workspaceDisplayTitle(ws: Pick<PluginWorkspaceSnapshot, "title" 
 }
 
 export function isVisibleWorkspace(
-  ws: Pick<PluginWorkspaceSnapshot, "background" | "archivingAt">,
+  ws: Pick<PluginWorkspaceSnapshot, "ref" | "background" | "archivingAt">,
+  prefs: Pick<HostTreePreferences, "showBackgroundWorkspaces">,
+  activeWorkspaceKeys?: ReadonlySet<string>,
 ): boolean {
-  return !ws.background && !ws.archivingAt;
+  if (ws.archivingAt) return false;
+  if (!ws.background) return true;
+  return (
+    prefs.showBackgroundWorkspaces ||
+    (activeWorkspaceKeys?.has(ws.ref.key) ?? false)
+  );
 }
 
 export function isActiveWorkspace(
@@ -182,9 +191,11 @@ export function decodeProjectGroupMeta(title: string | null): ProjectGroupSummar
 
 export interface ProjectSectionModel {
   projectRef: ProjectRef;
+  fallbackDisplayName?: string;
   workspaceRefs: readonly WorkspaceRef[];
   activeCount: number;
   indicator: WorkspaceIndicator;
+  crossHostCollabCount: number;
 }
 
 export interface HostSectionModel {
@@ -193,6 +204,66 @@ export interface HostSectionModel {
   workspaceCount: number;
   activeCount: number;
   indicator: WorkspaceIndicator;
+  crossHostCollabCount: number;
+}
+
+export interface CrossHostCollabSummary {
+  count: number;
+  indicator: WorkspaceIndicator;
+  /** Reference to the most severe representative agent, for navigation. */
+  agentRef: AgentRef;
+}
+
+export function agentSnapshotToIndicator(agent: PluginAgentSnapshot): WorkspaceIndicator {
+  if (agent.requiresAttention) {
+    if (agent.attentionReason === "permission") return "needs_input";
+    return "attention";
+  }
+  if (agent.status === "running" || agent.status === "initializing") return "running";
+  if (agent.status === "error") return "failed";
+  return "done";
+}
+
+function agentSnapshotIsCrossHostCollab(
+  agent: PluginAgentSnapshot,
+  localActiveAgentIdsByHost: ReadonlyMap<string, Set<string>>,
+): boolean {
+  const parentServerId = agent.labels["paseo.parent-server-id"];
+  if (parentServerId && parentServerId !== agent.hostId) {
+    return true;
+  }
+  if (agent.parentAgentId) {
+    const localIds = localActiveAgentIdsByHost.get(agent.hostId);
+    if (!localIds || !localIds.has(agent.parentAgentId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function summarizeCrossHostCollabByWorkspace(
+  agents: readonly PluginAgentSnapshot[],
+  knownLocalAgentIdsByHost: ReadonlyMap<string, Set<string>> = new Map(),
+): Map<string, CrossHostCollabSummary> {
+  const result = new Map<string, CrossHostCollabSummary>();
+  for (const agent of agents) {
+    if (!agent.workspace) continue;
+    if (!agentSnapshotIsCrossHostCollab(agent, knownLocalAgentIdsByHost)) continue;
+
+    const indicator = agentSnapshotToIndicator(agent);
+    const workspaceKey = agent.workspace.key;
+    const existing = result.get(workspaceKey);
+    if (!existing || compareIndicatorSeverity(existing.indicator, indicator) > 0) {
+      result.set(workspaceKey, {
+        count: (existing?.count ?? 0) + 1,
+        indicator,
+        agentRef: agent.ref,
+      });
+    } else {
+      result.set(workspaceKey, { ...existing, count: existing.count + 1 });
+    }
+  }
+  return result;
 }
 
 export function assembleHostTree(input: {
@@ -201,6 +272,7 @@ export function assembleHostTree(input: {
   matchingProjectRefs: readonly ProjectRef[];
   workspaceGroups: readonly Group<WorkspaceRef>[];
   projectIndicatorGroups?: readonly Group<WorkspaceRef>[];
+  crossHostCollabByWorkspace?: ReadonlyMap<string, CrossHostCollabSummary>;
   searchTerms: readonly string[];
 }): HostSectionModel[] {
   const projectRefByKey = new Map<string, ProjectRef>();
@@ -225,6 +297,7 @@ export function assembleHostTree(input: {
       workspaceCount: 0,
       activeCount: 0,
       indicator: "done",
+      crossHostCollabCount: 0,
     });
   }
 
@@ -237,34 +310,66 @@ export function assembleHostTree(input: {
         workspaceCount: 0,
         activeCount: 0,
         indicator: "done",
+        crossHostCollabCount: 0,
       };
       hostSections.set(hostId, section);
     }
     return section;
   };
 
+  const crossHostCollabByWorkspace = input.crossHostCollabByWorkspace;
   const seenProjectKeys = new Set<string>();
   for (const group of input.workspaceGroups) {
     const projectRef = projectRefByKey.get(group.key);
     const meta = decodeProjectGroupMeta(group.title);
     const hostId = projectRef?.hostId ?? meta?.hostId;
-    if (!projectRef || !hostId) continue;
+    if (!hostId) continue;
+
+    let effectiveProjectRef = projectRef;
+    let fallbackDisplayName: string | undefined;
+    if (!effectiveProjectRef) {
+      effectiveProjectRef = {
+        kind: "project",
+        key: `__unassigned__:${hostId}:${group.key}`,
+        hostId,
+        id: "__unassigned__",
+      };
+      fallbackDisplayName = "未分组工作区（同步中）";
+    }
 
     const section = ensureHostSection(hostId);
-    seenProjectKeys.add(projectRef.key);
-    const activeInfo = activeGroupByProject.get(projectRef.key);
-    const indicator = activeInfo?.indicator ?? (hasIndicatorGroups ? "done" : meta?.indicator ?? "done");
+    seenProjectKeys.add(effectiveProjectRef.key);
+    const activeInfo = activeGroupByProject.get(effectiveProjectRef.key);
+    let indicator = activeInfo?.indicator ?? (hasIndicatorGroups ? "done" : meta?.indicator ?? "done");
     const activeCount = hasIndicatorGroups
       ? Math.min(activeInfo?.count ?? 0, group.items.length)
       : 0;
+
+    let projectCrossHostCollabCount = 0;
+    for (const wsRef of group.items) {
+      const collab = crossHostCollabByWorkspace?.get(wsRef.key);
+      if (collab) {
+        projectCrossHostCollabCount += collab.count;
+        if (compareIndicatorSeverity(collab.indicator, section.indicator) < 0) {
+          section.indicator = collab.indicator;
+        }
+        if (compareIndicatorSeverity(collab.indicator, indicator) < 0) {
+          indicator = collab.indicator;
+        }
+      }
+    }
+
     section.projects.push({
-      projectRef,
+      projectRef: effectiveProjectRef,
+      fallbackDisplayName,
       workspaceRefs: group.items,
       activeCount,
       indicator,
+      crossHostCollabCount: projectCrossHostCollabCount,
     });
     section.workspaceCount += group.items.length;
     section.activeCount += activeCount;
+    section.crossHostCollabCount += projectCrossHostCollabCount;
     if (compareIndicatorSeverity(indicator, section.indicator) < 0) {
       section.indicator = indicator;
     }
@@ -282,6 +387,7 @@ export function assembleHostTree(input: {
       workspaceRefs: [],
       activeCount: 0,
       indicator: "done",
+      crossHostCollabCount: 0,
     });
   }
 

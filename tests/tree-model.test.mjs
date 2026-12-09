@@ -10,6 +10,7 @@ import {
   toggleKey,
 } from "../shared/preferences.ts";
 import {
+  agentSnapshotToIndicator,
   assembleHostTree,
   assembleStatusSections,
   compareIndicatorSeverity,
@@ -25,6 +26,7 @@ import {
   matchesWorkspaceQuery,
   parseSearchTerms,
   resolveWorkspaceStatusDisplay,
+  summarizeCrossHostCollabByWorkspace,
   withColorAlpha,
 } from "../client/tree-model.ts";
 
@@ -71,13 +73,52 @@ function makeWorkspace(hostId, project, id, opts = {}) {
   };
 }
 
-function runSidebarQuery({ hosts, projects, workspaces, prefs, queryText }) {
+function makeAgent(hostId, id, workspace, opts = {}) {
+  return {
+    ref: { kind: "agent", key: `${hostId}:agent:${id}`, hostId, id },
+    hostId,
+    workspace: workspace.ref,
+    parentAgent: null,
+    id,
+    workspaceId: workspace.id,
+    provider: "default",
+    status: opts.status ?? "running",
+    backgroundWork: { count: 0 },
+    background: false,
+    createdAt: opts.createdAt ?? "2026-12-01T00:00:00Z",
+    updatedAt: opts.updatedAt ?? "2026-12-01T00:00:00Z",
+    lastActivityAt: opts.lastActivityAt ?? "2026-12-01T00:00:00Z",
+    title: opts.title ?? null,
+    cwd: "/",
+    model: null,
+    currentModeId: null,
+    thinkingOptionId: null,
+    requiresAttention: opts.requiresAttention ?? false,
+    attentionReason: opts.attentionReason ?? null,
+    parentAgentId: opts.parentAgentId ?? null,
+    labels: opts.labels ?? {},
+    metadata: {},
+  };
+}
+
+function runSidebarQuery({
+  hosts,
+  projects,
+  workspaces,
+  prefs,
+  activeWorkspaceKeys,
+  queryText,
+}) {
   const terms = parseSearchTerms(queryText);
   const hostLabelMap = new Map(hosts.map((h) => [h.serverId, h.label]));
   const projectQueryAll = createCollectionQuery();
   const projectQueryMatch = createCollectionQuery();
   const workspaceQuery = createCollectionQuery();
   const indicatorQuery = createCollectionQuery();
+
+  const activeSet = activeWorkspaceKeys
+    ? new Set(activeWorkspaceKeys)
+    : new Set();
 
   const allProjectRefs = projectQueryAll(projects, { orderBy: "displayName" });
   const matchingProjectRefs = projectQueryMatch(projects, {
@@ -86,14 +127,14 @@ function runSidebarQuery({ hosts, projects, workspaces, prefs, queryText }) {
   });
   const workspaceGroups = workspaceQuery(workspaces, {
     where: (ws) =>
-      isVisibleWorkspace(ws) &&
+      isVisibleWorkspace(ws, prefs, activeSet) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, terms),
     orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
     groupBy: (ws) => ({ key: ws.project.key, title: encodeProjectGroupMeta(ws) }),
   });
   const projectIndicatorGroups = indicatorQuery(workspaces, {
     where: (ws) =>
-      isVisibleWorkspace(ws) &&
+      isVisibleWorkspace(ws, prefs, activeSet) &&
       isActiveWorkspace(ws) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, terms),
     orderBy: (a, b) => compareIndicatorSeverity(a.indicator, b.indicator),
@@ -365,7 +406,7 @@ test("builds cross-host top pinned refs and non-pinned status sections in fixed 
     }),
   ];
 
-  const prefs = { sort: "recent", direction: "desc", runningFirst: false };
+  const prefs = { sort: "recent", direction: "desc", runningFirst: false, showBackgroundWorkspaces: false };
   const hostLabelMap = new Map(hosts.map((h) => [h.serverId, h.label]));
   const pinnedQuery = createCollectionQuery();
   const statusQuery = createCollectionQuery();
@@ -374,14 +415,14 @@ test("builds cross-host top pinned refs and non-pinned status sections in fixed 
     const terms = parseSearchTerms(queryText);
     const pinnedRefs = pinnedQuery(workspaces, {
       where: (ws) =>
-        isVisibleWorkspace(ws) &&
+        isVisibleWorkspace(ws, prefs) &&
         Boolean(ws.pinnedAt) &&
         matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, terms),
       orderBy: (a, b) => compareWorkspaceSnapshots(a, b, { ...prefs, runningFirst: true }),
     });
     const statusGroups = statusQuery(workspaces, {
       where: (ws) =>
-        isVisibleWorkspace(ws) &&
+        isVisibleWorkspace(ws, prefs) &&
         !ws.pinnedAt &&
         matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, terms),
       orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
@@ -482,7 +523,7 @@ test("aggregates active counts and highest severity per project, host, and pinne
   // Pinned active group counts only active pinned workspaces.
   const activePinnedQuery = createCollectionQuery();
   const activePinnedGroups = activePinnedQuery(workspaces, {
-    where: (ws) => isVisibleWorkspace(ws) && Boolean(ws.pinnedAt) && isActiveWorkspace(ws),
+    where: (ws) => isVisibleWorkspace(ws, defaultHostTreePreferences()) && Boolean(ws.pinnedAt) && isActiveWorkspace(ws),
     orderBy: (a, b) => compareIndicatorSeverity(a.indicator, b.indicator),
     groupBy: (ws) => ({ key: "pinned", title: ws.indicator }),
   });
@@ -605,5 +646,140 @@ test("resolveWorkspaceStatusDisplay avoids duplicate meta labels and handles sta
   assert.deepEqual(
     resolveWorkspaceStatusDisplay({ indicator: "done", indicatorLabel: "已停止", showStatusFallback: false }),
     { badgeLabel: null, metaStatusLabel: "已停止" },
+  );
+});
+
+test("isVisibleWorkspace keeps background workspaces that host active agents even when switch is off", () => {
+  const hosts = [{ serverId: "h1", label: "Host1", status: "online" }];
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws-bg", { background: true });
+  const prefsOff = { ...defaultHostTreePreferences(), showBackgroundWorkspaces: false };
+  const prefsOn = { ...defaultHostTreePreferences(), showBackgroundWorkspaces: true };
+
+  assert.equal(isVisibleWorkspace(ws, prefsOff, new Set()), false);
+  assert.equal(isVisibleWorkspace(ws, prefsOn, new Set()), true);
+  assert.equal(isVisibleWorkspace(ws, prefsOff, new Set([ws.ref.key])), true);
+});
+
+test("keeps workspaces whose projectRef is missing, using an unassigned fallback group", () => {
+  const hosts = [{ serverId: "h1", label: "Host1", status: "online" }];
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws-remote", { title: "Remote" });
+
+  // Simulate projectRef not yet synced by omitting p1 from allProjectRefs but keeping workspace.
+  const tree = runSidebarQuery({
+    hosts,
+    projects: [],
+    workspaces: [ws],
+    prefs: defaultHostTreePreferences(),
+    queryText: "",
+  });
+
+  assert.equal(tree.length, 1);
+  assert.equal(tree[0].projects.length, 1);
+  const fallbackProject = tree[0].projects[0];
+  assert.equal(fallbackProject.projectRef.id, "__unassigned__");
+  assert.equal(fallbackProject.fallbackDisplayName, "未分组工作区（同步中）");
+  assert.equal(fallbackProject.workspaceRefs.length, 1);
+  assert.equal(fallbackProject.workspaceRefs[0].id, "ws-remote");
+});
+
+test("summarizeCrossHostCollabByWorkspace counts and picks the most severe indicator", () => {
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws1");
+  const localAgent = makeAgent("h1", "agent-local", ws, { status: "running" });
+
+  // Parent on a different host via label.
+  const crossLabel = makeAgent("h1", "agent-cross-label", ws, {
+    status: "running",
+    labels: { "paseo.parent-server-id": "h2" },
+  });
+
+  // Parent id not in local active set, waiting for permission.
+  const crossParent = makeAgent("h1", "agent-cross-parent", ws, {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    parentAgentId: "agent-on-another-host",
+  });
+
+  const localAgentIdsByHost = new Map([["h1", new Set([localAgent.id])]]);
+  const summary = summarizeCrossHostCollabByWorkspace(
+    [localAgent, crossLabel, crossParent],
+    localAgentIdsByHost,
+  );
+
+  assert.equal(summary.size, 1);
+  const wsSummary = summary.get(ws.ref.key);
+  assert.equal(wsSummary.count, 2);
+  assert.equal(wsSummary.indicator, "needs_input");
+  assert.equal(wsSummary.agentRef.id, "agent-cross-parent");
+});
+
+test("cross-host collab summary does not overcount when parent is local", () => {
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws1");
+  const localAgent = makeAgent("h1", "agent-local", ws, { status: "running" });
+  const childAgent = makeAgent("h1", "agent-child", ws, {
+    status: "running",
+    parentAgentId: localAgent.id,
+  });
+
+  const localAgentIdsByHost = new Map([["h1", new Set([localAgent.id])]]);
+  const summary = summarizeCrossHostCollabByWorkspace(
+    [localAgent, childAgent],
+    localAgentIdsByHost,
+  );
+
+  assert.equal(summary.size, 0);
+});
+
+test("assembleHostTree aggregates cross-host collab counts into projects and hosts", () => {
+  const hosts = [{ serverId: "h1", label: "Host1", status: "online" }];
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws1");
+  const crossAgent = makeAgent("h1", "agent-cross", ws, {
+    status: "error",
+    labels: { "paseo.parent-server-id": "h2" },
+  });
+  const collabByWorkspace = summarizeCrossHostCollabByWorkspace([crossAgent], new Map());
+
+  const tree = assembleHostTree({
+    hosts,
+    allProjectRefs: [p1.ref],
+    matchingProjectRefs: [p1.ref],
+    workspaceGroups: [
+      { key: p1.ref.key, title: encodeProjectGroupMeta(ws), items: [ws.ref] },
+    ],
+    crossHostCollabByWorkspace: collabByWorkspace,
+    searchTerms: [],
+  });
+
+  assert.equal(tree.length, 1);
+  assert.equal(tree[0].crossHostCollabCount, 1);
+  assert.equal(tree[0].projects[0].crossHostCollabCount, 1);
+  assert.equal(tree[0].projects[0].indicator, "failed");
+  assert.equal(tree[0].indicator, "failed");
+});
+
+test("background workspace remains visible when showBackgroundWorkspaces is off but has active agent", () => {
+  const hosts = [{ serverId: "h1", label: "Host1", status: "online" }];
+  const p1 = makeProject("h1", "p1", "repo");
+  const wsBg = makeWorkspace("h1", p1, "ws-bg", { background: true });
+  const wsNormal = makeWorkspace("h1", p1, "ws-normal");
+
+  const tree = runSidebarQuery({
+    hosts,
+    projects: [p1],
+    workspaces: [wsBg, wsNormal],
+    prefs: { ...defaultHostTreePreferences(), showBackgroundWorkspaces: false },
+    activeWorkspaceKeys: [wsBg.ref.key],
+    queryText: "",
+  });
+
+  assert.equal(tree[0].workspaceCount, 2);
+  assert.deepEqual(
+    tree[0].projects[0].workspaceRefs.map((r) => r.id),
+    ["ws-bg", "ws-normal"],
   );
 });

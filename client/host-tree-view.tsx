@@ -1,8 +1,11 @@
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import {
+  type AgentRef,
   type PluginHostSummary,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
+  useAgents,
   useHosts,
   usePaseo,
   useProject,
@@ -40,10 +43,12 @@ import {
   textScaleFor,
 } from "../shared/preferences.ts";
 import {
+  type CrossHostCollabSummary,
   type IndicatorVisual,
   type ProjectSectionModel,
   type StatusSectionModel,
   type WorkspaceIndicator,
+  agentSnapshotToIndicator,
   assembleHostTree,
   assembleStatusSections,
   compareIndicatorSeverity,
@@ -61,7 +66,13 @@ import {
 } from "./tree-model.ts";
 
 type MenuAction =
-  | { target: "workspace"; kind: "menu"; ref: WorkspaceRef; anchor: AnchorRect }
+  | {
+      target: "workspace";
+      kind: "menu";
+      ref: WorkspaceRef;
+      anchor: AnchorRect;
+      crossHostCollab?: CrossHostCollabSummary;
+    }
   | { target: "workspace"; kind: "rename"; ref: WorkspaceRef; draft: string; anchor: AnchorRect }
   | { target: "workspace"; kind: "archive"; ref: WorkspaceRef; anchor: AnchorRect }
   | {
@@ -253,6 +264,7 @@ function WorkspaceRow({
   navigation,
   onOpenMenu,
   hostLabelMap,
+  crossHostCollab,
   showStatusFallback = false,
   hideRedundantBadge = false,
 }: {
@@ -263,6 +275,7 @@ function WorkspaceRow({
   navigation: PluginSidebarViewProps["navigation"];
   onOpenMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
   hostLabelMap?: ReadonlyMap<string, string>;
+  crossHostCollab?: CrossHostCollabSummary;
   showStatusFallback?: boolean;
   hideRedundantBadge?: boolean;
 }) {
@@ -336,6 +349,31 @@ function WorkspaceRow({
             >
               {title}
             </Text>
+            {workspace.background && (
+              <View
+                style={{
+                  flexShrink: 0,
+                  borderWidth: 1,
+                  borderRadius: 999,
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: fs(10),
+                    lineHeight: fs(13),
+                    fontWeight: "600",
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  后台
+                </Text>
+              </View>
+            )}
           </View>
           {metaParts.length > 0 && (
             <Text
@@ -352,6 +390,37 @@ function WorkspaceRow({
         </View>
         {badgeLabel && <StatusBadge label={badgeLabel} visual={visual} />}
       </Pressable>
+      {crossHostCollab && crossHostCollab.count > 0 && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`打开跨主机协作会话 ${crossHostCollab.count} 个`}
+          onPress={() => navigation.openAgent(crossHostCollab.agentRef)}
+          style={{ flexShrink: 0 }}
+        >
+          <View
+            style={{
+              borderWidth: 1,
+              borderRadius: 999,
+              paddingHorizontal: 6,
+              paddingVertical: 1,
+              backgroundColor: indicatorColor(crossHostCollab.indicator, theme.colors),
+              borderColor: indicatorColor(crossHostCollab.indicator, theme.colors),
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: fs(10),
+                lineHeight: fs(13),
+                fontWeight: "600",
+                color: theme.colors.accentForeground,
+              }}
+            >
+              协作 {crossHostCollab.count}
+            </Text>
+          </View>
+        </Pressable>
+      )}
       <View ref={menuTriggerRef} collapsable={false}>
         <Pressable
           accessibilityRole="button"
@@ -412,6 +481,7 @@ function ProjectSection({
   compact,
   theme,
   navigation,
+  crossHostCollabByWorkspace,
   onToggle,
   onOpenWorkspaceMenu,
   onOpenProjectMenu,
@@ -424,6 +494,7 @@ function ProjectSection({
   compact: boolean;
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
+  crossHostCollabByWorkspace: ReadonlyMap<string, CrossHostCollabSummary>;
   onToggle: (projectKey: string) => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
   onOpenProjectMenu: (
@@ -436,7 +507,8 @@ function ProjectSection({
   const fs = useScaleSize();
   const menuTriggerRef = useRef<View>(null);
   const project = useProject(section.projectRef);
-  if (!project) return null;
+  const displayName = project?.displayName ?? section.fallbackDisplayName ?? section.projectRef.id;
+  if (!project && !section.fallbackDisplayName) return null;
 
   const expanded = searching || !collapsed;
 
@@ -454,7 +526,7 @@ function ProjectSection({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`切换项目 ${project.displayName}${section.activeCount > 0 ? `，${section.activeCount} 活跃，共 ${section.workspaceRefs.length} 个` : `，共 ${section.workspaceRefs.length} 个`}`}
+          accessibilityLabel={`切换项目 ${displayName}${section.activeCount > 0 ? `，${section.activeCount} 活跃，共 ${section.workspaceRefs.length} 个` : `，共 ${section.workspaceRefs.length} 个`}`}
           onPress={() => onToggle(section.projectRef.key)}
           style={{
             flex: 1,
@@ -481,7 +553,7 @@ function ProjectSection({
               color: theme.colors.foreground,
             }}
           >
-            {project.displayName}
+            {displayName}
           </Text>
           <CountBadge
             activeCount={section.activeCount}
@@ -490,10 +562,10 @@ function ProjectSection({
             theme={theme}
           />
         </Pressable>
-        {hostOnline && (
+        {project && hostOnline && (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`在 ${project.displayName} 新建工作区`}
+            accessibilityLabel={`在 ${displayName} 新建工作区`}
             onPress={() => navigation.openProject(section.projectRef)}
             hitSlop={6}
             style={{ padding: 4, borderRadius: 4 }}
@@ -501,26 +573,28 @@ function ProjectSection({
             <Icon name="Plus" size={fs(13)} color={theme.colors.foregroundMuted} />
           </Pressable>
         )}
-        <View ref={menuTriggerRef} collapsable={false}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`项目操作 ${project.displayName}`}
-            onPress={(event) =>
-              measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
-                onOpenProjectMenu(
-                  section.projectRef,
-                  section.workspaceRefs.length,
-                  hostOnline,
-                  anchor,
-                ),
-              )
-            }
-            hitSlop={6}
-            style={{ padding: 4, borderRadius: 4 }}
-          >
-            <Icon name="MoreHorizontal" size={fs(13)} color={theme.colors.foregroundMuted} />
-          </Pressable>
-        </View>
+        {project && (
+          <View ref={menuTriggerRef} collapsable={false}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`项目操作 ${displayName}`}
+              onPress={(event) =>
+                measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
+                  onOpenProjectMenu(
+                    section.projectRef,
+                    section.workspaceRefs.length,
+                    hostOnline,
+                    anchor,
+                  ),
+                )
+              }
+              hitSlop={6}
+              style={{ padding: 4, borderRadius: 4 }}
+            >
+              <Icon name="MoreHorizontal" size={fs(13)} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        )}
       </View>
 
       {expanded && section.workspaceRefs.length > 0 && (
@@ -541,6 +615,7 @@ function ProjectSection({
               theme={theme}
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
+              crossHostCollab={crossHostCollabByWorkspace.get(wsRef.key)}
             />
           ))}
         </View>
@@ -560,6 +635,7 @@ function PinnedSection({
   compact,
   theme,
   navigation,
+  crossHostCollabByWorkspace,
   onToggle,
   onOpenWorkspaceMenu,
 }: {
@@ -573,6 +649,7 @@ function PinnedSection({
   compact: boolean;
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
+  crossHostCollabByWorkspace: ReadonlyMap<string, CrossHostCollabSummary>;
   onToggle: () => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
 }) {
@@ -637,6 +714,7 @@ function PinnedSection({
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
               hostLabelMap={hostLabelMap}
+              crossHostCollab={crossHostCollabByWorkspace.get(wsRef.key)}
               showStatusFallback
             />
           ))}
@@ -655,6 +733,7 @@ function StatusSection({
   compact,
   theme,
   navigation,
+  crossHostCollabByWorkspace,
   onToggle,
   onOpenWorkspaceMenu,
 }: {
@@ -666,6 +745,7 @@ function StatusSection({
   compact: boolean;
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
+  crossHostCollabByWorkspace: ReadonlyMap<string, CrossHostCollabSummary>;
   onToggle: (groupKey: string) => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
 }) {
@@ -734,6 +814,7 @@ function StatusSection({
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
               hostLabelMap={hostLabelMap}
+              crossHostCollab={crossHostCollabByWorkspace.get(wsRef.key)}
               hideRedundantBadge
             />
           ))}
@@ -815,11 +896,13 @@ function HostHeader({
 function AnchoredActionMenu({
   action,
   theme,
+  navigation,
   onChangeAction,
   onClose,
 }: {
   action: MenuAction;
   theme: PluginSidebarViewProps["theme"];
+  navigation: PluginSidebarViewProps["navigation"];
   onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
 }) {
@@ -837,6 +920,7 @@ function AnchoredActionMenu({
     <WorkspacePopoverMenu
       action={action}
       theme={theme}
+      navigation={navigation}
       onChangeAction={onChangeAction}
       onClose={onClose}
     />
@@ -846,11 +930,13 @@ function AnchoredActionMenu({
 function WorkspacePopoverMenu({
   action,
   theme,
+  navigation,
   onChangeAction,
   onClose,
 }: {
   action: Extract<MenuAction, { target: "workspace" }>;
   theme: PluginSidebarViewProps["theme"];
+  navigation: PluginSidebarViewProps["navigation"];
   onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
 }) {
@@ -899,6 +985,19 @@ function WorkspacePopoverMenu({
     >
       {action.kind === "menu" && (
         <View>
+          {action.crossHostCollab && action.crossHostCollab.count > 0 && (
+            <AnchorMenuItem
+              icon="Users"
+              label={`打开跨主机协作 (${action.crossHostCollab.count})`}
+              color={theme.colors.foreground}
+              theme={theme}
+              disabled={busy}
+              onPress={() => {
+                navigation.openAgent(action.crossHostCollab!.agentRef);
+                onClose();
+              }}
+            />
+          )}
           <AnchorMenuItem
             icon={pinned ? "PinOff" : "Pin"}
             label={pinned ? "取消置顶" : "置顶工作区"}
@@ -1255,6 +1354,77 @@ export function HostTreeSidebarView({
     return map;
   }, [hosts]);
 
+  // Feature-guard useAgents for older hosts that may not expose it (manifest requires >=0.17.3).
+  const useAgentsHook = typeof useAgents === "function" ? useAgents : undefined;
+
+  // Which workspaces currently have any unarchived agent attached to them?
+  const agentWorkspaceGroups = useAgentsHook
+    ? useAgentsHook({
+        where: () => true,
+        groupBy: (a: PluginAgentSnapshot) => ({ key: a.workspace.key, title: a.workspace.key }),
+      })
+    : [];
+
+  const activeAgentIdsByHost = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const group of agentWorkspaceGroups) {
+      for (const ref of group.items) {
+        const hostId = ref.hostId;
+        let set = map.get(hostId);
+        if (!set) {
+          set = new Set<string>();
+          map.set(hostId, set);
+        }
+        set.add(ref.id);
+      }
+    }
+    return map;
+  }, [agentWorkspaceGroups]);
+
+  const workspacesWithAgents = useMemo(() => {
+    const set = new Set<string>();
+    for (const group of agentWorkspaceGroups) set.add(group.key);
+    return set;
+  }, [agentWorkspaceGroups]);
+
+  // Cross-host collaboration agents grouped by workspace, most severe indicator first.
+  const crossHostAgentGroups = useAgentsHook
+    ? useAgentsHook({
+        where: (a: PluginAgentSnapshot) => {
+          const parentServerId = a.labels["paseo.parent-server-id"];
+          if (parentServerId && parentServerId !== a.hostId) return true;
+          if (a.parentAgentId) {
+            const localIds = activeAgentIdsByHost.get(a.hostId);
+            if (!localIds || !localIds.has(a.parentAgentId)) return true;
+          }
+          return false;
+        },
+        orderBy: (a: PluginAgentSnapshot, b: PluginAgentSnapshot) =>
+          compareIndicatorSeverity(
+            agentSnapshotToIndicator(a),
+            agentSnapshotToIndicator(b),
+          ),
+        groupBy: (a: PluginAgentSnapshot) => ({
+          key: a.workspace.key,
+          title: agentSnapshotToIndicator(a),
+        }),
+      })
+    : [];
+
+  const crossHostCollabByWorkspace = useMemo(() => {
+    const map = new Map<string, CrossHostCollabSummary>();
+    for (const group of crossHostAgentGroups) {
+      const first = group.items[0];
+      if (!first) continue;
+      map.set(group.key, {
+        count: group.items.length,
+        indicator: group.title as WorkspaceIndicator,
+        agentRef: first,
+      });
+    }
+    return map;
+  }, [crossHostAgentGroups]);
+
   const allProjectRefs = useProjects({ orderBy: "displayName" });
   const matchingProjectRefs = useProjects({
     orderBy: "displayName",
@@ -1263,14 +1433,14 @@ export function HostTreeSidebarView({
   });
   const pinnedRefs = useWorkspaces({
     where: (ws) =>
-      isVisibleWorkspace(ws) &&
+      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       Boolean(ws.pinnedAt) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
     orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
   });
   const workspaceGroups = useWorkspaces({
     where: (ws) =>
-      isVisibleWorkspace(ws) &&
+      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
     orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
     groupBy: (ws) => ({
@@ -1280,7 +1450,7 @@ export function HostTreeSidebarView({
   });
   const statusGroups = useWorkspaces({
     where: (ws) =>
-      isVisibleWorkspace(ws) &&
+      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       !ws.pinnedAt &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
     orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
@@ -1291,7 +1461,7 @@ export function HostTreeSidebarView({
   });
   const projectIndicatorGroups = useWorkspaces({
     where: (ws) =>
-      isVisibleWorkspace(ws) &&
+      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       isActiveWorkspace(ws) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
     orderBy: (left, right) => compareIndicatorSeverity(left.indicator, right.indicator),
@@ -1302,7 +1472,7 @@ export function HostTreeSidebarView({
   });
   const activePinnedGroups = useWorkspaces({
     where: (ws) =>
-      isVisibleWorkspace(ws) &&
+      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       Boolean(ws.pinnedAt) &&
       isActiveWorkspace(ws) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
@@ -1324,9 +1494,18 @@ export function HostTreeSidebarView({
         matchingProjectRefs,
         workspaceGroups,
         projectIndicatorGroups,
+        crossHostCollabByWorkspace,
         searchTerms,
       }),
-    [hosts, allProjectRefs, matchingProjectRefs, workspaceGroups, projectIndicatorGroups, searchTerms],
+    [
+      hosts,
+      allProjectRefs,
+      matchingProjectRefs,
+      workspaceGroups,
+      projectIndicatorGroups,
+      crossHostCollabByWorkspace,
+      searchTerms,
+    ],
   );
   const statusSections = useMemo(
     () => assembleStatusSections({ statusGroups }),
@@ -1457,6 +1636,17 @@ export function HostTreeSidebarView({
             theme={theme}
             onPress={() => updatePrefs({ type: "runningFirst", value: !prefs.runningFirst })}
           />
+          <ToolbarChip
+            label="后台"
+            active={prefs.showBackgroundWorkspaces}
+            theme={theme}
+            onPress={() =>
+              updatePrefs({
+                type: "showBackgroundWorkspaces",
+                value: !prefs.showBackgroundWorkspaces,
+              })
+            }
+          />
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={allCollapsed ? "全部展开" : "全部折叠"}
@@ -1500,9 +1690,16 @@ export function HostTreeSidebarView({
           compact={layout.compact}
           theme={theme}
           navigation={navigation}
+          crossHostCollabByWorkspace={crossHostCollabByWorkspace}
           onToggle={() => updatePrefs({ type: "toggleGroup", groupKey: "pinned" })}
           onOpenWorkspaceMenu={(ref, anchor) =>
-            setMenuAction({ target: "workspace", kind: "menu", ref, anchor })
+            setMenuAction({
+              target: "workspace",
+              kind: "menu",
+              ref,
+              anchor,
+              crossHostCollab: crossHostCollabByWorkspace.get(ref.key),
+            })
           }
         />
         {pinnedRefs.length > 0 && hasMainSections && (
@@ -1539,9 +1736,16 @@ export function HostTreeSidebarView({
               compact={layout.compact}
               theme={theme}
               navigation={navigation}
+              crossHostCollabByWorkspace={crossHostCollabByWorkspace}
               onToggle={(groupKey) => updatePrefs({ type: "toggleGroup", groupKey })}
               onOpenWorkspaceMenu={(ref, anchor) =>
-                setMenuAction({ target: "workspace", kind: "menu", ref, anchor })
+                setMenuAction({
+                  target: "workspace",
+                  kind: "menu",
+                  ref,
+                  anchor,
+                  crossHostCollab: crossHostCollabByWorkspace.get(ref.key),
+                })
               }
             />
           ))
@@ -1595,11 +1799,18 @@ export function HostTreeSidebarView({
                           compact={layout.compact}
                           theme={theme}
                           navigation={navigation}
+                          crossHostCollabByWorkspace={crossHostCollabByWorkspace}
                           onToggle={(projectKey) =>
                             updatePrefs({ type: "toggleProject", projectKey })
                           }
                           onOpenWorkspaceMenu={(ref, anchor) =>
-                            setMenuAction({ target: "workspace", kind: "menu", ref, anchor })
+                            setMenuAction({
+                  target: "workspace",
+                  kind: "menu",
+                  ref,
+                  anchor,
+                  crossHostCollab: crossHostCollabByWorkspace.get(ref.key),
+                })
                           }
                           onOpenProjectMenu={(ref, workspaceCount, projectHostOnline, anchor) =>
                             setMenuAction({
@@ -1626,6 +1837,7 @@ export function HostTreeSidebarView({
         <AnchoredActionMenu
           action={menuAction}
           theme={theme}
+          navigation={navigation}
           onChangeAction={setMenuAction}
           onClose={() => setMenuAction(null)}
         />
