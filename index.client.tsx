@@ -1,5 +1,4 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { CrossHostSubagentsPill } from "./client/cross-host-pill.tsx";
 import { HostTreeSidebarView } from "./client/host-tree-view.tsx";
 import { HostTreeSettingsScreen } from "./client/settings-screen.tsx";
 
@@ -18,16 +17,6 @@ export default function contribute(client: PluginClientContext) {
       Component: HostTreeSettingsScreen,
     }),
   ];
-  // Runtime-guarded for older apps without the composer pill item API.
-  if (typeof client.addComposerPillItem === "function") {
-    cleanups.push(
-      client.addComposerPillItem({
-        id: "cross-host-subagents",
-        title: "跨主机子任务",
-        Component: CrossHostSubagentsPill,
-      }),
-    );
-  }
   return () => {
     for (const cleanup of cleanups.reverse()) cleanup();
   };
