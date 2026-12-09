@@ -10,12 +10,18 @@ import {
   toggleKey,
 } from "../shared/preferences.ts";
 import {
+  agentSnapshotToActiveCrossHostIndicator,
   agentSnapshotToIndicator,
   assembleHostTree,
   assembleStatusSections,
   compareIndicatorSeverity,
   compareWorkspaceSnapshots,
+  decodeAgentLineageEntries,
+  decodeAgentLineageMeta,
   decodeProjectGroupMeta,
+  deriveCrossHostRelationships,
+  deriveCrossHostRelationshipsFromAgents,
+  encodeAgentLineageMeta,
   encodeProjectGroupMeta,
   indicatorColor,
   indicatorVisual,
@@ -24,6 +30,7 @@ import {
   isVisibleWorkspace,
   matchesProjectQuery,
   matchesWorkspaceQuery,
+  mergeWorkspaceIndicator,
   parseSearchTerms,
   resolveWorkspaceStatusDisplay,
   summarizeCrossHostCollabByWorkspace,
@@ -83,7 +90,7 @@ function makeAgent(hostId, id, workspace, opts = {}) {
     workspaceId: workspace.id,
     provider: "default",
     status: opts.status ?? "running",
-    backgroundWork: { count: 0 },
+    backgroundWork: opts.backgroundWork ?? { count: 0 },
     background: false,
     createdAt: opts.createdAt ?? "2026-12-01T00:00:00Z",
     updatedAt: opts.updatedAt ?? "2026-12-01T00:00:00Z",
@@ -782,4 +789,453 @@ test("background workspace remains visible when showBackgroundWorkspaces is off 
     tree[0].projects[0].workspaceRefs.map((r) => r.id),
     ["ws-bg", "ws-normal"],
   );
+});
+
+// --- Cross-host status feedback (cross-host-status-notify dispatch) ---
+
+function makeCrossHostPair({ parentIndicator = "done", childOpts = {} } = {}) {
+  const pA = makeProject("hA", "pA", "main-repo");
+  const pB = makeProject("hB", "pB", "worker-repo");
+  const wsParent = makeWorkspace("hA", pA, "ws-parent", { indicator: parentIndicator });
+  const wsChild = makeWorkspace("hB", pB, "ws-child", { indicator: "done" });
+  const parent = makeAgent("hA", "agent-parent", wsParent, { status: "idle" });
+  const child = makeAgent("hB", "agent-child", wsChild, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+    ...childOpts,
+  });
+  return { pA, pB, wsParent, wsChild, parent, child };
+}
+
+test("agent indicators treat live background work as running and only active states feed cross-host", () => {
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws1");
+  const mk = (id, opts) => makeAgent("h1", id, ws, opts);
+
+  assert.equal(agentSnapshotToIndicator(mk("bg", { status: "idle", backgroundWork: { count: 2 } })), "running");
+  assert.equal(agentSnapshotToIndicator(mk("init", { status: "initializing" })), "running");
+  assert.equal(agentSnapshotToIndicator(mk("idle", { status: "idle" })), "done");
+
+  assert.equal(
+    agentSnapshotToActiveCrossHostIndicator(mk("perm", { status: "idle", requiresAttention: true, attentionReason: "permission" })),
+    "needs_input",
+  );
+  assert.equal(agentSnapshotToActiveCrossHostIndicator(mk("run", { status: "running" })), "running");
+  assert.equal(agentSnapshotToActiveCrossHostIndicator(mk("init", { status: "initializing" })), "running");
+  assert.equal(agentSnapshotToActiveCrossHostIndicator(mk("bg", { status: "idle", backgroundWork: { count: 1 } })), "running");
+  for (const status of ["idle", "closed", "error"]) {
+    assert.equal(
+      agentSnapshotToActiveCrossHostIndicator(mk(`fin-${status}`, { status, requiresAttention: true, attentionReason: "finished" })),
+      null,
+    );
+  }
+  assert.equal(
+    agentSnapshotToActiveCrossHostIndicator(mk("err", { status: "error", requiresAttention: true, attentionReason: "error" })),
+    null,
+  );
+  assert.equal(agentSnapshotToActiveCrossHostIndicator(mk("plain-idle", { status: "idle" })), null);
+});
+
+test("agent lineage metadata round-trips, prefers explicit parent id, and falls back to labels", () => {
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws1");
+  const agent = makeAgent("h1", "child", ws, {
+    status: "running",
+    title: "  子任务  ",
+    labels: { "paseo.parent-agent-id": "parent-1", "paseo.parent-server-id": "h2" },
+  });
+  assert.deepEqual(decodeAgentLineageMeta(encodeAgentLineageMeta(agent)), {
+    workspaceKey: ws.ref.key,
+    parentAgentId: "parent-1",
+    parentServerId: "h2",
+    indicator: "running",
+    activeIndicator: "running",
+    title: "子任务",
+  });
+
+  const explicit = makeAgent("h1", "child2", ws, {
+    status: "idle",
+    parentAgentId: "explicit-parent",
+    labels: { "paseo.parent-agent-id": "label-parent" },
+  });
+  assert.equal(decodeAgentLineageMeta(encodeAgentLineageMeta(explicit)).parentAgentId, "explicit-parent");
+
+  const finished = makeAgent("h1", "child3", ws, {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "finished",
+  });
+  const finishedMeta = decodeAgentLineageMeta(encodeAgentLineageMeta(finished));
+  assert.equal(finishedMeta.indicator, "attention");
+  assert.equal(finishedMeta.activeIndicator, null);
+
+  assert.equal(decodeAgentLineageMeta(null), null);
+  assert.equal(decodeAgentLineageMeta("not-json"), null);
+  assert.equal(decodeAgentLineageMeta(JSON.stringify({ workspaceKey: 123 })), null);
+  assert.equal(decodeAgentLineageMeta(JSON.stringify({ workspaceKey: "k", indicator: "bogus" })), null);
+});
+
+test("mergeWorkspaceIndicator elevates done/attention but never downgrades failed/needs_input", () => {
+  assert.equal(mergeWorkspaceIndicator("done", "running"), "running");
+  assert.equal(mergeWorkspaceIndicator("attention", "running"), "running");
+  assert.equal(mergeWorkspaceIndicator("done", "needs_input"), "needs_input");
+  assert.equal(mergeWorkspaceIndicator("attention", "needs_input"), "needs_input");
+  assert.equal(mergeWorkspaceIndicator("failed", "running"), "failed");
+  assert.equal(mergeWorkspaceIndicator("needs_input", "running"), "needs_input");
+  assert.equal(mergeWorkspaceIndicator("running", "running"), "running");
+  assert.equal(mergeWorkspaceIndicator("failed", "needs_input"), "needs_input");
+  assert.equal(mergeWorkspaceIndicator("done"), "done");
+  assert.equal(mergeWorkspaceIndicator("done", null), "done");
+});
+
+test("active cross-host descendants elevate done and attention ancestor workspaces to running", () => {
+  for (const parentIndicator of ["done", "attention"]) {
+    for (const childOpts of [
+      { status: "running" },
+      { status: "initializing" },
+      { status: "idle", backgroundWork: { count: 2 } },
+    ]) {
+      const { wsParent, parent, child } = makeCrossHostPair({ parentIndicator, childOpts });
+      const rel = deriveCrossHostRelationshipsFromAgents([parent, child]);
+      const activity = rel.parentActivityByWorkspace.get(wsParent.ref.key);
+      assert.ok(activity, `expected activity for ${parentIndicator} parent + ${childOpts.status} child`);
+      assert.equal(activity.count, 1);
+      assert.equal(activity.indicator, "running");
+      assert.equal(activity.agentRef.id, "agent-child");
+      assert.equal(activity.children[0].hostId, "hB");
+      assert.equal(activity.children[0].agentId, "agent-child");
+      assert.equal(mergeWorkspaceIndicator(wsParent.indicator, activity.indicator), "running");
+      const byAgent = rel.parentActivityByAgent.get("hA:agent-parent");
+      assert.ok(byAgent);
+      assert.equal(byAgent.count, 1);
+      assert.equal(byAgent.agentRef.id, "agent-child");
+    }
+  }
+});
+
+test("failed or needs_input ancestor workspaces are not downgraded by running descendants", () => {
+  for (const parentIndicator of ["failed", "needs_input"]) {
+    const { wsParent, parent, child } = makeCrossHostPair({ parentIndicator });
+    const rel = deriveCrossHostRelationshipsFromAgents([parent, child]);
+    const activity = rel.parentActivityByWorkspace.get(wsParent.ref.key);
+    assert.ok(activity);
+    assert.equal(activity.indicator, "running");
+    assert.equal(mergeWorkspaceIndicator(wsParent.indicator, activity.indicator), parentIndicator);
+  }
+});
+
+test("permission-waiting cross-host child elevates a done ancestor to needs_input", () => {
+  const { wsParent, parent, child } = makeCrossHostPair({
+    childOpts: { status: "idle", requiresAttention: true, attentionReason: "permission" },
+  });
+  const rel = deriveCrossHostRelationshipsFromAgents([parent, child]);
+  const activity = rel.parentActivityByWorkspace.get(wsParent.ref.key);
+  assert.ok(activity);
+  assert.equal(activity.indicator, "needs_input");
+  assert.equal(activity.agentRef.id, "agent-child");
+  assert.equal(mergeWorkspaceIndicator(wsParent.indicator, activity.indicator), "needs_input");
+});
+
+test("finished, idle, closed, or error cross-host children never keep ancestors running", () => {
+  const terminalOpts = [
+    { status: "idle" },
+    { status: "closed" },
+    { status: "error" },
+    { status: "idle", requiresAttention: true, attentionReason: "finished" },
+    { status: "closed", requiresAttention: true, attentionReason: "finished" },
+    { status: "error", requiresAttention: true, attentionReason: "error" },
+  ];
+  for (const childOpts of terminalOpts) {
+    const { wsParent, parent, child } = makeCrossHostPair({ childOpts });
+    const rel = deriveCrossHostRelationshipsFromAgents([parent, child]);
+    assert.equal(rel.parentActivityByWorkspace.size, 0);
+    assert.equal(rel.parentActivityByAgent.size, 0);
+    assert.equal(
+      mergeWorkspaceIndicator(wsParent.indicator, rel.parentActivityByWorkspace.get(wsParent.ref.key)?.indicator),
+      "done",
+    );
+  }
+});
+
+test("multi-hop lineage feeds the top ancestor across hosts even through an idle intermediate", () => {
+  const pA = makeProject("hA", "pA", "main-repo");
+  const pB = makeProject("hB", "pB", "worker-repo");
+  const wsA = makeWorkspace("hA", pA, "ws-a", { indicator: "done" });
+  const wsB = makeWorkspace("hB", pB, "ws-b", { indicator: "done" });
+  const agentA = makeAgent("hA", "agent-a", wsA, { status: "idle" });
+  const agentB = makeAgent("hB", "agent-b", wsB, {
+    status: "idle",
+    parentAgentId: "agent-a",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const agentC = makeAgent("hB", "agent-c", wsB, { status: "running", parentAgentId: "agent-b" });
+
+  const rel = deriveCrossHostRelationshipsFromAgents([agentA, agentB, agentC]);
+  const activity = rel.parentActivityByWorkspace.get(wsA.ref.key);
+  assert.ok(activity);
+  assert.equal(activity.count, 1);
+  assert.equal(activity.indicator, "running");
+  assert.equal(activity.agentRef.id, "agent-c");
+  assert.ok(rel.parentActivityByAgent.get("hA:agent-a"));
+  // The intermediate sits on the same host as the running grandchild: no cross-host feed there.
+  assert.equal(rel.parentActivityByWorkspace.has(wsB.ref.key), false);
+  assert.equal(rel.parentActivityByAgent.has("hB:agent-b"), false);
+});
+
+test("offline host snapshots do not lock ancestor workspaces into running", () => {
+  const { wsParent, parent, child } = makeCrossHostPair();
+  const agents = [parent, child];
+  const onlyParentOnline = deriveCrossHostRelationshipsFromAgents(agents, new Set(["hA"]));
+  assert.equal(onlyParentOnline.parentActivityByWorkspace.size, 0);
+  const noneOnline = deriveCrossHostRelationshipsFromAgents(agents, new Set());
+  assert.equal(noneOnline.parentActivityByWorkspace.size, 0);
+  const bothOnline = deriveCrossHostRelationshipsFromAgents(agents, new Set(["hA", "hB"]));
+  assert.equal(bothOnline.parentActivityByWorkspace.get(wsParent.ref.key)?.indicator, "running");
+  const noFilter = deriveCrossHostRelationshipsFromAgents(agents);
+  assert.equal(noFilter.parentActivityByWorkspace.get(wsParent.ref.key)?.indicator, "running");
+});
+
+test("cyclic parent references terminate and still feed the cross-host ancestor", () => {
+  const pA = makeProject("hA", "pA", "repo-a");
+  const pB = makeProject("hB", "pB", "repo-b");
+  const wsA = makeWorkspace("hA", pA, "ws-a");
+  const wsB = makeWorkspace("hB", pB, "ws-b");
+  const x = makeAgent("hA", "agent-x", wsA, {
+    status: "running",
+    parentAgentId: "agent-y",
+    labels: { "paseo.parent-server-id": "hB" },
+  });
+  const y = makeAgent("hB", "agent-y", wsB, {
+    status: "idle",
+    parentAgentId: "agent-x",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const rel = deriveCrossHostRelationshipsFromAgents([x, y]);
+  assert.equal(rel.parentActivityByWorkspace.get(wsB.ref.key)?.count, 1);
+  assert.equal(rel.parentActivityByAgent.get("hB:agent-y")?.count, 1);
+  assert.equal(rel.parentActivityByWorkspace.has(wsA.ref.key), false);
+
+  const self = makeAgent("hA", "agent-self", wsA, { status: "running", parentAgentId: "agent-self" });
+  const selfRel = deriveCrossHostRelationshipsFromAgents([self]);
+  assert.equal(selfRel.parentActivityByWorkspace.size, 0);
+});
+
+test("parent activity sorts needs_input children first and picks them as representative", () => {
+  const { wsParent, wsChild, parent, child } = makeCrossHostPair();
+  const pC = makeProject("hC", "pC", "repo-c");
+  const wsC = makeWorkspace("hC", pC, "ws-c");
+  const permChild = makeAgent("hC", "agent-perm", wsC, {
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+    title: "等待审批",
+  });
+  const anotherRunning = makeAgent("hB", "agent-aaa", wsChild, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+
+  const rel = deriveCrossHostRelationshipsFromAgents([parent, child, permChild, anotherRunning]);
+  const activity = rel.parentActivityByWorkspace.get(wsParent.ref.key);
+  assert.equal(activity.count, 3);
+  assert.equal(activity.indicator, "needs_input");
+  assert.equal(activity.agentRef.id, "agent-perm");
+  assert.deepEqual(activity.children.map((c) => c.indicator), ["needs_input", "running", "running"]);
+  assert.equal(activity.children[0].title, "等待审批");
+  // Severity ties break by hostId then agentId.
+  assert.deepEqual(activity.children.slice(1).map((c) => c.agentId), ["agent-aaa", "agent-child"]);
+});
+
+test("workspace activity dedupes a descendant that crosses two ancestors in one workspace", () => {
+  const pA = makeProject("hA", "pA", "repo");
+  const wsA = makeWorkspace("hA", pA, "ws-a");
+  const top = makeAgent("hA", "agent-top", wsA, { status: "idle" });
+  const mid = makeAgent("hA", "agent-mid", wsA, { status: "idle", parentAgentId: "agent-top" });
+  const pB = makeProject("hB", "pB", "repo-b");
+  const wsB = makeWorkspace("hB", pB, "ws-b");
+  const leaf = makeAgent("hB", "agent-leaf", wsB, {
+    status: "running",
+    parentAgentId: "agent-mid",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const rel = deriveCrossHostRelationshipsFromAgents([top, mid, leaf]);
+  const activity = rel.parentActivityByWorkspace.get(wsA.ref.key);
+  assert.equal(activity.count, 1);
+  assert.equal(rel.parentActivityByAgent.get("hA:agent-top").count, 1);
+  assert.equal(rel.parentActivityByAgent.get("hA:agent-mid").count, 1);
+});
+
+test("deriveCrossHostRelationships keeps collab semantics and workspace membership", () => {
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws1");
+  const localParent = makeAgent("h1", "local-parent", ws, { status: "idle" });
+  const localChild = makeAgent("h1", "local-child", ws, { status: "running", parentAgentId: "local-parent" });
+  const crossAgent = makeAgent("h1", "cross-agent", ws, {
+    status: "error",
+    labels: { "paseo.parent-server-id": "h2" },
+  });
+  const agents = [localParent, localChild, crossAgent];
+  const rel = deriveCrossHostRelationshipsFromAgents(agents);
+  assert.equal(rel.workspacesWithAgents.has(ws.ref.key), true);
+  const legacy = summarizeCrossHostCollabByWorkspace(
+    agents,
+    new Map([["h1", new Set(["local-parent", "local-child", "cross-agent"])]]),
+  );
+  assert.deepEqual(rel.crossHostCollabByWorkspace, legacy);
+  assert.equal(rel.crossHostCollabByWorkspace.get(ws.ref.key).count, 1);
+  assert.equal(rel.crossHostCollabByWorkspace.get(ws.ref.key).indicator, "failed");
+  // Same-host descendants do not feed parent activity.
+  assert.equal(rel.parentActivityByWorkspace.size, 0);
+});
+
+test("decodeAgentLineageEntries reconstructs entries from one-agent-per-group projections", () => {
+  const { parent, child } = makeCrossHostPair();
+  const groups = [parent, child].map((a) => ({
+    key: `${a.hostId}:${a.id}`,
+    title: encodeAgentLineageMeta(a),
+    color: null,
+    items: [a.ref],
+  }));
+  const entries = decodeAgentLineageEntries(groups);
+  assert.equal(entries.length, 2);
+  const relFromEntries = deriveCrossHostRelationships(entries);
+  const relFromAgents = deriveCrossHostRelationshipsFromAgents([parent, child]);
+  assert.deepEqual(relFromEntries.parentActivityByWorkspace, relFromAgents.parentActivityByWorkspace);
+  assert.deepEqual(relFromEntries.parentActivityByAgent, relFromAgents.parentActivityByAgent);
+  assert.equal(
+    decodeAgentLineageEntries([{ key: "k", title: "oops", color: null, items: [parent.ref] }]).length,
+    0,
+  );
+});
+
+test("encodeProjectGroupMeta carries the effective indicator when provided", () => {
+  const p1 = makeProject("h1", "p1", "repo");
+  const ws = makeWorkspace("h1", p1, "ws1", { indicator: "done" });
+  assert.equal(decodeProjectGroupMeta(encodeProjectGroupMeta(ws)).indicator, "done");
+  assert.equal(decodeProjectGroupMeta(encodeProjectGroupMeta(ws, "running")).indicator, "running");
+});
+
+test("status view moves cross-host-active parent into running and runningFirst sorts it before done", () => {
+  const hosts = [
+    { serverId: "hA", label: "主控", status: "online" },
+    { serverId: "hB", label: "公司-pc", status: "online" },
+  ];
+  const pA = makeProject("hA", "pA", "main-repo");
+  const pB = makeProject("hB", "pB", "worker-repo");
+  const wsParent = makeWorkspace("hA", pA, "ws-parent", {
+    indicator: "done",
+    lastPromptAt: "2026-12-01T00:00:00Z",
+  });
+  const wsPlainDone = makeWorkspace("hA", pA, "ws-plain", {
+    indicator: "done",
+    lastPromptAt: "2026-12-05T00:00:00Z",
+  });
+  const wsChild = makeWorkspace("hB", pB, "ws-child", {
+    indicator: "running",
+    lastPromptAt: "2026-12-06T00:00:00Z",
+  });
+  const parent = makeAgent("hA", "agent-parent", wsParent, { status: "idle" });
+  const child = makeAgent("hB", "agent-child", wsChild, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const rel = deriveCrossHostRelationshipsFromAgents([parent, child], new Set(["hA", "hB"]));
+  const resolveIndicator = (ws) =>
+    mergeWorkspaceIndicator(ws.indicator, rel.parentActivityByWorkspace.get(ws.ref.key)?.indicator);
+  const prefs = { ...defaultHostTreePreferences(), sort: "recent", direction: "desc", runningFirst: false };
+  const workspaces = [wsParent, wsPlainDone, wsChild];
+
+  const statusQuery = createCollectionQuery();
+  const statusGroups = statusQuery(workspaces, {
+    where: (ws) => isVisibleWorkspace(ws, prefs) && !ws.pinnedAt,
+    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs, resolveIndicator),
+    groupBy: (ws) => ({ key: resolveIndicator(ws), title: resolveIndicator(ws) }),
+  });
+  const sections = assembleStatusSections({ statusGroups });
+  const running = sections.find((s) => s.indicator === "running");
+  const done = sections.find((s) => s.indicator === "done");
+  assert.deepEqual(running.workspaceRefs.map((r) => r.id).sort(), ["ws-child", "ws-parent"]);
+  assert.deepEqual(done.workspaceRefs.map((r) => r.id), ["ws-plain"]);
+
+  const runningFirstQuery = createCollectionQuery();
+  const ordered = runningFirstQuery(workspaces, {
+    orderBy: (a, b) =>
+      compareWorkspaceSnapshots(a, b, { ...prefs, runningFirst: true }, resolveIndicator),
+  });
+  assert.deepEqual(ordered.map((r) => r.id), ["ws-child", "ws-parent", "ws-plain"]);
+});
+
+test("pinned active groups include cross-host-activated pinned workspaces", () => {
+  const { wsParent, parent, child } = makeCrossHostPair();
+  wsParent.pinnedAt = "2026-12-01T00:00:00Z";
+  const rel = deriveCrossHostRelationshipsFromAgents([parent, child]);
+  const resolveIndicator = (ws) =>
+    mergeWorkspaceIndicator(ws.indicator, rel.parentActivityByWorkspace.get(ws.ref.key)?.indicator);
+  const prefs = defaultHostTreePreferences();
+  const pinnedQuery = createCollectionQuery();
+  const activePinnedGroups = pinnedQuery([wsParent], {
+    where: (ws) =>
+      isVisibleWorkspace(ws, prefs) && Boolean(ws.pinnedAt) && resolveIndicator(ws) !== "done",
+    orderBy: (a, b) => compareIndicatorSeverity(resolveIndicator(a), resolveIndicator(b)),
+    groupBy: (ws) => ({ key: "pinned", title: resolveIndicator(ws) }),
+  });
+  assert.equal(activePinnedGroups[0]?.items.length, 1);
+  assert.equal(activePinnedGroups[0]?.title, "running");
+});
+
+test("assembleHostTree counts cross-host-activated workspaces exactly once", () => {
+  const hosts = [{ serverId: "hA", label: "主控", status: "online" }];
+  const pA = makeProject("hA", "pA", "main-repo");
+  const pB = makeProject("hB", "pB", "worker-repo");
+  const wsParent = makeWorkspace("hA", pA, "ws-parent", { indicator: "done" });
+  const wsPlainDone = makeWorkspace("hA", pA, "ws-plain", { indicator: "done" });
+  const wsChild = makeWorkspace("hB", pB, "ws-child", { indicator: "running" });
+  const parent = makeAgent("hA", "agent-parent", wsParent, { status: "idle" });
+  const child = makeAgent("hB", "agent-child", wsChild, {
+    status: "running",
+    parentAgentId: "agent-parent",
+    labels: { "paseo.parent-server-id": "hA" },
+  });
+  const rel = deriveCrossHostRelationshipsFromAgents([parent, child], new Set(["hA", "hB"]));
+  const resolveIndicator = (ws) =>
+    mergeWorkspaceIndicator(ws.indicator, rel.parentActivityByWorkspace.get(ws.ref.key)?.indicator);
+  const prefs = defaultHostTreePreferences();
+
+  const wsQuery = createCollectionQuery();
+  const workspaceGroups = wsQuery([wsParent, wsPlainDone], {
+    where: (ws) => isVisibleWorkspace(ws, prefs),
+    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs, resolveIndicator),
+    groupBy: (ws) => ({
+      key: ws.project.key,
+      title: encodeProjectGroupMeta(ws, resolveIndicator(ws)),
+    }),
+  });
+  const indicatorQuery = createCollectionQuery();
+  const projectIndicatorGroups = indicatorQuery([wsParent, wsPlainDone], {
+    where: (ws) => isVisibleWorkspace(ws, prefs) && resolveIndicator(ws) !== "done",
+    orderBy: (a, b) => compareIndicatorSeverity(resolveIndicator(a), resolveIndicator(b)),
+    groupBy: (ws) => ({ key: ws.project.key, title: resolveIndicator(ws) }),
+  });
+
+  const tree = assembleHostTree({
+    hosts,
+    allProjectRefs: [pA.ref],
+    matchingProjectRefs: [pA.ref],
+    workspaceGroups,
+    projectIndicatorGroups,
+    crossHostCollabByWorkspace: rel.crossHostCollabByWorkspace,
+    parentActivityByWorkspace: rel.parentActivityByWorkspace,
+    searchTerms: [],
+  });
+  assert.equal(tree.length, 1);
+  assert.equal(tree[0].workspaceCount, 2);
+  assert.equal(tree[0].activeCount, 1);
+  assert.equal(tree[0].indicator, "running");
+  assert.equal(tree[0].projects[0].activeCount, 1);
+  assert.equal(tree[0].projects[0].indicator, "running");
 });

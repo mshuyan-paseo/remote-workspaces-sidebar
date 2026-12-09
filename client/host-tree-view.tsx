@@ -1,4 +1,4 @@
-import type { PluginAgentSnapshot } from "@getpaseo/plugin";
+import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   type AgentRef,
   type PluginHostSummary,
@@ -45,21 +45,24 @@ import {
 import {
   type CrossHostCollabSummary,
   type IndicatorVisual,
+  type ParentCrossHostActivity,
   type ProjectSectionModel,
   type StatusSectionModel,
   type WorkspaceIndicator,
-  agentSnapshotToIndicator,
   assembleHostTree,
   assembleStatusSections,
   compareIndicatorSeverity,
   compareWorkspaceSnapshots,
+  decodeAgentLineageEntries,
+  deriveCrossHostRelationships,
+  encodeAgentLineageMeta,
   encodeProjectGroupMeta,
   indicatorColor,
   indicatorVisual,
-  isActiveWorkspace,
   isVisibleWorkspace,
   matchesProjectQuery,
   matchesWorkspaceQuery,
+  mergeWorkspaceIndicator,
   parseSearchTerms,
   resolveWorkspaceStatusDisplay,
   workspaceDisplayTitle,
@@ -72,6 +75,7 @@ type MenuAction =
       ref: WorkspaceRef;
       anchor: AnchorRect;
       crossHostCollab?: CrossHostCollabSummary;
+      parentCrossHostActivity?: ParentCrossHostActivity;
     }
   | { target: "workspace"; kind: "rename"; ref: WorkspaceRef; draft: string; anchor: AnchorRect }
   | { target: "workspace"; kind: "archive"; ref: WorkspaceRef; anchor: AnchorRect }
@@ -265,6 +269,7 @@ function WorkspaceRow({
   onOpenMenu,
   hostLabelMap,
   crossHostCollab,
+  parentCrossHostActivity,
   showStatusFallback = false,
   hideRedundantBadge = false,
 }: {
@@ -276,6 +281,7 @@ function WorkspaceRow({
   onOpenMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
   hostLabelMap?: ReadonlyMap<string, string>;
   crossHostCollab?: CrossHostCollabSummary;
+  parentCrossHostActivity?: ParentCrossHostActivity;
   showStatusFallback?: boolean;
   hideRedundantBadge?: boolean;
 }) {
@@ -285,10 +291,22 @@ function WorkspaceRow({
   if (!workspace) return null;
 
   const title = workspaceDisplayTitle(workspace);
-  const visual = indicatorVisual(workspace.indicator, theme.colors);
+  const effectiveIndicator = mergeWorkspaceIndicator(
+    workspace.indicator,
+    parentCrossHostActivity?.indicator,
+  );
+  const elevatedByCrossHost =
+    Boolean(parentCrossHostActivity && parentCrossHostActivity.count > 0) &&
+    effectiveIndicator !== workspace.indicator;
+  const crossHostStatusLabel = elevatedByCrossHost
+    ? effectiveIndicator === "needs_input"
+      ? "跨主机待确认"
+      : "跨主机运行中"
+    : null;
+  const visual = indicatorVisual(effectiveIndicator, theme.colors);
   const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
-    indicator: workspace.indicator,
-    indicatorLabel: workspace.indicatorLabel,
+    indicator: effectiveIndicator,
+    indicatorLabel: crossHostStatusLabel ?? workspace.indicatorLabel,
     showStatusFallback,
     hideRedundantBadge,
   });
@@ -331,7 +349,7 @@ function WorkspaceRow({
           minWidth: 0,
         }}
       >
-        <StatusGlyph indicator={workspace.indicator} theme={theme} size="row" />
+        <StatusGlyph indicator={effectiveIndicator} theme={theme} size="row" />
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             {Boolean(workspace.pinnedAt) && (
@@ -421,6 +439,37 @@ function WorkspaceRow({
           </View>
         </Pressable>
       )}
+      {parentCrossHostActivity && parentCrossHostActivity.count > 0 && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`打开运行中的跨主机子会话 ${parentCrossHostActivity.count} 个`}
+          onPress={() => navigation.openAgent(parentCrossHostActivity.agentRef)}
+          style={{ flexShrink: 0 }}
+        >
+          <View
+            style={{
+              borderWidth: 1,
+              borderRadius: 999,
+              paddingHorizontal: 6,
+              paddingVertical: 1,
+              backgroundColor: indicatorColor(parentCrossHostActivity.indicator, theme.colors),
+              borderColor: indicatorColor(parentCrossHostActivity.indicator, theme.colors),
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: fs(10),
+                lineHeight: fs(13),
+                fontWeight: "600",
+                color: theme.colors.accentForeground,
+              }}
+            >
+              子任务 {parentCrossHostActivity.count}
+            </Text>
+          </View>
+        </Pressable>
+      )}
       <View ref={menuTriggerRef} collapsable={false}>
         <Pressable
           accessibilityRole="button"
@@ -482,6 +531,7 @@ function ProjectSection({
   theme,
   navigation,
   crossHostCollabByWorkspace,
+  parentActivityByWorkspace,
   onToggle,
   onOpenWorkspaceMenu,
   onOpenProjectMenu,
@@ -495,6 +545,7 @@ function ProjectSection({
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   crossHostCollabByWorkspace: ReadonlyMap<string, CrossHostCollabSummary>;
+  parentActivityByWorkspace: ReadonlyMap<string, ParentCrossHostActivity>;
   onToggle: (projectKey: string) => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
   onOpenProjectMenu: (
@@ -616,6 +667,7 @@ function ProjectSection({
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
               crossHostCollab={crossHostCollabByWorkspace.get(wsRef.key)}
+              parentCrossHostActivity={parentActivityByWorkspace.get(wsRef.key)}
             />
           ))}
         </View>
@@ -636,6 +688,7 @@ function PinnedSection({
   theme,
   navigation,
   crossHostCollabByWorkspace,
+  parentActivityByWorkspace,
   onToggle,
   onOpenWorkspaceMenu,
 }: {
@@ -650,6 +703,7 @@ function PinnedSection({
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   crossHostCollabByWorkspace: ReadonlyMap<string, CrossHostCollabSummary>;
+  parentActivityByWorkspace: ReadonlyMap<string, ParentCrossHostActivity>;
   onToggle: () => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
 }) {
@@ -715,6 +769,7 @@ function PinnedSection({
               onOpenMenu={onOpenWorkspaceMenu}
               hostLabelMap={hostLabelMap}
               crossHostCollab={crossHostCollabByWorkspace.get(wsRef.key)}
+              parentCrossHostActivity={parentActivityByWorkspace.get(wsRef.key)}
               showStatusFallback
             />
           ))}
@@ -734,6 +789,7 @@ function StatusSection({
   theme,
   navigation,
   crossHostCollabByWorkspace,
+  parentActivityByWorkspace,
   onToggle,
   onOpenWorkspaceMenu,
 }: {
@@ -746,6 +802,7 @@ function StatusSection({
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   crossHostCollabByWorkspace: ReadonlyMap<string, CrossHostCollabSummary>;
+  parentActivityByWorkspace: ReadonlyMap<string, ParentCrossHostActivity>;
   onToggle: (groupKey: string) => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
 }) {
@@ -815,6 +872,7 @@ function StatusSection({
               onOpenMenu={onOpenWorkspaceMenu}
               hostLabelMap={hostLabelMap}
               crossHostCollab={crossHostCollabByWorkspace.get(wsRef.key)}
+              parentCrossHostActivity={parentActivityByWorkspace.get(wsRef.key)}
               hideRedundantBadge
             />
           ))}
@@ -965,14 +1023,17 @@ function WorkspacePopoverMenu({
   };
 
   const width = action.kind === "rename" ? 244 : action.kind === "archive" ? 232 : 184;
+  const extraMenuItems =
+    action.kind === "menu"
+      ? (action.crossHostCollab && action.crossHostCollab.count > 0 ? 1 : 0) +
+        (action.parentCrossHostActivity && action.parentCrossHostActivity.count > 0 ? 1 : 0)
+      : 0;
   const estimatedHeight =
     action.kind === "rename"
       ? 128
       : action.kind === "archive"
         ? 124
-        : workspace.branch
-          ? 186
-          : 150;
+        : (workspace.branch ? 186 : 150) + extraMenuItems * 32;
 
   return (
     <AnchorMenu
@@ -994,6 +1055,19 @@ function WorkspacePopoverMenu({
               disabled={busy}
               onPress={() => {
                 navigation.openAgent(action.crossHostCollab!.agentRef);
+                onClose();
+              }}
+            />
+          )}
+          {action.parentCrossHostActivity && action.parentCrossHostActivity.count > 0 && (
+            <AnchorMenuItem
+              icon="Activity"
+              label={`打开运行中的子会话 (${action.parentCrossHostActivity.count})`}
+              color={theme.colors.foreground}
+              theme={theme}
+              disabled={busy}
+              onPress={() => {
+                navigation.openAgent(action.parentCrossHostActivity!.agentRef);
                 onClose();
               }}
             />
@@ -1357,73 +1431,43 @@ export function HostTreeSidebarView({
   // Feature-guard useAgents for older hosts that may not expose it (manifest requires >=0.17.3).
   const useAgentsHook = typeof useAgents === "function" ? useAgents : undefined;
 
-  // Which workspaces currently have any unarchived agent attached to them?
-  const agentWorkspaceGroups = useAgentsHook
+  // One subscription carries workspace membership and cross-host lineage metadata alike:
+  // one group per agent, lineage encoded in the group title (projections only yield refs).
+  const agentLineageGroups = useAgentsHook
     ? useAgentsHook({
         where: () => true,
-        groupBy: (a: PluginAgentSnapshot) => ({ key: a.workspace.key, title: a.workspace.key }),
-      })
-    : [];
-
-  const activeAgentIdsByHost = useMemo(() => {
-    const map = new Map<string, Set<string>>();
-    for (const group of agentWorkspaceGroups) {
-      for (const ref of group.items) {
-        const hostId = ref.hostId;
-        let set = map.get(hostId);
-        if (!set) {
-          set = new Set<string>();
-          map.set(hostId, set);
-        }
-        set.add(ref.id);
-      }
-    }
-    return map;
-  }, [agentWorkspaceGroups]);
-
-  const workspacesWithAgents = useMemo(() => {
-    const set = new Set<string>();
-    for (const group of agentWorkspaceGroups) set.add(group.key);
-    return set;
-  }, [agentWorkspaceGroups]);
-
-  // Cross-host collaboration agents grouped by workspace, most severe indicator first.
-  const crossHostAgentGroups = useAgentsHook
-    ? useAgentsHook({
-        where: (a: PluginAgentSnapshot) => {
-          const parentServerId = a.labels["paseo.parent-server-id"];
-          if (parentServerId && parentServerId !== a.hostId) return true;
-          if (a.parentAgentId) {
-            const localIds = activeAgentIdsByHost.get(a.hostId);
-            if (!localIds || !localIds.has(a.parentAgentId)) return true;
-          }
-          return false;
-        },
-        orderBy: (a: PluginAgentSnapshot, b: PluginAgentSnapshot) =>
-          compareIndicatorSeverity(
-            agentSnapshotToIndicator(a),
-            agentSnapshotToIndicator(b),
-          ),
         groupBy: (a: PluginAgentSnapshot) => ({
-          key: a.workspace.key,
-          title: agentSnapshotToIndicator(a),
+          key: `${a.hostId}:${a.id}`,
+          title: encodeAgentLineageMeta(a),
         }),
       })
     : [];
 
-  const crossHostCollabByWorkspace = useMemo(() => {
-    const map = new Map<string, CrossHostCollabSummary>();
-    for (const group of crossHostAgentGroups) {
-      const first = group.items[0];
-      if (!first) continue;
-      map.set(group.key, {
-        count: group.items.length,
-        indicator: group.title as WorkspaceIndicator,
-        agentRef: first,
-      });
-    }
-    return map;
-  }, [crossHostAgentGroups]);
+  const agentLineageEntries = useMemo(
+    () => decodeAgentLineageEntries(agentLineageGroups),
+    [agentLineageGroups],
+  );
+
+  // Stale snapshots from offline hosts must not lock ancestor workspaces into "running".
+  const onlineHostIds = useMemo(() => {
+    if (hosts.length === 0) return undefined;
+    return new Set(
+      hosts.filter((host) => host.status === "online").map((host) => host.serverId),
+    );
+  }, [hosts]);
+
+  const { workspacesWithAgents, crossHostCollabByWorkspace, parentActivityByWorkspace } =
+    useMemo(
+      () => deriveCrossHostRelationships(agentLineageEntries, onlineHostIds),
+      [agentLineageEntries, onlineHostIds],
+    );
+
+  // Effective workspace state: own indicator elevated by active cross-host descendants.
+  const resolveIndicator = useCallback(
+    (ws: PluginWorkspaceSnapshot) =>
+      mergeWorkspaceIndicator(ws.indicator, parentActivityByWorkspace.get(ws.ref.key)?.indicator),
+    [parentActivityByWorkspace],
+  );
 
   const allProjectRefs = useProjects({ orderBy: "displayName" });
   const matchingProjectRefs = useProjects({
@@ -1436,16 +1480,16 @@ export function HostTreeSidebarView({
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       Boolean(ws.pinnedAt) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveIndicator),
   });
   const workspaceGroups = useWorkspaces({
     where: (ws) =>
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveIndicator),
     groupBy: (ws) => ({
       key: ws.project.key,
-      title: encodeProjectGroupMeta(ws),
+      title: encodeProjectGroupMeta(ws, resolveIndicator(ws)),
     }),
   });
   const statusGroups = useWorkspaces({
@@ -1453,33 +1497,35 @@ export function HostTreeSidebarView({
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       !ws.pinnedAt &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveIndicator),
     groupBy: (ws) => ({
-      key: ws.indicator,
-      title: ws.indicator,
+      key: resolveIndicator(ws),
+      title: resolveIndicator(ws),
     }),
   });
   const projectIndicatorGroups = useWorkspaces({
     where: (ws) =>
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
-      isActiveWorkspace(ws) &&
+      resolveIndicator(ws) !== "done" &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) => compareIndicatorSeverity(left.indicator, right.indicator),
+    orderBy: (left, right) =>
+      compareIndicatorSeverity(resolveIndicator(left), resolveIndicator(right)),
     groupBy: (ws) => ({
       key: ws.project.key,
-      title: ws.indicator,
+      title: resolveIndicator(ws),
     }),
   });
   const activePinnedGroups = useWorkspaces({
     where: (ws) =>
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       Boolean(ws.pinnedAt) &&
-      isActiveWorkspace(ws) &&
+      resolveIndicator(ws) !== "done" &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) => compareIndicatorSeverity(left.indicator, right.indicator),
+    orderBy: (left, right) =>
+      compareIndicatorSeverity(resolveIndicator(left), resolveIndicator(right)),
     groupBy: (ws) => ({
       key: "pinned",
-      title: ws.indicator,
+      title: resolveIndicator(ws),
     }),
   });
   const activePinnedCount = activePinnedGroups[0]?.items.length ?? 0;
@@ -1495,6 +1541,7 @@ export function HostTreeSidebarView({
         workspaceGroups,
         projectIndicatorGroups,
         crossHostCollabByWorkspace,
+        parentActivityByWorkspace,
         searchTerms,
       }),
     [
@@ -1504,6 +1551,7 @@ export function HostTreeSidebarView({
       workspaceGroups,
       projectIndicatorGroups,
       crossHostCollabByWorkspace,
+      parentActivityByWorkspace,
       searchTerms,
     ],
   );
@@ -1691,6 +1739,7 @@ export function HostTreeSidebarView({
           theme={theme}
           navigation={navigation}
           crossHostCollabByWorkspace={crossHostCollabByWorkspace}
+          parentActivityByWorkspace={parentActivityByWorkspace}
           onToggle={() => updatePrefs({ type: "toggleGroup", groupKey: "pinned" })}
           onOpenWorkspaceMenu={(ref, anchor) =>
             setMenuAction({
@@ -1699,6 +1748,7 @@ export function HostTreeSidebarView({
               ref,
               anchor,
               crossHostCollab: crossHostCollabByWorkspace.get(ref.key),
+              parentCrossHostActivity: parentActivityByWorkspace.get(ref.key),
             })
           }
         />
@@ -1737,6 +1787,7 @@ export function HostTreeSidebarView({
               theme={theme}
               navigation={navigation}
               crossHostCollabByWorkspace={crossHostCollabByWorkspace}
+              parentActivityByWorkspace={parentActivityByWorkspace}
               onToggle={(groupKey) => updatePrefs({ type: "toggleGroup", groupKey })}
               onOpenWorkspaceMenu={(ref, anchor) =>
                 setMenuAction({
@@ -1745,6 +1796,7 @@ export function HostTreeSidebarView({
                   ref,
                   anchor,
                   crossHostCollab: crossHostCollabByWorkspace.get(ref.key),
+                  parentCrossHostActivity: parentActivityByWorkspace.get(ref.key),
                 })
               }
             />
@@ -1800,17 +1852,19 @@ export function HostTreeSidebarView({
                           theme={theme}
                           navigation={navigation}
                           crossHostCollabByWorkspace={crossHostCollabByWorkspace}
+                          parentActivityByWorkspace={parentActivityByWorkspace}
                           onToggle={(projectKey) =>
                             updatePrefs({ type: "toggleProject", projectKey })
                           }
                           onOpenWorkspaceMenu={(ref, anchor) =>
                             setMenuAction({
-                  target: "workspace",
-                  kind: "menu",
-                  ref,
-                  anchor,
-                  crossHostCollab: crossHostCollabByWorkspace.get(ref.key),
-                })
+                              target: "workspace",
+                              kind: "menu",
+                              ref,
+                              anchor,
+                              crossHostCollab: crossHostCollabByWorkspace.get(ref.key),
+                              parentCrossHostActivity: parentActivityByWorkspace.get(ref.key),
+                            })
                           }
                           onOpenProjectMenu={(ref, workspaceCount, projectHostOnline, anchor) =>
                             setMenuAction({

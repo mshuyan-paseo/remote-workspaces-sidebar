@@ -105,14 +105,17 @@ export function compareWorkspaceSnapshots(
   left: PluginWorkspaceSnapshot,
   right: PluginWorkspaceSnapshot,
   prefs: Pick<HostTreePreferences, "sort" | "direction" | "runningFirst">,
+  resolveIndicator?: (ws: PluginWorkspaceSnapshot) => WorkspaceIndicator,
 ): number {
   const leftPinned = Boolean(left.pinnedAt);
   const rightPinned = Boolean(right.pinnedAt);
   if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
 
   if (prefs.runningFirst) {
-    const leftPriority = ACTIVE_PRIORITY[left.indicator];
-    const rightPriority = ACTIVE_PRIORITY[right.indicator];
+    const leftIndicator = resolveIndicator ? resolveIndicator(left) : left.indicator;
+    const rightIndicator = resolveIndicator ? resolveIndicator(right) : right.indicator;
+    const leftPriority = ACTIVE_PRIORITY[leftIndicator];
+    const rightPriority = ACTIVE_PRIORITY[rightIndicator];
     if (leftPriority !== rightPriority) return rightPriority - leftPriority;
   }
 
@@ -161,10 +164,13 @@ export interface ProjectGroupSummary {
   latestAt: number;
 }
 
-export function encodeProjectGroupMeta(ws: PluginWorkspaceSnapshot): string {
+export function encodeProjectGroupMeta(
+  ws: PluginWorkspaceSnapshot,
+  effectiveIndicator?: WorkspaceIndicator,
+): string {
   const meta: ProjectGroupSummary = {
     hostId: ws.hostId,
-    indicator: ws.indicator,
+    indicator: effectiveIndicator ?? ws.indicator,
     latestAt: workspaceActivityMs(ws),
   };
   return JSON.stringify(meta);
@@ -219,9 +225,34 @@ export function agentSnapshotToIndicator(agent: PluginAgentSnapshot): WorkspaceI
     if (agent.attentionReason === "permission") return "needs_input";
     return "attention";
   }
-  if (agent.status === "running" || agent.status === "initializing") return "running";
+  if (
+    agent.status === "running" ||
+    agent.status === "initializing" ||
+    (agent.backgroundWork?.count ?? 0) > 0
+  ) {
+    return "running";
+  }
   if (agent.status === "error") return "failed";
   return "done";
+}
+
+/**
+ * Active-state projection used to feed cross-host descendants back into ancestor workspaces.
+ * Only genuinely active sessions qualify: finished/idle/closed/error agents never qualify, even
+ * when they still carry an unread "finished" attention flag.
+ */
+export function agentSnapshotToActiveCrossHostIndicator(
+  agent: PluginAgentSnapshot,
+): "needs_input" | "running" | null {
+  if (agent.requiresAttention && agent.attentionReason === "permission") return "needs_input";
+  if (
+    agent.status === "running" ||
+    agent.status === "initializing" ||
+    (agent.backgroundWork?.count ?? 0) > 0
+  ) {
+    return "running";
+  }
+  return null;
 }
 
 function agentSnapshotIsCrossHostCollab(
@@ -266,6 +297,269 @@ export function summarizeCrossHostCollabByWorkspace(
   return result;
 }
 
+export interface AgentLineageMeta {
+  workspaceKey: string;
+  parentAgentId: string | null;
+  parentServerId: string | null;
+  indicator: WorkspaceIndicator;
+  activeIndicator: "needs_input" | "running" | null;
+  title: string | null;
+}
+
+function buildAgentLineageMeta(agent: PluginAgentSnapshot): AgentLineageMeta {
+  return {
+    workspaceKey: agent.workspace.key,
+    parentAgentId:
+      agent.parentAgentId?.trim() || agent.labels["paseo.parent-agent-id"]?.trim() || null,
+    parentServerId: agent.labels["paseo.parent-server-id"]?.trim() || null,
+    indicator: agentSnapshotToIndicator(agent),
+    activeIndicator: agentSnapshotToActiveCrossHostIndicator(agent),
+    title: agent.title?.trim() || null,
+  };
+}
+
+/**
+ * useAgents group projections only carry AgentRef items, so lineage travels in the group title.
+ * One group per `${hostId}:${agentId}` keeps the mapping lossless.
+ */
+export function encodeAgentLineageMeta(agent: PluginAgentSnapshot): string {
+  return JSON.stringify(buildAgentLineageMeta(agent));
+}
+
+const WORKSPACE_INDICATOR_VALUES: readonly WorkspaceIndicator[] = [
+  "needs_input",
+  "failed",
+  "running",
+  "attention",
+  "done",
+];
+
+export function decodeAgentLineageMeta(title: string | null): AgentLineageMeta | null {
+  if (!title) return null;
+  try {
+    const parsed: unknown = JSON.parse(title);
+    if (!parsed || typeof parsed !== "object") return null;
+    const meta = parsed as Partial<AgentLineageMeta>;
+    if (typeof meta.workspaceKey !== "string" || meta.workspaceKey.length === 0) return null;
+    if (!WORKSPACE_INDICATOR_VALUES.includes(meta.indicator as WorkspaceIndicator)) return null;
+    return {
+      workspaceKey: meta.workspaceKey,
+      parentAgentId:
+        typeof meta.parentAgentId === "string" && meta.parentAgentId ? meta.parentAgentId : null,
+      parentServerId:
+        typeof meta.parentServerId === "string" && meta.parentServerId ? meta.parentServerId : null,
+      indicator: meta.indicator as WorkspaceIndicator,
+      activeIndicator:
+        meta.activeIndicator === "needs_input" || meta.activeIndicator === "running"
+          ? meta.activeIndicator
+          : null,
+      title: typeof meta.title === "string" && meta.title ? meta.title : null,
+    };
+  } catch {
+    // Ignore malformed metadata.
+    return null;
+  }
+}
+
+export interface ActiveCrossHostChild {
+  agentRef: AgentRef;
+  hostId: string;
+  agentId: string;
+  title: string | null;
+  indicator: "needs_input" | "running";
+}
+
+export interface ParentCrossHostActivity {
+  count: number;
+  indicator: "needs_input" | "running";
+  /** Reference to the most severe active descendant, for one-click navigation. */
+  agentRef: AgentRef;
+  children: readonly ActiveCrossHostChild[];
+}
+
+/**
+ * Pick the more severe of two indicators (needs_input > failed > running > attention > done).
+ * A parent's own failed/needs_input state is never downgraded by a running descendant.
+ */
+export function mergeWorkspaceIndicator(
+  base: WorkspaceIndicator,
+  override?: WorkspaceIndicator | null,
+): WorkspaceIndicator {
+  if (!override) return base;
+  return compareIndicatorSeverity(base, override) <= 0 ? base : override;
+}
+
+export interface AgentLineageEntry {
+  ref: AgentRef;
+  meta: AgentLineageMeta;
+}
+
+export interface CrossHostRelationships {
+  workspacesWithAgents: Set<string>;
+  crossHostCollabByWorkspace: Map<string, CrossHostCollabSummary>;
+  parentActivityByWorkspace: Map<string, ParentCrossHostActivity>;
+  parentActivityByAgent: Map<string, ParentCrossHostActivity>;
+}
+
+/** Decode one-agent-per-group useAgents projections back into lineage entries. */
+export function decodeAgentLineageEntries(
+  groups: readonly Group<AgentRef>[],
+): AgentLineageEntry[] {
+  const entries: AgentLineageEntry[] = [];
+  for (const group of groups) {
+    const ref = group.items[0];
+    if (!ref) continue;
+    const meta = decodeAgentLineageMeta(group.title);
+    if (!meta) continue;
+    entries.push({ ref, meta });
+  }
+  return entries;
+}
+
+function finalizeParentActivity(
+  children: readonly ActiveCrossHostChild[],
+): ParentCrossHostActivity | null {
+  if (children.length === 0) return null;
+  const sorted = [...children].sort(
+    (a, b) =>
+      compareIndicatorSeverity(a.indicator, b.indicator) ||
+      a.hostId.localeCompare(b.hostId) ||
+      a.agentId.localeCompare(b.agentId),
+  );
+  const representative = sorted[0];
+  return {
+    count: sorted.length,
+    indicator: representative.indicator,
+    agentRef: representative.agentRef,
+    children: sorted,
+  };
+}
+
+/**
+ * Derive cross-host relationships from decoded lineage entries.
+ *
+ * - `crossHostCollabByWorkspace` keeps the original semantics: agents whose parent lives on
+ *   another host (or is absent locally), counted per their own workspace, any status.
+ * - `parentActivityByWorkspace` / `parentActivityByAgent` aggregate only ACTIVE descendants
+ *   (`needs_input` / `running`) into every ancestor that sits on a DIFFERENT host, walking the
+ *   parent chain with cycle detection. When `onlineHostIds` is provided, descendants on offline
+ *   hosts are ignored so stale state cannot lock a parent workspace into "running".
+ */
+export function deriveCrossHostRelationships(
+  entries: readonly AgentLineageEntry[],
+  onlineHostIds?: ReadonlySet<string>,
+): CrossHostRelationships {
+  const workspacesWithAgents = new Set<string>();
+  const entryByAgentKey = new Map<string, AgentLineageEntry>();
+  const localAgentIdsByHost = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    workspacesWithAgents.add(entry.meta.workspaceKey);
+    entryByAgentKey.set(`${entry.ref.hostId}:${entry.ref.id}`, entry);
+    let localIds = localAgentIdsByHost.get(entry.ref.hostId);
+    if (!localIds) {
+      localIds = new Set<string>();
+      localAgentIdsByHost.set(entry.ref.hostId, localIds);
+    }
+    localIds.add(entry.ref.id);
+  }
+
+  const crossHostCollabByWorkspace = new Map<string, CrossHostCollabSummary>();
+  for (const entry of entries) {
+    const { meta, ref } = entry;
+    const parentOnOtherHost = meta.parentServerId !== null && meta.parentServerId !== ref.hostId;
+    const parentMissingLocally =
+      meta.parentAgentId !== null &&
+      !(localAgentIdsByHost.get(ref.hostId)?.has(meta.parentAgentId) ?? false);
+    if (!parentOnOtherHost && !parentMissingLocally) continue;
+
+    const existing = crossHostCollabByWorkspace.get(meta.workspaceKey);
+    if (!existing || compareIndicatorSeverity(existing.indicator, meta.indicator) > 0) {
+      crossHostCollabByWorkspace.set(meta.workspaceKey, {
+        count: (existing?.count ?? 0) + 1,
+        indicator: meta.indicator,
+        agentRef: ref,
+      });
+    } else {
+      crossHostCollabByWorkspace.set(meta.workspaceKey, {
+        ...existing,
+        count: existing.count + 1,
+      });
+    }
+  }
+
+  const childrenByAgent = new Map<string, ActiveCrossHostChild[]>();
+  const childrenByWorkspace = new Map<string, Map<string, ActiveCrossHostChild>>();
+  for (const entry of entries) {
+    const activeIndicator = entry.meta.activeIndicator;
+    if (!activeIndicator) continue;
+    if (onlineHostIds && !onlineHostIds.has(entry.ref.hostId)) continue;
+
+    const child: ActiveCrossHostChild = {
+      agentRef: entry.ref,
+      hostId: entry.ref.hostId,
+      agentId: entry.ref.id,
+      title: entry.meta.title,
+      indicator: activeIndicator,
+    };
+    const visited = new Set<string>([`${entry.ref.hostId}:${entry.ref.id}`]);
+    let current = entry;
+    while (current.meta.parentAgentId) {
+      const parentHostId = current.meta.parentServerId || current.ref.hostId;
+      const parentKey = `${parentHostId}:${current.meta.parentAgentId}`;
+      if (visited.has(parentKey)) break; // cycle guard
+      visited.add(parentKey);
+      const parent = entryByAgentKey.get(parentKey);
+      if (!parent) break; // ancestor absent from the client snapshot; nothing to feed
+      if (parent.ref.hostId !== entry.ref.hostId) {
+        const agentKey = `${parent.ref.hostId}:${parent.ref.id}`;
+        let agentChildren = childrenByAgent.get(agentKey);
+        if (!agentChildren) {
+          agentChildren = [];
+          childrenByAgent.set(agentKey, agentChildren);
+        }
+        agentChildren.push(child);
+        let workspaceChildren = childrenByWorkspace.get(parent.meta.workspaceKey);
+        if (!workspaceChildren) {
+          workspaceChildren = new Map<string, ActiveCrossHostChild>();
+          childrenByWorkspace.set(parent.meta.workspaceKey, workspaceChildren);
+        }
+        // Dedupe per descendant: a chain may cross several ancestors in one workspace.
+        workspaceChildren.set(entry.ref.key, child);
+      }
+      current = parent;
+    }
+  }
+
+  const parentActivityByAgent = new Map<string, ParentCrossHostActivity>();
+  for (const [agentKey, children] of childrenByAgent) {
+    const activity = finalizeParentActivity(children);
+    if (activity) parentActivityByAgent.set(agentKey, activity);
+  }
+  const parentActivityByWorkspace = new Map<string, ParentCrossHostActivity>();
+  for (const [workspaceKey, children] of childrenByWorkspace) {
+    const activity = finalizeParentActivity([...children.values()]);
+    if (activity) parentActivityByWorkspace.set(workspaceKey, activity);
+  }
+
+  return {
+    workspacesWithAgents,
+    crossHostCollabByWorkspace,
+    parentActivityByWorkspace,
+    parentActivityByAgent,
+  };
+}
+
+/** Snapshot-level wrapper around deriveCrossHostRelationships for callers and unit tests. */
+export function deriveCrossHostRelationshipsFromAgents(
+  agents: readonly PluginAgentSnapshot[],
+  onlineHostIds?: ReadonlySet<string>,
+): CrossHostRelationships {
+  return deriveCrossHostRelationships(
+    agents.map((agent) => ({ ref: agent.ref, meta: buildAgentLineageMeta(agent) })),
+    onlineHostIds,
+  );
+}
+
 export function assembleHostTree(input: {
   hosts: readonly PluginHostSummary[];
   allProjectRefs: readonly ProjectRef[];
@@ -273,6 +567,7 @@ export function assembleHostTree(input: {
   workspaceGroups: readonly Group<WorkspaceRef>[];
   projectIndicatorGroups?: readonly Group<WorkspaceRef>[];
   crossHostCollabByWorkspace?: ReadonlyMap<string, CrossHostCollabSummary>;
+  parentActivityByWorkspace?: ReadonlyMap<string, ParentCrossHostActivity>;
   searchTerms: readonly string[];
 }): HostSectionModel[] {
   const projectRefByKey = new Map<string, ProjectRef>();
@@ -318,6 +613,7 @@ export function assembleHostTree(input: {
   };
 
   const crossHostCollabByWorkspace = input.crossHostCollabByWorkspace;
+  const parentActivityByWorkspace = input.parentActivityByWorkspace;
   const seenProjectKeys = new Set<string>();
   for (const group of input.workspaceGroups) {
     const projectRef = projectRefByKey.get(group.key);
@@ -356,6 +652,13 @@ export function assembleHostTree(input: {
         if (compareIndicatorSeverity(collab.indicator, indicator) < 0) {
           indicator = collab.indicator;
         }
+      }
+      const activity = parentActivityByWorkspace?.get(wsRef.key);
+      if (activity) {
+        // Elevate the project/host indicator only. Active counts stay owned by
+        // projectIndicatorGroups (built with the same resolved indicator), so workspaces
+        // activated by cross-host descendants are counted exactly once.
+        indicator = mergeWorkspaceIndicator(indicator, activity.indicator);
       }
     }
 
