@@ -40,6 +40,7 @@ import {
   type CollapseKeyScope,
   type HostTreePreferences,
   type PreferenceChange,
+  buildCollapseKeyScope,
   defaultHostTreePreferences,
   hostTreePreferences,
   pruneCollapsedKeys,
@@ -1521,6 +1522,7 @@ export function HostTreeSidebarView({
     hostIds: [],
     projectKeys: [],
     groupKeys: [],
+    readyHostIds: [],
     prunable: false,
   });
   const [prefValues, setPrefValues] = useState<HostTreePreferences>(() =>
@@ -1667,22 +1669,20 @@ export function HostTreeSidebarView({
   );
 
   // Collapse keys of hosts and projects that no longer exist are dropped from
-  // the next save. Project keys come from the unfiltered project list so a
-  // running search does not make hidden projects look removed.
-  pruneScopeRef.current = {
-    prunable: hosts.length > 0,
-    hostIds: hosts.map((host) => host.serverId),
-    projectKeys: [
-      ...allProjectRefs.map((project) => project.key),
-      ...workspaceGroups.flatMap((group) => {
-        if (allProjectRefs.some((project) => project.key === group.key)) return [];
-        const hostId = decodeProjectGroupMeta(group.title)?.hostId;
-        return hostId ? [`__unassigned__:${hostId}:${group.key}`] : [];
-      }),
-    ],
+  // the next save — but project keys only for hosts that are online and have
+  // delivered data, so an offline or still-loading host keeps its collapse
+  // state (see buildCollapseKeyScope). Project keys come from the unfiltered
+  // project list so a running search does not make hidden projects look removed.
+  pruneScopeRef.current = buildCollapseKeyScope({
+    hosts,
+    projects: allProjectRefs,
+    projectGroups: workspaceGroups.map((group) => ({
+      key: group.key,
+      metaHostId: decodeProjectGroupMeta(group.title)?.hostId ?? null,
+    })),
     // Status group keys are a fixed, small set and never go stale.
     groupKeys: [...STATUS_GROUP_ORDER.map((indicator) => `status:${indicator}`), "pinned"],
-  };
+  });
 
   const collapsedHostSet = useMemo(() => new Set(prefs.collapsedHosts), [prefs.collapsedHosts]);
   const collapsedProjectSet = useMemo(

@@ -47,6 +47,31 @@ export function stripRemovalCode(message: string): string {
 }
 
 /**
+ * Display text for a removal failure, cleaned of transport-layer wrapping.
+ *
+ * The real chain (Paseo 0.20.3): the daemon answers a failed handler with
+ * `Request failed: <message>` (app.asar, the session `rpc_error` emitter),
+ * and the app's `DaemonRpcError` appends ` requestType=<type> code=<code>`
+ * to the message while exposing the daemon text as `userMessage` (renderer
+ * bundle). Prefer `userMessage`, then strip the leading `Request failed: `,
+ * the trailing `requestType=… code=…`, and any embedded `[RWS_*]` code, so
+ * the user sees only the plugin's own prose.
+ */
+export function cleanRemovalErrorText(error: unknown): string {
+  const record = isRecord(error) ? error : null;
+  const userMessage =
+    record && typeof record.userMessage === "string" && record.userMessage ? record.userMessage : null;
+  const message = error instanceof Error && error.message ? error.message : null;
+  const raw = userMessage ?? message ?? String(error);
+  return raw
+    .replace(/\s+requestType=\S+(?:\s+code=\S+)?$/, "")
+    .replace(/\s+code=\S+$/, "")
+    .replace(/^Request failed:\s*/, "")
+    .replace(/\[RWS_[A-Z_]+\]\s*/g, "")
+    .trim();
+}
+
+/**
  * The removal code carried by `error`, looking at its own `message`, an
  * explicit `code` property, and a bounded chain of `error.cause`. The visited
  * set guards against cyclic `cause` chains.

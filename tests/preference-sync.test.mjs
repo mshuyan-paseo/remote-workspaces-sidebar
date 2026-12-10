@@ -204,21 +204,31 @@ test("the transform runs on every saved document", async () => {
 // Collapse key pruning
 // ---------------------------------------------------------------------------
 
+// Project keys use the real SDK format: JSON.stringify([hostId, id])
+// (createEntityRefs in @getpaseo/plugin/dist/client/refs.js).
+const projectKey = (hostId, id) => JSON.stringify([hostId, id]);
+
 test("pruneCollapsedKeys drops keys of removed hosts and projects and keeps the rest", () => {
+  const oldKey = projectKey("srv_here", "project_old");
+  const goneKey = projectKey("srv_here", "project_gone");
   const values = applyPreferenceChange(
     applyPreferenceChange(
-      applyPreferenceChange(defaultHostTreePreferences(), { type: "toggleHost", hostId: "srv_gone" }),
-      { type: "toggleHost", hostId: "srv_here" },
+      applyPreferenceChange(
+        applyPreferenceChange(defaultHostTreePreferences(), { type: "toggleHost", hostId: "srv_gone" }),
+        { type: "toggleHost", hostId: "srv_here" },
+      ),
+      { type: "toggleProject", projectKey: oldKey },
     ),
-    { type: "toggleProject", projectKey: "srv_here:project:old" },
+    { type: "toggleProject", projectKey: goneKey },
   );
   const pruned = pruneCollapsedKeys(values, {
     hostIds: ["srv_here", "srv_other"],
-    projectKeys: ["srv_here:project:old", "srv_here:project:new"],
+    projectKeys: [oldKey, projectKey("srv_here", "project_new")],
     groupKeys: ["pinned", "status:running"],
+    readyHostIds: ["srv_here", "srv_other"],
   });
   assert.deepEqual(pruned.collapsedHosts, ["srv_here"]);
-  assert.deepEqual(pruned.collapsedProjects, ["srv_here:project:old"], "an existing project key survives");
+  assert.deepEqual(pruned.collapsedProjects, [oldKey], "an existing project key survives; a stale key of a ready host is dropped");
   assert.deepEqual(pruned.collapsedGroups, []);
   // The schema still accepts the pruned document.
   assert.deepEqual(hostTreePreferencesSchema.parse(pruned), pruned);
@@ -226,7 +236,7 @@ test("pruneCollapsedKeys drops keys of removed hosts and projects and keeps the 
 
 test("pruneCollapsedKeys returns the same object when nothing is stale", () => {
   const values = applyPreferenceChange(defaultHostTreePreferences(), { type: "toggleHost", hostId: "srv_a" });
-  const scope = { hostIds: ["srv_a"], projectKeys: [], groupKeys: [] };
+  const scope = { hostIds: ["srv_a"], projectKeys: [], groupKeys: [], readyHostIds: ["srv_a"] };
   assert.equal(pruneCollapsedKeys(values, scope), values);
 });
 
@@ -234,13 +244,14 @@ test("a pruned document is what the controller saves once the scope is prunable"
   const host = fakeHost({
     initial: applyPreferenceChange(defaultHostTreePreferences(), { type: "toggleHost", hostId: "srv_gone" }),
   });
-  let scope = { prunable: false, hostIds: [], projectKeys: [], groupKeys: [] };
+  let scope = { prunable: false, hostIds: [], projectKeys: [], groupKeys: [], readyHostIds: [] };
   const { sync } = harness({ host, transform: (values) => (scope.prunable ? pruneCollapsedKeys(values, scope) : values) });
   sync.submit({ type: "toggleHost", hostId: "srv_here" });
   await untilIdle(sync);
   assert.deepEqual(host.stored.collapsedHosts, ["srv_gone", "srv_here"], "no pruning before the directory loads");
-  scope = { prunable: true, hostIds: ["srv_here"], projectKeys: [], groupKeys: [] };
-  sync.submit({ type: "toggleProject", projectKey: "srv_here:project:p" });
+  scope = { prunable: true, hostIds: ["srv_here"], projectKeys: [], groupKeys: [], readyHostIds: ["srv_here"] };
+  sync.submit({ type: "toggleProject", projectKey: projectKey("srv_here", "p") });
   await untilIdle(sync);
   assert.deepEqual(host.stored.collapsedHosts, ["srv_here"]);
+  assert.deepEqual(host.stored.collapsedProjects, [], "the stale project key of a ready host is pruned on save");
 });

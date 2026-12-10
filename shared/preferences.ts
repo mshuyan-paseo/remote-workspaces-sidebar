@@ -71,6 +71,58 @@ export interface CollapseKeyScope {
   hostIds: Iterable<string>;
   projectKeys: Iterable<string>;
   groupKeys: Iterable<string>;
+  /**
+   * Hosts that are online AND have delivered at least one project ref or
+   * workspace group. Only stale project keys owned by a ready host may be
+   * pruned; every other project key is kept, because an offline or
+   * still-loading host's snapshot is absent, not removed.
+   */
+  readyHostIds: Iterable<string>;
+}
+
+const UNASSIGNED_PREFIX = "__unassigned__:";
+
+/** Parses a project ref key, which the SDK builds as `JSON.stringify([hostId, id])`. */
+function parseProjectRefKey(key: string): readonly [string, string] | null {
+  if (!key.startsWith("[")) return null;
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+    ) {
+      return [parsed[0], parsed[1]];
+    }
+  } catch {
+    // Not a project ref key.
+  }
+  return null;
+}
+
+/**
+ * The host a collapsed project key belongs to, or `null` when it cannot be
+ * determined. Regular keys are the SDK's `JSON.stringify([hostId, id])`
+ * (`createEntityRefs` in `@getpaseo/plugin/dist/client/refs.js`, identical in
+ * the 0.20.3 app bundle). Unassigned placeholders are
+ * `__unassigned__:<hostId>:<projectKey>` (see `client/tree-model.ts`); the
+ * inner ref key repeats the hostId, so each candidate split is validated
+ * against it instead of guessing at separators.
+ */
+export function hostIdOfProjectKey(key: string): string | null {
+  if (key.startsWith(UNASSIGNED_PREFIX)) {
+    const rest = key.slice(UNASSIGNED_PREFIX.length);
+    let separator = rest.indexOf(":[");
+    while (separator !== -1) {
+      const hostId = rest.slice(0, separator);
+      const inner = parseProjectRefKey(rest.slice(separator + 1));
+      if (inner && inner[0] === hostId) return hostId;
+      separator = rest.indexOf(":[", separator + 1);
+    }
+    return null;
+  }
+  return parseProjectRefKey(key)?.[0] ?? null;
 }
 
 /**
@@ -78,6 +130,11 @@ export interface CollapseKeyScope {
  * only ever grow while toggling, so a removed host or project would otherwise
  * stay in the document until "expand all". An unchanged document is returned
  * as-is so callers can skip a redundant save.
+ *
+ * Host keys are pruned against the configured host directory. Project keys
+ * are pruned per owning host: a stale key is dropped only when its host is
+ * ready (online and has delivered data); keys of offline or still-loading
+ * hosts, and keys whose owner cannot be determined, are kept.
  */
 export function pruneCollapsedKeys(
   values: HostTreePreferences,
@@ -87,8 +144,14 @@ export function pruneCollapsedKeys(
     const kept = list.filter((key) => known.has(key));
     return kept.length === list.length ? [...list] : kept;
   };
+  const knownProjects = new Set(scope.projectKeys);
+  const readyHosts = new Set(scope.readyHostIds);
   const collapsedHosts = keepKnown(values.collapsedHosts, new Set(scope.hostIds));
-  const collapsedProjects = keepKnown(values.collapsedProjects, new Set(scope.projectKeys));
+  const collapsedProjects = values.collapsedProjects.filter((key) => {
+    if (knownProjects.has(key)) return true;
+    const owner = hostIdOfProjectKey(key);
+    return owner === null || !readyHosts.has(owner);
+  });
   const collapsedGroups = keepKnown(values.collapsedGroups, new Set(scope.groupKeys));
   if (
     collapsedHosts.length === values.collapsedHosts.length &&
@@ -101,6 +164,58 @@ export function pruneCollapsedKeys(
     return values;
   }
   return { ...values, collapsedHosts, collapsedProjects, collapsedGroups };
+}
+
+export interface CollapseScopeHost {
+  readonly serverId: string;
+  readonly status: string;
+}
+
+export interface CollapseScopeProjectGroup {
+  readonly key: string;
+  /** Host decoded from the group metadata; used when the project ref is unknown. */
+  readonly metaHostId: string | null;
+}
+
+/**
+ * Builds the prune scope from the live subscriptions. A host is "ready" for
+ * project-key pruning only when it is online AND at least one of its project
+ * refs or workspace groups has arrived; before that its keys look stale but
+ * must be kept. `prunable` stays false until the host directory has answered,
+ * so host keys are never pruned against an empty directory.
+ */
+export function buildCollapseKeyScope(input: {
+  hosts: readonly CollapseScopeHost[];
+  projects: readonly { readonly key: string; readonly hostId: string }[];
+  projectGroups: readonly CollapseScopeProjectGroup[];
+  groupKeys: Iterable<string>;
+}): CollapseKeyScope & { prunable: boolean } {
+  const hostIdByProjectKey = new Map<string, string>();
+  const arrivedHostIds = new Set<string>();
+  for (const project of input.projects) {
+    hostIdByProjectKey.set(project.key, project.hostId);
+    arrivedHostIds.add(project.hostId);
+  }
+  const projectKeys = [...hostIdByProjectKey.keys()];
+  for (const group of input.projectGroups) {
+    // Same resolution order as assembleHostTree: project ref first, group meta second.
+    const hostId = hostIdByProjectKey.get(group.key) ?? group.metaHostId;
+    if (hostId === null || hostId === undefined) continue;
+    arrivedHostIds.add(hostId);
+    if (!hostIdByProjectKey.has(group.key)) {
+      projectKeys.push(`${UNASSIGNED_PREFIX}${hostId}:${group.key}`);
+    }
+  }
+  const readyHostIds = input.hosts
+    .filter((host) => host.status === "online" && arrivedHostIds.has(host.serverId))
+    .map((host) => host.serverId);
+  return {
+    prunable: input.hosts.length > 0,
+    hostIds: input.hosts.map((host) => host.serverId),
+    projectKeys,
+    readyHostIds,
+    groupKeys: input.groupKeys,
+  };
 }
 
 export function applyPreferenceChange(

@@ -245,8 +245,8 @@ test("shouldFailoverToNextCandidate fails over on transport, executor and local 
   }
 });
 
-test("shouldFailoverToNextCandidate only fails over on relay route errors when forwarding", () => {
-  // Coded messages from a v0.7.1 server...
+test("shouldFailoverToNextCandidate only fails over on coded relay route errors when forwarding", () => {
+  // Coded messages from a v0.7.1+ server: the code alone decides.
   const routeErrors = [
     new RemovalError("RWS_ROUTE_UNAVAILABLE", "无法路由到目标主机 srv_x（请确认该主机已配对且在线）"),
     new RemovalError("RWS_ROUTE_UNAVAILABLE", "目标主机 srv_x 路由建立失败"),
@@ -254,7 +254,15 @@ test("shouldFailoverToNextCandidate only fails over on relay route errors when f
     new RemovalError("RWS_ROUTE_UNAVAILABLE", "等待目标主机 srv_x 握手超时"),
     new RemovalError("RWS_ROUTE_UNAVAILABLE", "目标主机 srv_x 拒绝连接：rejected"),
     new RemovalError("RWS_ROUTE_UNAVAILABLE", "到目标主机 srv_x 的路由已断开"),
-    // ...and the same failures as bare text from a server older than v0.7.1.
+  ];
+  for (const error of routeErrors) {
+    assert.equal(shouldFailoverToNextCandidate(error, false), true, String(error));
+    assert.equal(shouldFailoverToNextCandidate(error, true), false, String(error));
+  }
+  // Since v0.7.2 the LEGACY_* text fallbacks are gone: the same failures as
+  // bare uncoded text (a downgraded pre-0.7.1 server) are unknown errors and
+  // never fail over, in either direction.
+  const uncoded = [
     new Error("无法路由到目标主机 srv_x"),
     new Error("目标主机 srv_x 路由建立失败"),
     new Error("连接目标主机 srv_x 超时"),
@@ -267,8 +275,8 @@ test("shouldFailoverToNextCandidate only fails over on relay route errors when f
     new Error("route closed"),
     new Error("not paired"),
   ];
-  for (const error of routeErrors) {
-    assert.equal(shouldFailoverToNextCandidate(error, false), true, String(error));
+  for (const error of uncoded) {
+    assert.equal(shouldFailoverToNextCandidate(error, false), false, String(error));
     assert.equal(shouldFailoverToNextCandidate(error, true), false, String(error));
   }
 });
@@ -298,11 +306,15 @@ test("shouldFailoverToNextCandidate never fails over on business rejections or p
     assert.equal(shouldFailoverToNextCandidate(error, true), false, String(error));
     assert.equal(shouldFailoverToNextCandidate(error, false), false, String(error));
   }
-  // A post-send timeout stays final even when wrapped under a transport-looking cause label.
-  const wrapped = new Error("等待目标主机 srv_x 移除项目响应超时", { cause: transportError() });
+  // A coded post-send timeout stays final even when wrapped under other errors.
+  const wrapped = new Error("wrapper", { cause: new RemovalError("RWS_RESPONSE_TIMEOUT", "等待目标主机 srv_x 移除项目响应超时") });
   assert.equal(shouldFailoverToNextCandidate(wrapped, false), false);
   const codedWrap = new Error("RPC failed", { cause: new RemovalError("RWS_RESPONSE_TIMEOUT", "…") });
   assert.equal(shouldFailoverToNextCandidate(codedWrap, false), false);
+  // Without a code there is no timeout signal left; the retained SDK transport
+  // rule sees the transport cause and fails over (v0.7.2 contract).
+  const uncodedWithTransportCause = new Error("等待目标主机 srv_x 移除项目响应超时", { cause: transportError() });
+  assert.equal(shouldFailoverToNextCandidate(uncodedWithTransportCause, false), true);
 });
 
 // ---------------------------------------------------------------------------
@@ -355,12 +367,15 @@ test("executeProjectRemoval fails over from the target to an online relay on tra
   assert.deepEqual(hooks.sleeps, [], "a successful failover needs no retry wait");
 });
 
-test("executeProjectRemoval fails over on executor-unavailable and local daemon errors", async () => {
+test("executeProjectRemoval fails over on executor-unavailable and coded local daemon errors", async () => {
   const failures = [
+    // SDK executor-unavailable texts (no code, matched by their stable English).
     () => new Error("Unknown plugin RPC remote-workspaces-sidebar.remove-project"),
     () => new Error("Plugin has stopped"),
-    () => new Error("本机 Paseo daemon local-credential 凭据格式无效"),
-    () => new Error("当前主机使用本地管道或 Unix Socket 监听，暂不支持通过该通道移除项目"),
+    // Local daemon failures carry a code since v0.7.1; the uncoded pre-0.7.1
+    // prose no longer fails over (see the failover-decision tests above).
+    () => new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "本机 Paseo daemon local-credential 凭据格式无效"),
+    () => new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "当前主机使用本地管道或 Unix Socket 监听，暂不支持通过该通道移除项目"),
   ];
   for (const fail of failures) {
     const company = makeExecutor(COMPANY, "company");
@@ -375,10 +390,12 @@ test("executeProjectRemoval fails over on executor-unavailable and local daemon 
 });
 
 test("executeProjectRemoval moves to the next relay when a relay cannot route to the target", async () => {
+  // Route failures carry RWS_ROUTE_UNAVAILABLE since v0.7.1; the uncoded
+  // pre-0.7.1 prose no longer fails over (see the failover-decision tests).
   const routeFailures = [
-    () => new Error("无法路由到目标主机 srv_target（请确认该主机已配对且在线）"),
-    () => new Error("目标主机 srv_target 路由建立失败"),
-    () => new Error("host_offline"),
+    () => new RemovalError("RWS_ROUTE_UNAVAILABLE", "无法路由到目标主机 srv_target（请确认该主机已配对且在线）"),
+    () => new RemovalError("RWS_ROUTE_UNAVAILABLE", "目标主机 srv_target 路由建立失败"),
+    () => new RemovalError("RWS_ROUTE_UNAVAILABLE", "host_offline"),
   ];
   for (const fail of routeFailures) {
     const company = makeExecutor(COMPANY, "company");
@@ -514,7 +531,7 @@ test("executeProjectRemoval retries a round of transport failures and re-reads t
 
 test("executeProjectRemoval retries while a pool host is connecting even without a transport error", async () => {
   const company = makeExecutor(COMPANY, "company");
-  company.failWith(() => new Error("无法路由到目标主机 srv_target"));
+  company.failWith(() => new RemovalError("RWS_ROUTE_UNAVAILABLE", "无法路由到目标主机 srv_target"));
   const laptop = makeExecutor(LAPTOP, "laptop");
   let hosts = [COMPANY, { ...LAPTOP, status: "connecting" }, { serverId: "srv_target", status: "online" }];
   const hooks = trackingHooks(async () => {
@@ -535,7 +552,7 @@ test("executeProjectRemoval retries while a pool host is connecting even without
 
 test("executeProjectRemoval does not retry relay route failures when nothing is reconnecting", async () => {
   const company = makeExecutor(COMPANY, "company");
-  company.failWith(() => new Error("无法路由到目标主机 srv_target"));
+  company.failWith(() => new RemovalError("RWS_ROUTE_UNAVAILABLE", "无法路由到目标主机 srv_target"));
   const hooks = trackingHooks();
   await assert.rejects(
     executeProjectRemoval(
@@ -746,6 +763,59 @@ test("formatProjectRemovalError passes business errors through unchanged", () =>
   assert.equal(formatProjectRemovalError("plain string", { hostOnline: true, hosts: formatHosts }), "plain string");
   assert.equal(formatProjectRemovalError(404, { hostOnline: false, hosts: formatHosts }), "404");
   assert.equal(formatProjectRemovalError(new Error(""), { hostOnline: true, hosts: formatHosts }), "Error");
+});
+
+// ---------------------------------------------------------------------------
+// Transport-layer cleaning of the displayed text (SB-R2-P2-2)
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds the error exactly as the real host chain does:
+ * - the daemon answers a failed handler with
+ *   `{ error: "Request failed: " + err.message, code: "handler_error" }`
+ *   (app.asar, session `rpc_error` emitter);
+ * - the app's `DaemonRpcError` joins `[error, requestType=<type>, code=<code>]`
+ *   into `message` and exposes the daemon text as `userMessage`
+ *   (0.20.3 renderer bundle, `class M extends Error` / `DaemonRpcError`).
+ * Plugin RPCs travel as `plugin.rpc.invoke.request`.
+ */
+function daemonRpcError(handlerMessage, { requestType = "plugin.rpc.invoke.request", code = "handler_error" } = {}) {
+  const errorText = `Request failed: ${handlerMessage}`;
+  const parts = [errorText];
+  if (requestType) parts.push(`requestType=${requestType}`);
+  if (code) parts.push(`code=${code}`);
+  const error = new Error(parts.join(" "));
+  error.name = "DaemonRpcError";
+  error.requestType = requestType;
+  error.code = code;
+  error.userMessage = errorText;
+  return error;
+}
+
+test("formatProjectRemovalError strips the real daemon/client wrapping from a coded failure", () => {
+  const error = daemonRpcError("[RWS_TARGET_REJECTED] Project not found");
+  assert.equal(
+    formatProjectRemovalError(error, { hostOnline: true, hosts: formatHosts }),
+    "Project not found",
+  );
+});
+
+test("formatProjectRemovalError prefers userMessage over the suffixed message", () => {
+  const error = daemonRpcError("[RWS_RESPONSE_TIMEOUT] 移除请求已发出但连接中断，结果未知：连接已关闭");
+  assert.equal(
+    formatProjectRemovalError(error, { hostOnline: true, hosts: formatHosts }),
+    "移除请求已发出但连接中断，结果未知：连接已关闭",
+  );
+});
+
+test("formatProjectRemovalError cleans a wrapped message that has no userMessage", () => {
+  const error = new Error(
+    "Request failed: 前缀 [RWS_RESPONSE_TIMEOUT] 移除请求已发出但连接中断，结果未知：详情 requestType=plugin.rpc.invoke.request code=handler_error",
+  );
+  assert.equal(
+    formatProjectRemovalError(error, { hostOnline: true, hosts: formatHosts }),
+    "前缀 移除请求已发出但连接中断，结果未知：详情",
+  );
 });
 
 test("formatProjectRemovalError never points at a host-switching settings UI", () => {

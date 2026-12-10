@@ -147,19 +147,30 @@ test("a code is read through the RPC wrapper and its cause chain", () => {
   assert.equal(removalErrorCodeOf(cyclic), null);
 });
 
-test("a code wins over wording that would otherwise match a legacy pattern", () => {
-  // Wording alone would say "relay route failure"; the code says the target answered.
+test("a code wins over route-flavoured wording", () => {
+  // The wording looks like a relay route failure; the code says the target answered.
   const error = new RemovalError("RWS_TARGET_REJECTED", "目标主机 srv_x 移除项目失败：无法路由到目标主机");
   assert.equal(shouldFailoverToNextCandidate(error, false), false);
 });
 
-test("uncoded messages from a pre-0.7.1 server keep their former classification", () => {
-  assert.equal(shouldFailoverToNextCandidate(new Error("无法路由到目标主机 srv_x"), false), true);
+test("uncoded messages from this plugin's server never fail over; SDK transport errors still do", () => {
+  // Since v0.7.2 the LEGACY_* Chinese text fallbacks are removed: an uncoded
+  // message (e.g. from a downgraded pre-0.7.1 server) is an unknown failure —
+  // no failover, no resend, which is the conservative direction.
+  assert.equal(shouldFailoverToNextCandidate(new Error("无法路由到目标主机 srv_x"), false), false);
   assert.equal(shouldFailoverToNextCandidate(new Error("无法路由到目标主机 srv_x"), true), false);
-  assert.equal(shouldFailoverToNextCandidate(new Error("本机 Paseo daemon local-credential 凭据格式无效"), true), true);
+  assert.equal(shouldFailoverToNextCandidate(new Error("本机 Paseo daemon local-credential 凭据格式无效"), true), false);
   assert.equal(shouldFailoverToNextCandidate(new Error("等待目标主机 srv_x 移除项目响应超时"), false), false);
   assert.equal(shouldFailoverToNextCandidate(new Error("本机拒绝移除该项目"), true), false);
   assert.equal(shouldFailoverToNextCandidate(new Error("something else"), true), false);
+  // The SDK's own transport failures keep failing over.
+  assert.equal(shouldFailoverToNextCandidate(new Error("Transport not connected"), true), true);
+  assert.equal(shouldFailoverToNextCandidate(new Error("Transport not connected"), false), true);
+  assert.equal(shouldFailoverToNextCandidate(new Error("Plugin has stopped"), false), true);
+  assert.equal(shouldFailoverToNextCandidate(new Error("Paseo host is disconnected: srv_x"), false), true);
+  const lost = new Error("connection lost");
+  lost.code = "DAEMON_CONNECTION_LOST";
+  assert.equal(shouldFailoverToNextCandidate(lost, true), true);
 });
 
 test("RemovalError messages carry the code and helpers round-trip it", () => {
