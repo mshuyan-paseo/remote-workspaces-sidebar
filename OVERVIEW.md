@@ -31,15 +31,21 @@ client/tree-model.ts            分组、搜索、排序、跨主机关系推导
 client/text-scale.ts            文字缩放上下文
 client/settings-screen.tsx      设置页
 client/project-removal.ts       移除项目的候选执行器选择、故障转移与重试（纯函数）
+client/preference-sync.ts       偏好保存的串行化：乐观本地文档 + 单一在途保存 + 冲突合并（纯函数）
 client/removal-rpc-pool.ts      跨宿主共享的移除执行器池（globalThis 上的 Symbol.for 键）
 client/server-id-resolver.ts    本机 serverId 的有限重试与惰性重取（纯函数）
 shared/contracts.ts             removeProjectRpc 契约（zod）
-shared/preferences.ts           偏好 schema 与变更归约
+shared/preferences.ts           偏好 schema、变更归约与折叠键清理
+shared/removal-errors.ts        移除失败的稳定错误码（`[RWS_*]`），服务端与客户端共同遵守
 index.server.ts                 服务端：注册 RPC 处理器
 server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project.remove
 ```
 
 客户端代码同时运行在 React Native 与 Web 上，因此 `client/` 与 `index.client.tsx` 中不直接使用 `document` / `window` / `navigator` / `localStorage` / `className` / `onClick`；仓库门禁会用 `git grep` 静态检查这一点。
+
+## 偏好保存
+
+侧边栏只用一个 `useWorkspaces` 订阅：每个工作区在一次投影中同时归入所属项目、置顶、状态分组与活跃计数，再由 `partitionWorkspaceGroups` 拆分给各个视图。偏好（视图、排序、折叠、文字大小）通过 `createPreferenceSync` 保存：界面立即显示本地文档，保存同一时刻只有一个在途；在途期间的新修改会合并进下一次保存，并使用上一次保存后宿主发布的 revision。保存被拒绝时先在较新的文档上重放一次修改（保留别处的改动），再次被拒绝则回退到宿主文档并提示“设置已在别处修改”。每次保存前会裁掉已不存在的主机 / 项目留下的折叠键（仅在主机目录加载完成后进行）。
 
 ## 移除项目的执行路径
 
@@ -48,9 +54,21 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 1. 目标主机在线时，优先由目标主机自己的执行器直接执行。
 2. 否则按 `serverId` 排序尝试其他在线主机的执行器，由它通过 Paseo 的 `hosts.route` 转发到目标主机。
 3. 已知离线 / 连接中 / 出错的主机不会被联系；没有在线执行器时给出明确提示。
-4. 仅在目标主机在线且失败看起来是暂时性（传输断开、某个执行器主机仍在重连）时做有限次重试；业务拒绝与「请求已发出但响应超时」不会重试，避免重复发送。
+4. 仅在目标主机在线且失败看起来是暂时性（传输断开、某个执行器主机仍在重连）时做有限次重试；业务拒绝与「请求已发出但响应未知」不会重试，避免重复发送。
 
-服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid` 的监听地址与 `local-credential`，用本地凭据连接 daemon 后发送 `project.remove.request`；目标主机不是本机时先建立 `hosts.route` 再在隧道内握手。监听地址为通配地址（`0.0.0.0` / `[::]`）时会映射到对应的环回地址（`127.0.0.1` / `[::1]`），与 Paseo 自身的处理一致；Unix Socket 与 Windows 命名管道监听不受支持，会直接报错说明。
+服务端 `removeProjectOnHost` 的每个失败都以 `RemovalError` 抛出，消息以稳定的机器可读代码开头，客户端只按代码决定是否换路（文案可以随时调整）：
+
+| 代码 | 含义 | 是否换下一个执行器 |
+| --- | --- | --- |
+| `RWS_INVALID_INPUT` | 缺少目标主机或项目 ID，请求未发出 | 否 |
+| `RWS_LOCAL_DAEMON_UNAVAILABLE` | 执行器所在主机的本机 daemon 无法连接或握手失败 | 是 |
+| `RWS_ROUTE_UNAVAILABLE` | 转发执行器无法建立或维持到目标主机的路由 | 仅转发时 |
+| `RWS_RESPONSE_TIMEOUT` | 请求已发出但没有得到应答（超时，或应答到达前连接 / 路由中断），结果未知 | 否 |
+| `RWS_TARGET_REJECTED` | 目标主机已应答并拒绝 | 否 |
+
+插件 SDK 自身的 RPC 层错误（如 `Transport not connected`、`Plugin has stopped`）不带代码，仍按其稳定的英文文案识别；为兼容 v0.7.1 之前不带代码的服务端，中文文案的匹配仅作为无代码时的回退保留。
+
+服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid` 的监听地址与 `local-credential`，用本地凭据连接 daemon 后发送 `project.remove.request`；目标主机不是本机时先建立 `hosts.route` 再在隧道内握手（本机凭据不会进入隧道）。监听地址为通配地址（`0.0.0.0` / `[::]`）时会映射到对应的环回地址（`127.0.0.1` / `[::1]`），与 Paseo 自身的处理一致；Unix Socket 与 Windows 命名管道监听不受支持，会直接报错说明。
 
 每个宿主实例的本机 `serverId` 通过 `client.paseo.hosts.list()` 获取。获取失败或返回为空时，会以递增间隔（1s、2s、5s）做有限次重试；之后每次执行器被调用而身份仍未知时，再触发一轮同样的有限重试。拿到 `serverId` 之前，该执行器仍以未知身份作为最后手段参与。
 
@@ -73,3 +91,12 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 - 移除失败后，菜单状态记录最新的主机在线状态，再次重试时以此为依据。
 - 本机 `serverId` 获取失败后不再永久放弃：启动阶段有限次重试，后续调用时惰性重取。
 - 最低 Paseo 版本提高到 `>=0.20.3`，SDK 升级到 `0.20.3`。
+
+## v0.7.1 变化
+
+- 快速连续修改偏好（例如连续折叠两台主机）不再丢失后一次操作：保存被串行化，界面立即显示本地结果。
+- 主机“连接中”显示为“连接中”而不是“离线”，并在重连期间保留其上一次的工作区状态指示；不在主机目录中的主机显示为“状态未知”，其“新建工作区”和“移除项目”入口不可用。
+- 工作区数据由 5 个并行订阅合并为 1 个，搜索和状态变化时的重算开销相应降低。
+- 已移除的主机或项目留下的折叠状态会在下次保存偏好时清理。
+- 移除项目失败时按稳定错误码决定是否换路，不再依赖中文文案；请求发出后连接中断会被报告为“结果未知”且不会自动重发。
+- 窄侧边栏中，工作区标题保留最小宽度；“协作 N”“子任务 N”徽标在标题行放不下时移到第二行。

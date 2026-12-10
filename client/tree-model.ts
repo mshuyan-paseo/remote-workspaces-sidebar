@@ -164,8 +164,13 @@ export interface ProjectGroupSummary {
   latestAt: number;
 }
 
+type ProjectGroupMetaSource = Pick<
+  PluginWorkspaceSnapshot,
+  "hostId" | "indicator" | "lastPromptAt" | "statusEnteredAt" | "createdAt"
+>;
+
 export function encodeProjectGroupMeta(
-  ws: PluginWorkspaceSnapshot,
+  ws: ProjectGroupMetaSource,
   effectiveIndicator?: WorkspaceIndicator,
 ): string {
   const meta: ProjectGroupSummary = {
@@ -195,6 +200,75 @@ export function decodeProjectGroupMeta(title: string | null): ProjectGroupSummar
   return null;
 }
 
+/** Connection state of a host section; `"unknown"` marks a host missing from the directory. */
+export type HostConnectionStatus = PluginHostSummary["status"] | "unknown";
+
+/** A known host from the directory, or a placeholder for one that is not listed. */
+export interface HostSummaryLike {
+  readonly serverId: string;
+  readonly label: string;
+  readonly status: HostConnectionStatus;
+}
+
+/** Placeholder for a host that owns workspaces but has no directory entry yet. */
+export function unknownHostSummary(serverId: string): HostSummaryLike {
+  return { serverId, label: serverId, status: "unknown" };
+}
+
+/** Only an online host can run actions; unknown and connecting hosts are not usable yet. */
+export function isHostOnline(host: { readonly status: string }): boolean {
+  return host.status === "online";
+}
+
+/**
+ * Short status text shown next to a host title, or `null` when the host is
+ * online. A reconnecting host is reported as such instead of "offline".
+ */
+export function hostStatusLabel(status: HostConnectionStatus): string | null {
+  switch (status) {
+    case "online":
+      return null;
+    case "connecting":
+      return "连接中";
+    case "unknown":
+      return "状态未知";
+    default:
+      return "离线";
+  }
+}
+
+/** Text shown under an expanded host that has no projects. */
+export function hostEmptyProjectsLabel(status: HostConnectionStatus): string {
+  switch (status) {
+    case "online":
+      return "暂无项目";
+    case "connecting":
+      return "主机连接中";
+    case "unknown":
+      return "主机状态未知";
+    default:
+      return "主机离线";
+  }
+}
+
+/**
+ * Hosts whose workspace snapshots still count towards ancestor indicators.
+ * A host that is reconnecting keeps feeding the last snapshot it delivered, so
+ * its rows do not flip between "running" and "done" during a short reconnect.
+ * Only hosts that are explicitly offline, idle, or in error are dropped.
+ * `undefined` (an empty directory) keeps every host, as before the directory loads.
+ */
+export function indicatorHostIds(
+  hosts: readonly PluginHostSummary[],
+): ReadonlySet<string> | undefined {
+  if (hosts.length === 0) return undefined;
+  return new Set(
+    hosts
+      .filter((host) => host.status === "online" || host.status === "connecting")
+      .map((host) => host.serverId),
+  );
+}
+
 export interface ProjectSectionModel {
   projectRef: ProjectRef;
   fallbackDisplayName?: string;
@@ -205,7 +279,7 @@ export interface ProjectSectionModel {
 }
 
 export interface HostSectionModel {
-  host: PluginHostSummary;
+  host: HostSummaryLike;
   projects: ProjectSectionModel[];
   workspaceCount: number;
   activeCount: number;
@@ -599,8 +673,9 @@ export function assembleHostTree(input: {
   const ensureHostSection = (hostId: string): HostSectionModel => {
     let section = hostSections.get(hostId);
     if (!section) {
+      // Not in the directory (still loading, or removed): never pretend it is online.
       section = {
-        host: { serverId: hostId, label: hostId, status: "online" },
+        host: unknownHostSummary(hostId),
         projects: [],
         workspaceCount: 0,
         activeCount: 0,
@@ -706,6 +781,137 @@ export function assembleHostTree(input: {
     result.push(section);
   }
   return result;
+}
+
+/**
+ * Group keys of the single workspace projection. One `useWorkspaces` query
+ * puts every visible workspace into the groups below at once, so the store is
+ * filtered and sorted once per change instead of once per view.
+ */
+export const WORKSPACE_GROUP_PREFIXES = Object.freeze({
+  /** Key: project; title: project group metadata. Feeds the host tree. */
+  project: "project:",
+  /** Pinned workspaces of every indicator. Feeds the pinned section. */
+  pinned: "pinned",
+  /** Key: resolved indicator; non-pinned workspaces only. Feeds the status view. */
+  status: "status:",
+  /** Key: project + indicator; active workspaces only. Feeds per-project active counts. */
+  activeProject: "active-project:",
+  /** Key: indicator; active pinned workspaces only. Feeds the pinned header. */
+  activePinned: "active-pinned:",
+});
+
+type GroupKey = string | { readonly key: string; readonly title?: string };
+
+/**
+ * Every group the workspace belongs to, in insertion order. The project group
+ * comes first so project sections keep the display order of the sorted list.
+ */
+export function workspaceGroupKeys(
+  ws: Pick<PluginWorkspaceSnapshot, "project" | "pinnedAt"> & ProjectGroupMetaSource,
+  indicator: WorkspaceIndicator,
+): GroupKey[] {
+  const keys: GroupKey[] = [
+    {
+      key: WORKSPACE_GROUP_PREFIXES.project + ws.project.key,
+      title: encodeProjectGroupMeta(ws, indicator),
+    },
+  ];
+  if (ws.pinnedAt) {
+    keys.push({ key: WORKSPACE_GROUP_PREFIXES.pinned, title: indicator });
+  } else {
+    keys.push({ key: WORKSPACE_GROUP_PREFIXES.status + indicator, title: indicator });
+  }
+  if (indicator !== "done") {
+    keys.push({
+      key: WORKSPACE_GROUP_PREFIXES.activeProject + `${ws.project.key}:${indicator}`,
+      title: indicator,
+    });
+    if (ws.pinnedAt) {
+      keys.push({ key: WORKSPACE_GROUP_PREFIXES.activePinned + indicator, title: indicator });
+    }
+  }
+  return keys;
+}
+
+/** The five views the sidebar derives from the one workspace projection. */
+export interface WorkspaceViews {
+  /** Pinned workspaces in display order. */
+  pinnedRefs: readonly WorkspaceRef[];
+  /** Per project, in display order; titles carry the project group metadata. */
+  workspaceGroups: readonly Group<WorkspaceRef>[];
+  /** Non-pinned workspaces per resolved indicator. */
+  statusGroups: readonly Group<WorkspaceRef>[];
+  /** Active workspaces per project; the title is the most severe indicator. */
+  projectIndicatorGroups: readonly Group<WorkspaceRef>[];
+  /** Number of active pinned workspaces. */
+  activePinnedCount: number;
+  /** Most severe indicator among the active pinned workspaces. */
+  pinnedIndicator: WorkspaceIndicator;
+}
+
+function startsWith(key: string, prefix: string): boolean {
+  return key.startsWith(prefix);
+}
+
+/**
+ * Splits the merged workspace groups into the views the sidebar renders. The
+ * output shape matches what the former five separate queries produced, so
+ * `assembleHostTree` and `assembleStatusSections` consume it unchanged.
+ */
+export function partitionWorkspaceGroups(
+  groups: readonly Group<WorkspaceRef>[],
+): WorkspaceViews {
+  const pinnedRefs: WorkspaceRef[] = [];
+  const workspaceGroups: Group<WorkspaceRef>[] = [];
+  const statusGroups: Group<WorkspaceRef>[] = [];
+  const activeByProject = new Map<string, Group<WorkspaceRef>>();
+  const activePinned = new Map<WorkspaceIndicator, number>();
+  let pinnedIndicator: WorkspaceIndicator = "done";
+
+  for (const group of groups) {
+    const { key } = group;
+    if (startsWith(key, WORKSPACE_GROUP_PREFIXES.activeProject)) {
+      // `active-project:<projectKey>:<indicator>`; indicators never contain ":".
+      const indicator = key.slice(key.lastIndexOf(":") + 1) as WorkspaceIndicator;
+      const projectKey = key.slice(
+        WORKSPACE_GROUP_PREFIXES.activeProject.length,
+        key.length - indicator.length - 1,
+      );
+      const existing = activeByProject.get(projectKey);
+      const items = existing ? [...existing.items, ...group.items] : [...group.items];
+      const title =
+        existing && compareIndicatorSeverity(existing.title as WorkspaceIndicator, indicator) <= 0
+          ? existing.title
+          : indicator;
+      activeByProject.set(projectKey, { key: projectKey, title, color: null, items });
+    } else if (startsWith(key, WORKSPACE_GROUP_PREFIXES.activePinned)) {
+      const indicator = key.slice(WORKSPACE_GROUP_PREFIXES.activePinned.length) as WorkspaceIndicator;
+      activePinned.set(indicator, (activePinned.get(indicator) ?? 0) + group.items.length);
+    } else if (startsWith(key, WORKSPACE_GROUP_PREFIXES.status)) {
+      // Consumers key by the bare indicator / project key, not by the merged prefix.
+      statusGroups.push({ ...group, key: key.slice(WORKSPACE_GROUP_PREFIXES.status.length) });
+    } else if (startsWith(key, WORKSPACE_GROUP_PREFIXES.project)) {
+      workspaceGroups.push({ ...group, key: key.slice(WORKSPACE_GROUP_PREFIXES.project.length) });
+    } else if (key === WORKSPACE_GROUP_PREFIXES.pinned) {
+      pinnedRefs.push(...group.items);
+    }
+  }
+
+  let activePinnedCount = 0;
+  for (const [indicator, count] of activePinned) {
+    activePinnedCount += count;
+    if (compareIndicatorSeverity(pinnedIndicator, indicator) > 0) pinnedIndicator = indicator;
+  }
+
+  return {
+    pinnedRefs,
+    workspaceGroups,
+    statusGroups,
+    projectIndicatorGroups: [...activeByProject.values()],
+    activePinnedCount,
+    pinnedIndicator,
+  };
 }
 
 export const STATUS_GROUP_ORDER: readonly WorkspaceIndicator[] = [
@@ -904,4 +1110,45 @@ export function resolveWorkspaceStatusDisplay(input: {
     badgeLabel: resolved,
     metaStatusLabel: null,
   };
+}
+
+/** Design-pixel width a workspace title keeps no matter how many badges share its row. */
+export const WORKSPACE_TITLE_MIN_WIDTH = 72;
+
+/** Badges that may share the title row; the rest move to the meta line. */
+export const MAX_TITLE_ROW_BADGES = 2;
+
+export type WorkspaceBadgeKind = "status" | "background" | "collab" | "parent";
+
+export interface WorkspaceBadgePlan {
+  /** Badges rendered next to the title, in priority order. */
+  titleRow: readonly WorkspaceBadgeKind[];
+  /** Activity badges rendered on the meta line below the title. */
+  metaRow: readonly WorkspaceBadgeKind[];
+}
+
+/**
+ * Keeps the workspace title readable on narrow sidebars. Status and
+ * "background" always stay next to the title; the two activity badges only
+ * join them while the row holds at most `MAX_TITLE_ROW_BADGES` badges,
+ * otherwise they move to the meta line where width is not contested.
+ */
+export function workspaceBadgePlan(input: {
+  statusBadge: boolean;
+  background: boolean;
+  collab: boolean;
+  parent: boolean;
+}): WorkspaceBadgePlan {
+  const titleRow: WorkspaceBadgeKind[] = [];
+  if (input.statusBadge) titleRow.push("status");
+  if (input.background) titleRow.push("background");
+  const metaRow: WorkspaceBadgeKind[] = [];
+  const candidates: WorkspaceBadgeKind[] = [];
+  if (input.collab) candidates.push("collab");
+  if (input.parent) candidates.push("parent");
+  for (const badge of candidates) {
+    if (titleRow.length < MAX_TITLE_ROW_BADGES) titleRow.push(badge);
+    else metaRow.push(badge);
+  }
+  return { titleRow, metaRow };
 }

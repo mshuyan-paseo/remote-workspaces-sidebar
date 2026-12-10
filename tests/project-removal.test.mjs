@@ -11,6 +11,7 @@ import {
   selectRemovalCandidates,
   shouldFailoverToNextCandidate,
 } from "../client/project-removal.ts";
+import { RemovalError } from "../shared/removal-errors.ts";
 
 function transportError(message = "Transport not connected", cause) {
   return new Error(message, cause === undefined ? undefined : { cause });
@@ -233,9 +234,9 @@ test("shouldFailoverToNextCandidate fails over on transport, executor and local 
     new Error("Paseo client is released"),
     new Error("Paseo connection changed"),
     new Error("rpc handler not found"),
-    new Error("本机 Paseo daemon local-credential 凭据格式无效"),
-    new Error("未检测到运行中的 Paseo daemon 监听地址（paseo.pid 缺失或无效）"),
-    new Error("Paseo daemon 连接已关闭"),
+    new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "本机 Paseo daemon local-credential 凭据格式无效"),
+    new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "未检测到运行中的 Paseo daemon 监听地址（paseo.pid 缺失或无效）"),
+    new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "Paseo daemon 连接已关闭"),
     withCauseHops(transportError(), 2),
   ];
   for (const error of failovers) {
@@ -245,8 +246,16 @@ test("shouldFailoverToNextCandidate fails over on transport, executor and local 
 });
 
 test("shouldFailoverToNextCandidate only fails over on relay route errors when forwarding", () => {
+  // Coded messages from a v0.7.1 server...
   const routeErrors = [
-    new Error("无法路由到目标主机 srv_x（请确认该主机已配对且在线）"),
+    new RemovalError("RWS_ROUTE_UNAVAILABLE", "无法路由到目标主机 srv_x（请确认该主机已配对且在线）"),
+    new RemovalError("RWS_ROUTE_UNAVAILABLE", "目标主机 srv_x 路由建立失败"),
+    new RemovalError("RWS_ROUTE_UNAVAILABLE", "连接目标主机 srv_x 超时"),
+    new RemovalError("RWS_ROUTE_UNAVAILABLE", "等待目标主机 srv_x 握手超时"),
+    new RemovalError("RWS_ROUTE_UNAVAILABLE", "目标主机 srv_x 拒绝连接：rejected"),
+    new RemovalError("RWS_ROUTE_UNAVAILABLE", "到目标主机 srv_x 的路由已断开"),
+    // ...and the same failures as bare text from a server older than v0.7.1.
+    new Error("无法路由到目标主机 srv_x"),
     new Error("目标主机 srv_x 路由建立失败"),
     new Error("连接目标主机 srv_x 超时"),
     new Error("等待目标主机 srv_x 握手超时"),
@@ -266,10 +275,18 @@ test("shouldFailoverToNextCandidate only fails over on relay route errors when f
 
 test("shouldFailoverToNextCandidate never fails over on business rejections or post-send timeouts", () => {
   const final = [
+    new RemovalError("RWS_TARGET_REJECTED", "Project not found"),
+    new RemovalError("RWS_TARGET_REJECTED", "目标主机 srv_x 移除项目失败"),
+    new RemovalError("RWS_TARGET_REJECTED", "目标主机 srv_x 拒绝移除该项目"),
+    new RemovalError("RWS_TARGET_REJECTED", "本机移除项目失败"),
+    new RemovalError("RWS_TARGET_REJECTED", "本机拒绝移除该项目"),
+    new RemovalError("RWS_INVALID_INPUT", "缺少目标主机 ID 或项目 ID"),
+    new RemovalError("RWS_RESPONSE_TIMEOUT", "等待目标主机 srv_x 移除项目响应超时"),
+    new RemovalError("RWS_RESPONSE_TIMEOUT", "等待本机移除项目响应超时"),
+    new RemovalError("RWS_RESPONSE_TIMEOUT", "移除请求已发出但连接中断，结果未知：Paseo daemon 连接已关闭"),
+    // Uncoded text from a server older than v0.7.1.
     new Error("Project not found"),
     new Error("目标主机 srv_x 移除项目失败"),
-    new Error("目标主机 srv_x 拒绝移除该项目"),
-    new Error("本机移除项目失败"),
     new Error("本机拒绝移除该项目"),
     new Error("移除目标主机 srv_x 上的项目失败"),
     new Error("缺少目标主机 ID 或项目 ID"),
@@ -284,6 +301,8 @@ test("shouldFailoverToNextCandidate never fails over on business rejections or p
   // A post-send timeout stays final even when wrapped under a transport-looking cause label.
   const wrapped = new Error("等待目标主机 srv_x 移除项目响应超时", { cause: transportError() });
   assert.equal(shouldFailoverToNextCandidate(wrapped, false), false);
+  const codedWrap = new Error("RPC failed", { cause: new RemovalError("RWS_RESPONSE_TIMEOUT", "…") });
+  assert.equal(shouldFailoverToNextCandidate(codedWrap, false), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -380,10 +399,15 @@ test("executeProjectRemoval moves to the next relay when a relay cannot route to
 
 test("executeProjectRemoval neither fails over nor retries on business rejections", async () => {
   const rejections = [
-    () => new Error("Project not found"),
-    () => new Error("目标主机 srv_x 移除项目失败"),
-    () => new Error("本机拒绝移除该项目"),
-    () => new Error("等待目标主机 srv_nrFyUful_SWy 移除项目响应超时"),
+    () => new RemovalError("RWS_TARGET_REJECTED", "Project not found"),
+    () => new RemovalError("RWS_TARGET_REJECTED", "目标主机 srv_x 移除项目失败"),
+    () => new RemovalError("RWS_TARGET_REJECTED", "本机拒绝移除该项目"),
+    () => new RemovalError("RWS_RESPONSE_TIMEOUT", "等待目标主机 srv_nrFyUful_SWy 移除项目响应超时"),
+    () =>
+      new RemovalError(
+        "RWS_RESPONSE_TIMEOUT",
+        "移除请求已发出但连接中断，结果未知：Paseo daemon 连接已关闭",
+      ),
   ];
   for (const fail of rejections) {
     const company = makeExecutor(COMPANY, "company");
@@ -398,6 +422,29 @@ test("executeProjectRemoval neither fails over nor retries on business rejection
     assert.equal(laptop.calls.length, 0, String(fail()));
     assert.deepEqual(hooks.sleeps, []);
     assert.deepEqual(hooks.retries, []);
+  }
+});
+
+test("executeProjectRemoval moves to the next relay on a coded route failure and on a coded local daemon failure", async () => {
+  const codedFailures = [
+    () => new RemovalError("RWS_ROUTE_UNAVAILABLE", "无法路由到目标主机 srv_target"),
+    () => new RemovalError("RWS_ROUTE_UNAVAILABLE", "移除请求路由建立失败"),
+    () => new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "本机 Paseo daemon 连接已关闭"),
+  ];
+  for (const fail of codedFailures) {
+    const company = makeExecutor(COMPANY, "company");
+    company.failWith(fail);
+    const laptop = makeExecutor(LAPTOP, "laptop");
+    const hooks = trackingHooks();
+    const result = await executeProjectRemoval(
+      baseOptions([company, laptop], [COMPANY, LAPTOP, { serverId: "srv_target", status: "online" }], {
+        ...hooks,
+        targetServerId: "srv_target",
+      }),
+    );
+    assert.deepEqual(result, { removedWorkspaceIds: ["laptop"] }, String(fail()));
+    assert.equal(company.calls.length, 1);
+    assert.deepEqual(hooks.sleeps, []);
   }
 });
 

@@ -20,6 +20,7 @@ import {
   type RemovalRpcPoolSnapshot,
   getRemovalRpcPoolEntries,
 } from "./removal-rpc-pool.ts";
+import { removalErrorCodeOf, stripRemovalCode } from "../shared/removal-errors.ts";
 
 const TRANSPORT_DISCONNECTED_PATTERN = /transport\s+not\s+connected/i;
 const DAEMON_CONNECTION_LOST_CODE = "DAEMON_CONNECTION_LOST";
@@ -167,6 +168,11 @@ export function selectRemovalCandidates(input: RemovalCandidateInput): RemovalCa
   return [...direct, ...relays, ...unknown];
 }
 
+/**
+ * Messages raised by the plugin SDK's own RPC layer when an executor host
+ * cannot be reached. These come from the SDK, not from this plugin's server,
+ * so they carry no removal code and are matched by their stable English text.
+ */
 const EXECUTOR_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
   /plugin\s+has\s+stopped/i,
   /paseo\s+host\s+is\s+disconnected/i,
@@ -177,8 +183,12 @@ const EXECUTOR_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
   /handler\s+not\s+found/i,
 ];
 
-/** The executor host's own local daemon channel is broken (see `server/project-remover.ts`). */
-const LOCAL_DAEMON_FAILURE_PATTERNS: readonly RegExp[] = [
+/**
+ * Compatibility with servers older than v0.7.1, which report failures as bare
+ * Chinese messages without a `[RWS_*]` code. They are only consulted when an
+ * error carries no code; remove once every host runs v0.7.1 or later.
+ */
+const LEGACY_LOCAL_DAEMON_FAILURE_PATTERNS: readonly RegExp[] = [
   /本机 Paseo daemon/,
   /paseo\.pid/,
   /local-credential/,
@@ -187,9 +197,7 @@ const LOCAL_DAEMON_FAILURE_PATTERNS: readonly RegExp[] = [
   /Paseo daemon 连接已关闭/,
   /无法识别当前 Paseo daemon/,
 ];
-
-/** Route/handshake failures that only a forwarding relay can report. */
-const RELAY_ROUTE_FAILURE_PATTERNS: readonly RegExp[] = [
+const LEGACY_RELAY_ROUTE_FAILURE_PATTERNS: readonly RegExp[] = [
   /无法路由到目标主机/,
   /路由建立失败/,
   /连接目标主机[\s\S]*超时/,
@@ -202,32 +210,43 @@ const RELAY_ROUTE_FAILURE_PATTERNS: readonly RegExp[] = [
   /route\s+(closed|failed|unavailable)/i,
   /not\s+paired/i,
 ];
-
-/** The target host answered and refused: trying another path cannot help. */
-const BUSINESS_REJECT_PATTERNS: readonly RegExp[] = [
+const LEGACY_BUSINESS_REJECT_PATTERNS: readonly RegExp[] = [
   /Project not found/i,
   /移除项目失败/,
   /拒绝移除该项目/,
   /移除目标主机 .* 上的项目失败/,
   /缺少目标主机 ID 或项目 ID/,
 ];
-
-/** The request was already sent; the outcome is unknown, so never resend it. */
-const RESPONSE_TIMEOUT_PATTERNS: readonly RegExp[] = [/移除项目响应超时/];
+const LEGACY_RESPONSE_TIMEOUT_PATTERNS: readonly RegExp[] = [/移除项目响应超时/];
 
 /**
- * Decides whether to try the next executor after `error`. Business rejections
- * and post-send response timeouts are final. Transport, executor, and local
- * daemon failures always fail over; relay route failures only do so when the
- * failing candidate was a forwarding relay.
+ * Decides whether to try the next executor after `error`.
+ *
+ * A coded failure (`[RWS_*]`, see `shared/removal-errors.ts`) is classified
+ * by its code alone: a broken local daemon always fails over, an unavailable
+ * route only when the failing candidate was a forwarding relay, and a target
+ * rejection or a post-send timeout is final because another path cannot help
+ * or the request may already have been applied. Uncoded errors fall back to
+ * the SDK's transport messages and to the legacy text of older servers.
  */
 export function shouldFailoverToNextCandidate(error: unknown, isDirectTarget: boolean): boolean {
-  if (anyMessageMatches(error, BUSINESS_REJECT_PATTERNS)) return false;
-  if (anyMessageMatches(error, RESPONSE_TIMEOUT_PATTERNS)) return false;
+  const code = removalErrorCodeOf(error);
+  if (code) {
+    switch (code) {
+      case "RWS_LOCAL_DAEMON_UNAVAILABLE":
+        return true;
+      case "RWS_ROUTE_UNAVAILABLE":
+        return !isDirectTarget;
+      default:
+        return false;
+    }
+  }
+  if (anyMessageMatches(error, LEGACY_BUSINESS_REJECT_PATTERNS)) return false;
+  if (anyMessageMatches(error, LEGACY_RESPONSE_TIMEOUT_PATTERNS)) return false;
   if (isTransportDisconnectedError(error)) return true;
   if (anyMessageMatches(error, EXECUTOR_UNAVAILABLE_PATTERNS)) return true;
-  if (anyMessageMatches(error, LOCAL_DAEMON_FAILURE_PATTERNS)) return true;
-  if (!isDirectTarget && anyMessageMatches(error, RELAY_ROUTE_FAILURE_PATTERNS)) return true;
+  if (anyMessageMatches(error, LEGACY_LOCAL_DAEMON_FAILURE_PATTERNS)) return true;
+  if (!isDirectTarget && anyMessageMatches(error, LEGACY_RELAY_ROUTE_FAILURE_PATTERNS)) return true;
   return false;
 }
 
@@ -369,5 +388,6 @@ export function formatProjectRemovalError(
     return "与在线侧边栏插件宿主的连接暂时中断，已自动重试仍未恢复，请稍候重试，或点击下方复制 CLI 命令在目标主机执行。";
   }
 
-  return error instanceof Error && error.message ? error.message : String(error);
+  // Server failures reach the user without their machine-readable code.
+  return stripRemovalCode(error instanceof Error && error.message ? error.message : String(error));
 }

@@ -66,6 +66,43 @@ export function toggleKey(list: readonly string[], key: string): string[] {
   return [...next];
 }
 
+/** Keys that still have a matching host, project, or status group. */
+export interface CollapseKeyScope {
+  hostIds: Iterable<string>;
+  projectKeys: Iterable<string>;
+  groupKeys: Iterable<string>;
+}
+
+/**
+ * Drops collapse keys whose host, project, or group no longer exists. Keys
+ * only ever grow while toggling, so a removed host or project would otherwise
+ * stay in the document until "expand all". An unchanged document is returned
+ * as-is so callers can skip a redundant save.
+ */
+export function pruneCollapsedKeys(
+  values: HostTreePreferences,
+  scope: CollapseKeyScope,
+): HostTreePreferences {
+  const keepKnown = (list: readonly string[], known: ReadonlySet<string>): string[] => {
+    const kept = list.filter((key) => known.has(key));
+    return kept.length === list.length ? [...list] : kept;
+  };
+  const collapsedHosts = keepKnown(values.collapsedHosts, new Set(scope.hostIds));
+  const collapsedProjects = keepKnown(values.collapsedProjects, new Set(scope.projectKeys));
+  const collapsedGroups = keepKnown(values.collapsedGroups, new Set(scope.groupKeys));
+  if (
+    collapsedHosts.length === values.collapsedHosts.length &&
+    collapsedProjects.length === values.collapsedProjects.length &&
+    collapsedGroups.length === values.collapsedGroups.length &&
+    collapsedHosts.every((key, index) => key === values.collapsedHosts[index]) &&
+    collapsedProjects.every((key, index) => key === values.collapsedProjects[index]) &&
+    collapsedGroups.every((key, index) => key === values.collapsedGroups[index])
+  ) {
+    return values;
+  }
+  return { ...values, collapsedHosts, collapsedProjects, collapsedGroups };
+}
+
 export function applyPreferenceChange(
   current: HostTreePreferences,
   change: PreferenceChange,

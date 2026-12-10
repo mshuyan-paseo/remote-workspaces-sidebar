@@ -1,0 +1,376 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { formatProjectRemovalError, shouldFailoverToNextCandidate } from "../client/project-removal.ts";
+import { removeProjectOnHost } from "../server/project-remover.ts";
+import {
+  REMOVAL_ERROR_CODES,
+  RemovalError,
+  removalCodeFromMessage,
+  removalErrorCodeOf,
+  stripRemovalCode,
+  toRemovalError,
+} from "../shared/removal-errors.ts";
+
+const CREDENTIAL = "A".repeat(42) + "_";
+
+/** Minimal stand-in for the browser WebSocket that talks to a scripted daemon. */
+class FakeDaemonSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  static instance = null;
+  constructor(url) {
+    this.url = url;
+    this.readyState = FakeDaemonSocket.CONNECTING;
+    this.sent = [];
+    this.listeners = new Map();
+    FakeDaemonSocket.instance = this;
+    // A real socket connects asynchronously, after the caller attached its listeners.
+    setTimeout(() => {
+      if (this.readyState !== FakeDaemonSocket.CONNECTING) return;
+      this.readyState = FakeDaemonSocket.OPEN;
+      this.emit("open", {});
+    }, 0);
+  }
+  addEventListener(type, listener) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+  removeEventListener(type, listener) {
+    const list = this.listeners.get(type) ?? [];
+    this.listeners.set(type, list.filter((item) => item !== listener));
+  }
+  emit(type, event) {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) listener(event);
+  }
+  /** Delivers one daemon envelope to the client. */
+  push(envelope) {
+    this.emit("message", { data: JSON.stringify(envelope) });
+  }
+  send(raw) {
+    const envelope = JSON.parse(raw);
+    this.sent.push(envelope);
+    this.onSend?.(envelope, this);
+  }
+  close() {
+    this.readyState = 3;
+  }
+}
+
+const session = (type, payload) => ({ type: "session", message: { type, payload } });
+const serverInfo = (serverId) => session("status", { status: "server_info", serverId });
+
+/**
+ * A daemon with a local server id and optional hooks: `remove` answers the
+ * local removal, `routeOpen` answers the route request, `inner` handles frames
+ * sent through an open route. A hook that returns nothing stays silent.
+ */
+function scriptDaemon({ serverId, remove, routeOpen, inner, hello }) {
+  FakeDaemonSocket.prototype.onSend = function onSend(envelope) {
+    const message = envelope.message;
+    if (envelope.type === "hello") {
+      const reply = hello ? hello(envelope, this) : serverInfo(serverId);
+      if (reply) this.push(reply);
+      return;
+    }
+    if (message?.type === "project.remove.request" && remove) {
+      const reply = remove(message, this);
+      if (reply) this.push(reply);
+      return;
+    }
+    if (message?.type === "hosts.route.open.request" && routeOpen) {
+      const reply = routeOpen(message, this);
+      if (reply) this.push(reply);
+      return;
+    }
+    if (message?.type === "hosts.route.frame.request" && inner) {
+      const frame = JSON.parse(message.data);
+      const reply = inner(frame, this);
+      if (reply) this.push(session("hosts.route.frame", { subscriptionId: message.routeId, data: JSON.stringify(reply) }));
+    }
+  };
+}
+
+function setup(t, { pid = { listen: "127.0.0.1:6767", serverId: "srv_local" }, credential = CREDENTIAL } = {}) {
+  const home = mkdtempSync(join(tmpdir(), "rws-remover-"));
+  if (pid) writeFileSync(join(home, "paseo.pid"), JSON.stringify(pid));
+  if (credential !== null) writeFileSync(join(home, "local-credential"), credential);
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeDaemonSocket;
+  FakeDaemonSocket.instance = null;
+  FakeDaemonSocket.prototype.onSend = undefined;
+  t.after(() => {
+    globalThis.WebSocket = original;
+    rmSync(home, { recursive: true, force: true });
+  });
+  return { serverId: "srv_local", home, run: (options) => removeProjectOnHost({ paseoHome: home, timeoutMs: 40, ...options }) };
+}
+
+const codeOf = (error) => error.code ?? removalCodeFromMessage(error.message);
+
+// ---------------------------------------------------------------------------
+// The code contract shared by server and client
+// ---------------------------------------------------------------------------
+
+test("every server code maps to one failover decision, regardless of wording", () => {
+  const direct = {
+    RWS_INVALID_INPUT: false,
+    RWS_LOCAL_DAEMON_UNAVAILABLE: true,
+    RWS_ROUTE_UNAVAILABLE: false,
+    RWS_RESPONSE_TIMEOUT: false,
+    RWS_TARGET_REJECTED: false,
+  };
+  const relay = { ...direct, RWS_ROUTE_UNAVAILABLE: true };
+  assert.deepEqual([...REMOVAL_ERROR_CODES].sort(), Object.keys(direct).sort());
+  for (const code of REMOVAL_ERROR_CODES) {
+    const error = new RemovalError(code, "任意文案");
+    assert.equal(shouldFailoverToNextCandidate(error, true), direct[code], `${code} (direct)`);
+    assert.equal(shouldFailoverToNextCandidate(error, false), relay[code], `${code} (relay)`);
+  }
+});
+
+test("a code is read through the RPC wrapper and its cause chain", () => {
+  const coded = new RemovalError("RWS_ROUTE_UNAVAILABLE", "无法路由");
+  const wrapped = new Error("RPC failed", { cause: new Error("transport", { cause: coded }) });
+  assert.equal(removalErrorCodeOf(wrapped), "RWS_ROUTE_UNAVAILABLE");
+  assert.equal(shouldFailoverToNextCandidate(wrapped, false), true);
+  assert.equal(removalErrorCodeOf("plain [RWS_TARGET_REJECTED] text"), "RWS_TARGET_REJECTED");
+  assert.equal(removalErrorCodeOf({ code: "RWS_RESPONSE_TIMEOUT" }), "RWS_RESPONSE_TIMEOUT");
+  assert.equal(removalErrorCodeOf({ code: "ECONNREFUSED" }), null, "unrelated codes are ignored");
+  const cyclic = new Error("a");
+  cyclic.cause = cyclic;
+  assert.equal(removalErrorCodeOf(cyclic), null);
+});
+
+test("a code wins over wording that would otherwise match a legacy pattern", () => {
+  // Wording alone would say "relay route failure"; the code says the target answered.
+  const error = new RemovalError("RWS_TARGET_REJECTED", "目标主机 srv_x 移除项目失败：无法路由到目标主机");
+  assert.equal(shouldFailoverToNextCandidate(error, false), false);
+});
+
+test("uncoded messages from a pre-0.7.1 server keep their former classification", () => {
+  assert.equal(shouldFailoverToNextCandidate(new Error("无法路由到目标主机 srv_x"), false), true);
+  assert.equal(shouldFailoverToNextCandidate(new Error("无法路由到目标主机 srv_x"), true), false);
+  assert.equal(shouldFailoverToNextCandidate(new Error("本机 Paseo daemon local-credential 凭据格式无效"), true), true);
+  assert.equal(shouldFailoverToNextCandidate(new Error("等待目标主机 srv_x 移除项目响应超时"), false), false);
+  assert.equal(shouldFailoverToNextCandidate(new Error("本机拒绝移除该项目"), true), false);
+  assert.equal(shouldFailoverToNextCandidate(new Error("something else"), true), false);
+});
+
+test("RemovalError messages carry the code and helpers round-trip it", () => {
+  const error = new RemovalError("RWS_RESPONSE_TIMEOUT", "等待本机移除项目响应超时");
+  assert.equal(error.message, "[RWS_RESPONSE_TIMEOUT] 等待本机移除项目响应超时");
+  assert.equal(error.name, "RemovalError");
+  assert.equal(stripRemovalCode(error.message), "等待本机移除项目响应超时");
+  assert.equal(removalCodeFromMessage("wrapped: [RWS_LOCAL_DAEMON_UNAVAILABLE] x"), "RWS_LOCAL_DAEMON_UNAVAILABLE");
+  const wrapped = toRemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", new Error("ENOENT: no such file, open 'paseo.pid'"));
+  assert.equal(wrapped.code, "RWS_LOCAL_DAEMON_UNAVAILABLE");
+  assert.match(wrapped.message, /ENOENT/);
+  const rewrapped = toRemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", new RemovalError("RWS_TARGET_REJECTED", "no"));
+  assert.equal(rewrapped.code, "RWS_TARGET_REJECTED", "an existing code is never replaced");
+  assert.equal(rewrapped.message, "[RWS_TARGET_REJECTED] no", "and the code is not duplicated");
+});
+
+test("server failures are shown to the user without the code prefix", () => {
+  const shown = formatProjectRemovalError(new RemovalError("RWS_TARGET_REJECTED", "Project not found"), {
+    hostOnline: true,
+    hosts: [],
+  });
+  assert.equal(shown, "Project not found");
+});
+
+// ---------------------------------------------------------------------------
+// removeProjectOnHost against a scripted daemon
+// ---------------------------------------------------------------------------
+
+test("a local removal handshakes with the credential, removes, and closes the socket", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({
+    serverId,
+    remove: (message) => session("project.remove.response", { requestId: message.requestId, accepted: true, removedWorkspaceIds: ["ws_1"] }),
+  });
+  const result = await run({ serverId, projectId: "proj_1" });
+  assert.deepEqual(result, { removedWorkspaceIds: ["ws_1"] });
+  const socket = FakeDaemonSocket.instance;
+  assert.match(socket.url, /^ws:\/\/127\.0\.0\.1:6767\/ws$/);
+  assert.deepEqual(socket.sent.map((envelope) => envelope.type === "hello" ? "hello" : envelope.message.type), ["hello", "project.remove.request"]);
+  assert.equal(socket.sent[0].auth.token, CREDENTIAL);
+  assert.equal(socket.sent[1].message.projectId, "proj_1");
+  assert.equal(socket.readyState, 3, "the socket is closed afterwards");
+});
+
+test("a blank target or project is refused before anything is sent", async (t) => {
+  const { run, serverId } = setup(t);
+  await assert.rejects(run({ serverId: "  ", projectId: "proj_1" }), (error) => codeOf(error) === "RWS_INVALID_INPUT");
+  assert.equal(FakeDaemonSocket.instance, null);
+  assert.equal(shouldFailoverToNextCandidate(new RemovalError("RWS_INVALID_INPUT", "x"), false), false);
+});
+
+test("a refusal from the local daemon is a final target rejection", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, remove: (message) => session("error", { requestId: message.requestId, message: "Project not found" }) });
+  await assert.rejects(run({ serverId, projectId: "proj_gone" }), (error) => {
+    assert.equal(codeOf(error), "RWS_TARGET_REJECTED");
+    assert.match(error.message, /Project not found/);
+    return true;
+  });
+});
+
+test("an unaccepted local response is a final target rejection", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, remove: (message) => session("project.remove.response", { requestId: message.requestId, accepted: false, error: "busy" }) });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => codeOf(error) === "RWS_TARGET_REJECTED" && /busy/.test(error.message));
+});
+
+test("a silent local daemon after the request is a response timeout, never a failover", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, remove: () => undefined });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
+    assert.equal(codeOf(error), "RWS_RESPONSE_TIMEOUT");
+    assert.equal(shouldFailoverToNextCandidate(error, true), false, "the request may already have been applied");
+    return true;
+  });
+});
+
+test("a missing daemon pid file is a local daemon failure that may fail over", async (t) => {
+  const { run, serverId } = setup(t, { pid: null });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
+    assert.equal(codeOf(error), "RWS_LOCAL_DAEMON_UNAVAILABLE");
+    assert.equal(shouldFailoverToNextCandidate(error, true), true);
+    return true;
+  });
+});
+
+test("an empty listen address is a local daemon failure", async (t) => {
+  const { run, serverId } = setup(t, { pid: { listen: "   " } });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => codeOf(error) === "RWS_LOCAL_DAEMON_UNAVAILABLE");
+});
+
+test("a rejected local handshake is a local daemon failure", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, hello: () => ({ type: "hello.rejected", reason: "bad_credential" }) });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
+    assert.equal(codeOf(error), "RWS_LOCAL_DAEMON_UNAVAILABLE");
+    assert.match(error.message, /bad_credential/);
+    return true;
+  });
+});
+
+test("the credential never leaks into an error message", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, remove: (message) => session("error", { requestId: message.requestId, message: `rejected ${CREDENTIAL} {"token":"${CREDENTIAL}"}` }) });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
+    assert.ok(!error.message.includes(CREDENTIAL));
+    assert.match(error.message, /\[REDACTED\]/);
+    return true;
+  });
+});
+
+// --- Routed removal ---------------------------------------------------------
+
+const routed = {
+  routeOpen: (message) => session("hosts.route.open.response", { requestId: message.requestId, routeId: "route-1" }),
+  inner: (frame) => {
+    if (frame.type === "hello") return serverInfo("srv_target");
+    if (frame.message?.type === "project.remove.request") {
+      return session("project.remove.response", { requestId: frame.message.requestId, accepted: true, removedWorkspaceIds: ["ws_9"] });
+    }
+    return undefined;
+  },
+};
+
+test("a remote removal opens a route, handshakes inside it, removes, and closes the route", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, ...routed });
+  const result = await run({ serverId: "srv_target", projectId: "proj_1" });
+  assert.deepEqual(result, { removedWorkspaceIds: ["ws_9"] });
+  const types = FakeDaemonSocket.instance.sent.map((envelope) => envelope.type === "hello" ? "hello" : envelope.message.type);
+  assert.deepEqual(types, [
+    "hello",
+    "hosts.route.open.request",
+    "hosts.route.frame.request",
+    "hosts.route.frame.request",
+    "hosts.route.close.request",
+  ]);
+  const innerHello = JSON.parse(FakeDaemonSocket.instance.sent[2].message.data);
+  assert.equal(innerHello.auth, undefined, "the local credential is never forwarded into the route");
+  assert.equal(FakeDaemonSocket.instance.sent[1].message.serverId, "srv_target");
+});
+
+test("a route that cannot be opened is a relay-only failure", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, ...routed, routeOpen: (message) => session("error", { requestId: message.requestId, message: "host_offline" }) });
+  await assert.rejects(run({ serverId: "srv_target", projectId: "proj_1" }), (error) => {
+    assert.equal(codeOf(error), "RWS_ROUTE_UNAVAILABLE");
+    assert.match(error.message, /host_offline/);
+    assert.equal(shouldFailoverToNextCandidate(error, false), true, "a relay may try the next executor");
+    return true;
+  });
+  assert.equal(FakeDaemonSocket.instance.sent.at(-1).message.type, "hosts.route.open.request", "nothing is sent through a closed route");
+});
+
+test("an inner handshake that never answers is a route failure", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, ...routed, inner: () => undefined });
+  await assert.rejects(run({ serverId: "srv_target", projectId: "proj_1" }), (error) => codeOf(error) === "RWS_ROUTE_UNAVAILABLE");
+});
+
+test("a rejection from the remote target is final", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, ...routed, inner: (frame) => {
+    if (frame.type === "hello") return serverInfo("srv_target");
+    return session("error", { requestId: frame.message.requestId, message: "Project not found" });
+  } });
+  await assert.rejects(run({ serverId: "srv_target", projectId: "proj_gone" }), (error) => {
+    assert.equal(codeOf(error), "RWS_TARGET_REJECTED");
+    assert.equal(shouldFailoverToNextCandidate(error, false), false);
+    return true;
+  });
+});
+
+test("a route that closes after the request was sent reports an unknown outcome", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, ...routed, inner: (frame, socket) => {
+    if (frame.type === "hello") return serverInfo("srv_target");
+    queueMicrotask(() => socket.push(session("hosts.route.closed", { routeId: "route-1", message: "target went away" })));
+    return undefined;
+  } });
+  await assert.rejects(run({ serverId: "srv_target", projectId: "proj_1" }), (error) => {
+    assert.equal(codeOf(error), "RWS_RESPONSE_TIMEOUT", "not a route failure: the request already left");
+    assert.match(error.message, /结果未知/);
+    assert.match(error.message, /target went away/);
+    assert.equal(shouldFailoverToNextCandidate(error, false), false, "never resend a request with an unknown outcome");
+    return true;
+  });
+});
+
+test("a socket that closes after the request was sent reports an unknown outcome", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, remove: (message, socket) => {
+    queueMicrotask(() => socket.emit("close", { reason: "shutdown" }));
+    return undefined;
+  } });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
+    assert.equal(codeOf(error), "RWS_RESPONSE_TIMEOUT");
+    assert.match(error.message, /结果未知/);
+    assert.match(error.message, /连接已关闭（shutdown）/);
+    return true;
+  });
+});
+
+test("a socket that closes during the local handshake is a local daemon failure", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, hello: (envelope, socket) => {
+    queueMicrotask(() => socket.emit("close", { reason: "restart" }));
+    return undefined;
+  } });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
+    assert.equal(codeOf(error), "RWS_LOCAL_DAEMON_UNAVAILABLE", "nothing was sent yet, so another executor may try");
+    return true;
+  });
+});

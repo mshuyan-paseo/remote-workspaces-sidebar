@@ -2,6 +2,13 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  RemovalError,
+  type RemovalErrorCode,
+  removalErrorCodeOf,
+  stripRemovalCode,
+  toRemovalError,
+} from "../shared/removal-errors.ts";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -154,6 +161,12 @@ function extractRemovedWorkspaceIds(payload: Record<string, unknown> | undefined
   return raw.filter((item): item is string => typeof item === "string");
 }
 
+/**
+ * Reads envelopes off the daemon socket. Every failure carries a removal
+ * code: a lost connection is `RWS_LOCAL_DAEMON_UNAVAILABLE`, and a timeout
+ * takes the code of the phase it ends, because a timeout before the request
+ * is sent is recoverable while one after it leaves the outcome unknown.
+ */
 function createMessageReader(ws: WebSocket, timeoutMs: number) {
   const queue: EnvelopeMessage[] = [];
   const waiters: Array<{
@@ -188,13 +201,20 @@ function createMessageReader(ws: WebSocket, timeoutMs: number) {
   });
 
   ws.addEventListener("error", () => {
-    failAll(new Error("与 Paseo daemon 的连接发生错误"));
+    failAll(
+      new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "与 Paseo daemon 的连接发生错误"),
+    );
   });
 
   ws.addEventListener("close", (event) => {
     closed = true;
     const closeReason = event.reason ? `（${event.reason}）` : "";
-    failAll(new Error(`Paseo daemon 连接已关闭${closeReason}`));
+    failAll(
+      new RemovalError(
+        "RWS_LOCAL_DAEMON_UNAVAILABLE",
+        `Paseo daemon 连接已关闭${closeReason}`,
+      ),
+    );
   });
 
   const waitForOpen = () =>
@@ -204,12 +224,14 @@ function createMessageReader(ws: WebSocket, timeoutMs: number) {
         return;
       }
       if (terminalError || closed) {
-        rejectOpen(terminalError ?? new Error("Paseo daemon 连接已关闭"));
+        rejectOpen(terminalError ?? new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "Paseo daemon 连接已关闭"));
         return;
       }
       const timer = setTimeout(() => {
         cleanup();
-        rejectOpen(new Error("连接本机 Paseo daemon 超时"));
+        rejectOpen(
+          new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "连接本机 Paseo daemon 超时"),
+        );
       }, timeoutMs);
       const onOpen = () => {
         cleanup();
@@ -217,11 +239,18 @@ function createMessageReader(ws: WebSocket, timeoutMs: number) {
       };
       const onError = () => {
         cleanup();
-        rejectOpen(new Error("无法连接到本机 Paseo daemon"));
+        rejectOpen(
+          new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "无法连接到本机 Paseo daemon"),
+        );
       };
       const onClose = () => {
         cleanup();
-        rejectOpen(new Error("连接到本机 Paseo daemon 时连接被关闭"));
+        rejectOpen(
+          new RemovalError(
+            "RWS_LOCAL_DAEMON_UNAVAILABLE",
+            "连接到本机 Paseo daemon 时连接被关闭",
+          ),
+        );
       };
       const cleanup = () => {
         clearTimeout(timer);
@@ -234,7 +263,11 @@ function createMessageReader(ws: WebSocket, timeoutMs: number) {
       ws.addEventListener("close", onClose);
     });
 
-  const nextMatching = (predicate: (msg: EnvelopeMessage) => boolean, timeoutLabel: string) =>
+  const nextMatching = (
+    predicate: (msg: EnvelopeMessage) => boolean,
+    timeoutLabel: string,
+    timeoutCode: RemovalErrorCode,
+  ) =>
     new Promise<EnvelopeMessage>((resolveMsg, rejectMsg) => {
       for (let index = 0; index < queue.length; index += 1) {
         const queued = queue[index]!;
@@ -245,13 +278,16 @@ function createMessageReader(ws: WebSocket, timeoutMs: number) {
         }
       }
       if (terminalError || closed) {
-        rejectMsg(terminalError ?? new Error("Paseo daemon 连接已关闭"));
+        rejectMsg(
+          terminalError ??
+            new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "Paseo daemon 连接已关闭"),
+        );
         return;
       }
       const timer = setTimeout(() => {
         const idx = waiters.indexOf(entry);
         if (idx !== -1) waiters.splice(idx, 1);
-        rejectMsg(new Error(timeoutLabel));
+        rejectMsg(new RemovalError(timeoutCode, timeoutLabel));
       }, timeoutMs);
       const entry = {
         predicate,
@@ -287,8 +323,26 @@ function isServerInfoSession(msg: EnvelopeMessage): boolean {
 }
 
 /**
+ * Runs `step`, reporting any failure as the executor host's own daemon being
+ * unavailable. An error that already carries a code keeps that code.
+ */
+async function localDaemon<T>(step: () => Promise<T> | T): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    throw toRemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", error);
+  }
+}
+
+/**
  * Removes a project (and archives its Paseo workspaces without modifying files on disk)
  * either directly on the local daemon or by routing through Paseo's `hosts.route` protocol.
+ *
+ * Every failure is thrown as a `RemovalError` whose message starts with a
+ * stable `[RWS_*]` code, which the client uses to decide whether another
+ * executor may be tried. Once the removal request has been sent, a lost
+ * connection or route means the outcome is unknown: it is reported as
+ * `RWS_RESPONSE_TIMEOUT` so the request is never silently repeated.
  */
 export async function removeProjectOnHost({
   serverId,
@@ -299,27 +353,27 @@ export async function removeProjectOnHost({
   const targetServerId = serverId.trim();
   const targetProjectId = projectId.trim();
   if (!targetServerId || !targetProjectId) {
-    throw new Error("缺少目标主机 ID 或项目 ID");
+    throw new RemovalError("RWS_INVALID_INPUT", "缺少目标主机 ID 或项目 ID");
   }
 
   const home = paseoHome ? resolvePaseoHome({ PASEO_HOME: paseoHome }) : resolvePaseoHome();
   let token = "";
   let ws: WebSocket | null = null;
   let openedRouteId: string | null = null;
+  let requestSent = false;
 
   try {
-    const [pidInfo, credToken] = await Promise.all([
-      readDaemonPid(home),
-      readLocalCredential(home),
-    ]);
+    const [pidInfo, credToken] = await localDaemon(() =>
+      Promise.all([readDaemonPid(home), readLocalCredential(home)]),
+    );
     token = credToken;
-    const wsUrl = resolveListenWsUrl(pidInfo.listen);
+    const wsUrl = await localDaemon(() => resolveListenWsUrl(pidInfo.listen));
 
     if (typeof globalThis.WebSocket !== "function") {
-      throw new Error("当前插件运行时不支持 WebSocket");
+      throw new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "当前插件运行时不支持 WebSocket");
     }
 
-    ws = new globalThis.WebSocket(wsUrl);
+    ws = await localDaemon(() => new globalThis.WebSocket(wsUrl));
     const reader = createMessageReader(ws, timeoutMs);
     await reader.waitForOpen();
 
@@ -335,20 +389,22 @@ export async function removeProjectOnHost({
     const outerHandshake = await reader.nextMatching(
       (msg) => isHelloRejection(msg) || isServerInfoSession(msg),
       "等待本机 Paseo daemon 握手超时",
+      "RWS_LOCAL_DAEMON_UNAVAILABLE",
     );
     if (isHelloRejection(outerHandshake)) {
       const reason = typeof outerHandshake.reason === "string" ? outerHandshake.reason : "auth_rejected";
-      throw new Error(`本机 Paseo daemon 拒绝连接：${reason}`);
+      throw new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", `本机 Paseo daemon 拒绝连接：${reason}`);
     }
 
     const localServerId =
       extractPayloadString(outerHandshake.message?.payload, "serverId") ?? pidInfo.serverId ?? "";
     if (!localServerId) {
-      throw new Error("无法识别当前 Paseo daemon 的 serverId");
+      throw new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "无法识别当前 Paseo daemon 的 serverId");
     }
 
     if (targetServerId === localServerId) {
       const requestId = randomUUID();
+      requestSent = true;
       sendJson(ws, {
         type: "session",
         message: {
@@ -364,14 +420,22 @@ export async function removeProjectOnHost({
           msg.message?.payload?.requestId === requestId &&
           (msg.message?.type === "project.remove.response" || msg.message?.type === "error"),
         "等待本机移除项目响应超时",
+        "RWS_RESPONSE_TIMEOUT",
       );
 
       const payload = response.message?.payload;
+      requestSent = false;
       if (response.message?.type === "error") {
-        throw new Error(extractPayloadString(payload, "message") ?? "本机移除项目失败");
+        throw new RemovalError(
+          "RWS_TARGET_REJECTED",
+          extractPayloadString(payload, "message") ?? "本机移除项目失败",
+        );
       }
       if (payload?.accepted !== true) {
-        throw new Error(extractPayloadString(payload, "error") ?? "本机拒绝移除该项目");
+        throw new RemovalError(
+          "RWS_TARGET_REJECTED",
+          extractPayloadString(payload, "error") ?? "本机拒绝移除该项目",
+        );
       }
       return { removedWorkspaceIds: extractRemovedWorkspaceIds(payload) };
     }
@@ -394,11 +458,13 @@ export async function removeProjectOnHost({
         msg.message?.payload?.requestId === openReqId &&
         (msg.message?.type === "hosts.route.open.response" || msg.message?.type === "error"),
       `连接目标主机 ${targetServerId} 超时`,
+      "RWS_ROUTE_UNAVAILABLE",
     );
 
     const openPayload = openResp.message?.payload;
     if (openResp.message?.type === "error") {
-      throw new Error(
+      throw new RemovalError(
+        "RWS_ROUTE_UNAVAILABLE",
         extractPayloadString(openPayload, "message") ??
           `无法路由到目标主机 ${targetServerId}（请确认该主机已配对且在线）`,
       );
@@ -406,9 +472,9 @@ export async function removeProjectOnHost({
 
     const routeId = extractPayloadString(openPayload, "routeId");
     if (!routeId) {
-      throw new Error(
-        extractPayloadString(openPayload, "error") ??
-          `目标主机 ${targetServerId} 路由建立失败`,
+      throw new RemovalError(
+        "RWS_ROUTE_UNAVAILABLE",
+        extractPayloadString(openPayload, "error") ?? `目标主机 ${targetServerId} 路由建立失败`,
       );
     }
     openedRouteId = routeId;
@@ -428,6 +494,7 @@ export async function removeProjectOnHost({
     const waitInner = async (
       predicate: (inner: EnvelopeMessage) => boolean,
       timeoutLabel: string,
+      timeoutCode: RemovalErrorCode,
     ): Promise<EnvelopeMessage> => {
       while (true) {
         const frame = await reader.nextMatching((msg) => {
@@ -446,10 +513,11 @@ export async function removeProjectOnHost({
             extractPayloadString(m.payload, "subscriptionId") === routeId &&
             typeof m.payload?.data === "string"
           );
-        }, timeoutLabel);
+        }, timeoutLabel, timeoutCode);
 
         if (frame.message?.type === "hosts.route.closed") {
-          throw new Error(
+          throw new RemovalError(
+            "RWS_ROUTE_UNAVAILABLE",
             extractPayloadString(frame.message.payload, "message") ??
               `到目标主机 ${targetServerId} 的路由已断开`,
           );
@@ -473,13 +541,15 @@ export async function removeProjectOnHost({
     const innerHandshake = await waitInner(
       (inner) => isHelloRejection(inner) || isServerInfoSession(inner),
       `等待目标主机 ${targetServerId} 握手超时`,
+      "RWS_ROUTE_UNAVAILABLE",
     );
     if (isHelloRejection(innerHandshake)) {
       const reason = typeof innerHandshake.reason === "string" ? innerHandshake.reason : "rejected";
-      throw new Error(`目标主机 ${targetServerId} 拒绝连接：${reason}`);
+      throw new RemovalError("RWS_ROUTE_UNAVAILABLE", `目标主机 ${targetServerId} 拒绝连接：${reason}`);
     }
 
     const removeReqId = randomUUID();
+    requestSent = true;
     sendInner({
       type: "session",
       message: {
@@ -495,22 +565,37 @@ export async function removeProjectOnHost({
         inner.message?.payload?.requestId === removeReqId &&
         (inner.message?.type === "project.remove.response" || inner.message?.type === "error"),
       `等待目标主机 ${targetServerId} 移除项目响应超时`,
+      "RWS_RESPONSE_TIMEOUT",
     );
 
     const removePayload = removeResp.message?.payload;
+    requestSent = false;
     if (removeResp.message?.type === "error") {
-      throw new Error(
+      throw new RemovalError(
+        "RWS_TARGET_REJECTED",
         extractPayloadString(removePayload, "message") ?? `目标主机 ${targetServerId} 移除项目失败`,
       );
     }
     if (removePayload?.accepted !== true) {
-      throw new Error(
+      throw new RemovalError(
+        "RWS_TARGET_REJECTED",
         extractPayloadString(removePayload, "error") ?? `目标主机 ${targetServerId} 拒绝移除该项目`,
       );
     }
     return { removedWorkspaceIds: extractRemovedWorkspaceIds(removePayload) };
   } catch (error) {
-    throw new Error(formatRemovalError(error, targetServerId, token ? [token] : []));
+    const code = removalErrorCodeOf(error);
+    // The request left this host and the channel broke before an answer
+    // arrived: the target may or may not have removed the project.
+    const outcomeUnknown =
+      requestSent && (code === "RWS_LOCAL_DAEMON_UNAVAILABLE" || code === "RWS_ROUTE_UNAVAILABLE");
+    const formatted = formatRemovalError(error, targetServerId, token ? [token] : []);
+    if (!code) throw new Error(formatted);
+    if (!outcomeUnknown) throw new RemovalError(code, stripRemovalCode(formatted));
+    throw new RemovalError(
+      "RWS_RESPONSE_TIMEOUT",
+      `移除请求已发出但连接中断，结果未知：${stripRemovalCode(formatted)}`,
+    );
   } finally {
     if (ws && ws.readyState === WebSocket.OPEN && openedRouteId) {
       try {

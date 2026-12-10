@@ -18,6 +18,7 @@ import {
 import { Icon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
+import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
 import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
 import {
   ActivityIndicator,
@@ -36,37 +37,48 @@ import {
   AnchorMenuItem,
 } from "./anchor-menu.tsx";
 import {
+  type CollapseKeyScope,
   type HostTreePreferences,
   type PreferenceChange,
-  applyPreferenceChange,
   defaultHostTreePreferences,
   hostTreePreferences,
+  pruneCollapsedKeys,
   textScaleFor,
 } from "../shared/preferences.ts";
 import {
+  STATUS_GROUP_ORDER,
   type CrossHostCollabSummary,
+  type HostSummaryLike,
   type IndicatorVisual,
   type ParentCrossHostActivity,
   type ProjectSectionModel,
   type StatusSectionModel,
+  type WorkspaceBadgeKind,
   type WorkspaceIndicator,
+  WORKSPACE_TITLE_MIN_WIDTH,
   assembleHostTree,
   assembleStatusSections,
-  compareIndicatorSeverity,
   compareWorkspaceSnapshots,
   decodeAgentLineageEntries,
+  decodeProjectGroupMeta,
   deriveCrossHostRelationships,
   encodeAgentLineageMeta,
-  encodeProjectGroupMeta,
+  hostEmptyProjectsLabel,
+  hostStatusLabel,
   indicatorColor,
+  indicatorHostIds,
   indicatorVisual,
+  isHostOnline,
   isVisibleWorkspace,
   matchesProjectQuery,
   matchesWorkspaceQuery,
   mergeWorkspaceIndicator,
   parseSearchTerms,
+  partitionWorkspaceGroups,
   resolveWorkspaceStatusDisplay,
+  workspaceBadgePlan,
   workspaceDisplayTitle,
+  workspaceGroupKeys,
 } from "./tree-model.ts";
 
 type MenuAction =
@@ -261,6 +273,54 @@ function StatusBadge({
   );
 }
 
+/** Solid "协作 N" / "子任务 N" chip that opens the related cross-host session. */
+function ActivityBadge({
+  label,
+  accessibilityLabel,
+  color,
+  theme,
+  onPress,
+}: {
+  label: string;
+  accessibilityLabel: string;
+  color: string;
+  theme: PluginSidebarViewProps["theme"];
+  onPress: () => void;
+}) {
+  const fs = useScaleSize();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      onPress={onPress}
+      style={{ flexShrink: 0 }}
+    >
+      <View
+        style={{
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          backgroundColor: color,
+          borderColor: color,
+        }}
+      >
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: fs(10),
+            lineHeight: fs(13),
+            fontWeight: "600",
+            color: theme.colors.accentForeground,
+          }}
+        >
+          {label}
+        </Text>
+      </View>
+    </Pressable>
+  );
+}
+
 function WorkspaceRow({
   reference,
   active,
@@ -319,6 +379,35 @@ function WorkspaceRow({
     ? `${hostLabelMap.get(workspace.hostId) ?? workspace.hostId} · ${workspace.projectDisplayName}`
     : null;
   const metaParts = [contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
+  // Narrow sidebars: keep the title readable by moving activity badges to the
+  // meta line once the title row would hold more than two badges.
+  const badgePlan = workspaceBadgePlan({
+    statusBadge: Boolean(badgeLabel),
+    background: Boolean(workspace.background),
+    collab: Boolean(crossHostCollab && crossHostCollab.count > 0),
+    parent: Boolean(parentCrossHostActivity && parentCrossHostActivity.count > 0),
+  });
+  const onMetaLine = (kind: WorkspaceBadgeKind) => badgePlan.metaRow.includes(kind);
+  const collabBadge =
+    crossHostCollab && crossHostCollab.count > 0 ? (
+      <ActivityBadge
+        label={`协作 ${crossHostCollab.count}`}
+        accessibilityLabel={`打开跨主机协作会话 ${crossHostCollab.count} 个`}
+        color={indicatorColor(crossHostCollab.indicator, theme.colors)}
+        theme={theme}
+        onPress={() => navigation.openAgent(crossHostCollab.agentRef)}
+      />
+    ) : null;
+  const parentBadge =
+    parentCrossHostActivity && parentCrossHostActivity.count > 0 ? (
+      <ActivityBadge
+        label={`子任务 ${parentCrossHostActivity.count}`}
+        accessibilityLabel={`打开运行中的跨主机子会话 ${parentCrossHostActivity.count} 个`}
+        color={indicatorColor(parentCrossHostActivity.indicator, theme.colors)}
+        theme={theme}
+        onPress={() => navigation.openAgent(parentCrossHostActivity.agentRef)}
+      />
+    ) : null;
 
   return (
     <View
@@ -360,6 +449,8 @@ function WorkspaceRow({
               numberOfLines={1}
               style={{
                 flex: 1,
+                // Never let badges squeeze the title below a readable width.
+                minWidth: fs(WORKSPACE_TITLE_MIN_WIDTH),
                 fontSize: fs(12),
                 lineHeight: fs(16),
                 fontWeight: active ? "600" : visual.isActive ? "500" : "400",
@@ -394,83 +485,31 @@ function WorkspaceRow({
               </View>
             )}
           </View>
-          {metaParts.length > 0 && (
-            <Text
-              numberOfLines={1}
-              style={{
-                fontSize: fs(11),
-                lineHeight: fs(14),
-                color: theme.colors.foregroundMuted,
-              }}
-            >
-              {metaParts.join(" · ")}
-            </Text>
+          {(metaParts.length > 0 || badgePlan.metaRow.length > 0) && (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+              {metaParts.length > 0 && (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flexShrink: 1,
+                    minWidth: 0,
+                    fontSize: fs(11),
+                    lineHeight: fs(14),
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  {metaParts.join(" · ")}
+                </Text>
+              )}
+              {onMetaLine("collab") && collabBadge}
+              {onMetaLine("parent") && parentBadge}
+            </View>
           )}
         </View>
         {badgeLabel && <StatusBadge label={badgeLabel} visual={visual} />}
       </Pressable>
-      {crossHostCollab && crossHostCollab.count > 0 && (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`打开跨主机协作会话 ${crossHostCollab.count} 个`}
-          onPress={() => navigation.openAgent(crossHostCollab.agentRef)}
-          style={{ flexShrink: 0 }}
-        >
-          <View
-            style={{
-              borderWidth: 1,
-              borderRadius: 999,
-              paddingHorizontal: 6,
-              paddingVertical: 1,
-              backgroundColor: indicatorColor(crossHostCollab.indicator, theme.colors),
-              borderColor: indicatorColor(crossHostCollab.indicator, theme.colors),
-            }}
-          >
-            <Text
-              numberOfLines={1}
-              style={{
-                fontSize: fs(10),
-                lineHeight: fs(13),
-                fontWeight: "600",
-                color: theme.colors.accentForeground,
-              }}
-            >
-              协作 {crossHostCollab.count}
-            </Text>
-          </View>
-        </Pressable>
-      )}
-      {parentCrossHostActivity && parentCrossHostActivity.count > 0 && (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`打开运行中的跨主机子会话 ${parentCrossHostActivity.count} 个`}
-          onPress={() => navigation.openAgent(parentCrossHostActivity.agentRef)}
-          style={{ flexShrink: 0 }}
-        >
-          <View
-            style={{
-              borderWidth: 1,
-              borderRadius: 999,
-              paddingHorizontal: 6,
-              paddingVertical: 1,
-              backgroundColor: indicatorColor(parentCrossHostActivity.indicator, theme.colors),
-              borderColor: indicatorColor(parentCrossHostActivity.indicator, theme.colors),
-            }}
-          >
-            <Text
-              numberOfLines={1}
-              style={{
-                fontSize: fs(10),
-                lineHeight: fs(13),
-                fontWeight: "600",
-                color: theme.colors.accentForeground,
-              }}
-            >
-              子任务 {parentCrossHostActivity.count}
-            </Text>
-          </View>
-        </Pressable>
-      )}
+      {badgePlan.titleRow.includes("collab") && collabBadge}
+      {badgePlan.titleRow.includes("parent") && parentBadge}
       <View ref={menuTriggerRef} collapsable={false}>
         <Pressable
           accessibilityRole="button"
@@ -893,7 +932,7 @@ function HostHeader({
   theme,
   onToggle,
 }: {
-  host: PluginHostSummary;
+  host: HostSummaryLike;
   workspaceCount: number;
   activeCount: number;
   indicator: WorkspaceIndicator;
@@ -903,7 +942,8 @@ function HostHeader({
   onToggle: () => void;
 }) {
   const fs = useScaleSize();
-  const online = host.status === "online";
+  const online = isHostOnline(host);
+  const statusLabel = hostStatusLabel(host.status);
   return (
     <Pressable
       accessibilityRole="button"
@@ -939,8 +979,10 @@ function HostHeader({
       >
         {host.label}
       </Text>
-      {!online && (
-        <Text style={{ fontSize: fs(11), color: theme.colors.foregroundMuted }}>离线</Text>
+      {statusLabel && (
+        <Text style={{ fontSize: fs(11), color: theme.colors.foregroundMuted }}>
+          {statusLabel}
+        </Text>
       )}
       <CountBadge
         activeCount={activeCount}
@@ -1335,7 +1377,7 @@ function ProjectPopoverMenu({
     } catch (err) {
       if (!mountedRef.current) return;
       const latestHost = hostsRef.current.find((h) => h.serverId === action.ref.hostId);
-      const liveHostOnline = latestHost ? latestHost.status === "online" : action.hostOnline;
+      const liveHostOnline = latestHost ? isHostOnline(latestHost) : action.hostOnline;
       const message = formatProjectRemovalError(err, {
         hostOnline: liveHostOnline,
         hosts: hostsRef.current,
@@ -1464,11 +1506,54 @@ export function HostTreeSidebarView({
 }: PluginSidebarViewProps) {
   const hosts = useHosts();
   const settings = useSettings(hostTreePreferences);
+  const toast = useToast();
   const [searchQuery, setSearchQuery] = useState("");
   const [menuAction, setMenuAction] = useState<MenuAction | null>(null);
 
-  const prefs: HostTreePreferences =
-    settings.status === "ready" ? settings.values : defaultHostTreePreferences();
+  // Preferences go through a serializing controller: the view shows its
+  // optimistic document, and changes made while a save is in flight are merged
+  // into the next save instead of racing it with a stale revision.
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const pruneScopeRef = useRef<CollapseKeyScope & { prunable: boolean }>({
+    hostIds: [],
+    projectKeys: [],
+    groupKeys: [],
+    prunable: false,
+  });
+  const [prefValues, setPrefValues] = useState<HostTreePreferences>(() =>
+    settings.status === "ready" ? settings.values : defaultHostTreePreferences(),
+  );
+  const prefSyncRef = useRef<PreferenceSync | null>(null);
+  if (!prefSyncRef.current) {
+    prefSyncRef.current = createPreferenceSync({
+      getSettings: () => {
+        const current = settingsRef.current;
+        return current.status === "ready"
+          ? { values: current.values, revision: current.revision }
+          : null;
+      },
+      save: (values, revision) => settingsRef.current.save(values, revision),
+      onChange: setPrefValues,
+      onConflict: () =>
+        toastRef.current.error("设置已在别处修改，本次更改未保存，请重试"),
+      transform: (values) => {
+        // Only prune once the host directory has answered; before that every key looks stale.
+        const scope = pruneScopeRef.current;
+        return scope.prunable ? pruneCollapsedKeys(values, scope) : values;
+      },
+    });
+  }
+  const prefSync = prefSyncRef.current;
+  const settingsRevision = settings.status === "ready" ? settings.revision : null;
+  const settingsValues = settings.status === "ready" ? settings.values : null;
+  useEffect(() => {
+    prefSync.sync();
+  }, [prefSync, settings.status, settingsRevision, settingsValues]);
+
+  const prefs = prefValues;
   const textScale = textScaleFor(prefs.textSize);
   const fs = makeScaleSize(textScale);
   const searchTerms = useMemo(() => parseSearchTerms(searchQuery), [searchQuery]);
@@ -1500,18 +1585,14 @@ export function HostTreeSidebarView({
     [agentLineageGroups],
   );
 
-  // Stale snapshots from offline hosts must not lock ancestor workspaces into "running".
-  const onlineHostIds = useMemo(() => {
-    if (hosts.length === 0) return undefined;
-    return new Set(
-      hosts.filter((host) => host.status === "online").map((host) => host.serverId),
-    );
-  }, [hosts]);
+  // Stale snapshots from hosts that are explicitly offline must not lock
+  // ancestor workspaces into "running"; a reconnecting host keeps its last one.
+  const trustedHostIds = useMemo(() => indicatorHostIds(hosts), [hosts]);
 
   const { workspacesWithAgents, crossHostCollabByWorkspace, parentActivityByWorkspace } =
     useMemo(
-      () => deriveCrossHostRelationships(agentLineageEntries, onlineHostIds),
-      [agentLineageEntries, onlineHostIds],
+      () => deriveCrossHostRelationships(agentLineageEntries, trustedHostIds),
+      [agentLineageEntries, trustedHostIds],
     );
 
   // Effective workspace state: own indicator elevated by active cross-host descendants.
@@ -1527,62 +1608,28 @@ export function HostTreeSidebarView({
     where: (project) =>
       matchesProjectQuery(project, hostLabelMap.get(project.hostId) ?? project.hostId, searchTerms),
   });
-  const pinnedRefs = useWorkspaces({
-    where: (ws) =>
-      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
-      Boolean(ws.pinnedAt) &&
-      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveIndicator),
-  });
-  const workspaceGroups = useWorkspaces({
+  // One workspace subscription feeds every view. Each workspace joins the
+  // groups it belongs to (project, pinned, status, active counts) in a single
+  // pass, so the store is filtered and sorted once per change rather than five
+  // times; `partitionWorkspaceGroups` splits the result per view.
+  const mergedWorkspaceGroups = useWorkspaces({
     where: (ws) =>
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
     orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveIndicator),
-    groupBy: (ws) => ({
-      key: ws.project.key,
-      title: encodeProjectGroupMeta(ws, resolveIndicator(ws)),
-    }),
+    groupBy: (ws) => workspaceGroupKeys(ws, resolveIndicator(ws)),
   });
-  const statusGroups = useWorkspaces({
-    where: (ws) =>
-      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
-      !ws.pinnedAt &&
-      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveIndicator),
-    groupBy: (ws) => ({
-      key: resolveIndicator(ws),
-      title: resolveIndicator(ws),
-    }),
-  });
-  const projectIndicatorGroups = useWorkspaces({
-    where: (ws) =>
-      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
-      resolveIndicator(ws) !== "done" &&
-      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) =>
-      compareIndicatorSeverity(resolveIndicator(left), resolveIndicator(right)),
-    groupBy: (ws) => ({
-      key: ws.project.key,
-      title: resolveIndicator(ws),
-    }),
-  });
-  const activePinnedGroups = useWorkspaces({
-    where: (ws) =>
-      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
-      Boolean(ws.pinnedAt) &&
-      resolveIndicator(ws) !== "done" &&
-      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
-    orderBy: (left, right) =>
-      compareIndicatorSeverity(resolveIndicator(left), resolveIndicator(right)),
-    groupBy: (ws) => ({
-      key: "pinned",
-      title: resolveIndicator(ws),
-    }),
-  });
-  const activePinnedCount = activePinnedGroups[0]?.items.length ?? 0;
-  const pinnedIndicator =
-    (activePinnedGroups[0]?.title as WorkspaceIndicator | undefined) ?? "done";
+  const {
+    pinnedRefs,
+    workspaceGroups,
+    statusGroups,
+    projectIndicatorGroups,
+    activePinnedCount,
+    pinnedIndicator,
+  } = useMemo(
+    () => partitionWorkspaceGroups(mergedWorkspaceGroups),
+    [mergedWorkspaceGroups],
+  );
 
   const tree = useMemo(
     () =>
@@ -1614,12 +1661,28 @@ export function HostTreeSidebarView({
 
   const updatePrefs = useCallback(
     (change: PreferenceChange) => {
-      if (settings.status !== "ready") return;
-      const next = applyPreferenceChange(settings.values, change);
-      void settings.save(next, settings.revision);
+      prefSync.submit(change);
     },
-    [settings],
+    [prefSync],
   );
+
+  // Collapse keys of hosts and projects that no longer exist are dropped from
+  // the next save. Project keys come from the unfiltered project list so a
+  // running search does not make hidden projects look removed.
+  pruneScopeRef.current = {
+    prunable: hosts.length > 0,
+    hostIds: hosts.map((host) => host.serverId),
+    projectKeys: [
+      ...allProjectRefs.map((project) => project.key),
+      ...workspaceGroups.flatMap((group) => {
+        if (allProjectRefs.some((project) => project.key === group.key)) return [];
+        const hostId = decodeProjectGroupMeta(group.title)?.hostId;
+        return hostId ? [`__unassigned__:${hostId}:${group.key}`] : [];
+      }),
+    ],
+    // Status group keys are a fixed, small set and never go stale.
+    groupKeys: [...STATUS_GROUP_ORDER.map((indicator) => `status:${indicator}`), "pinned"],
+  };
 
   const collapsedHostSet = useMemo(() => new Set(prefs.collapsedHosts), [prefs.collapsedHosts]);
   const collapsedProjectSet = useMemo(
@@ -1856,7 +1919,7 @@ export function HostTreeSidebarView({
         ) : (
           tree.map((hostSection) => {
             const hostExpanded = searching || !collapsedHostSet.has(hostSection.host.serverId);
-            const hostOnline = hostSection.host.status === "online";
+            const hostOnline = isHostOnline(hostSection.host);
             return (
               <View key={hostSection.host.serverId} style={{ marginBottom: 4 }}>
                 <HostHeader
@@ -1889,7 +1952,7 @@ export function HostTreeSidebarView({
                           color: theme.colors.foregroundMuted,
                         }}
                       >
-                        {hostOnline ? "暂无项目" : "主机离线"}
+                        {hostEmptyProjectsLabel(hostSection.host.status)}
                       </Text>
                     ) : (
                       hostSection.projects.map((projectSection) => (
