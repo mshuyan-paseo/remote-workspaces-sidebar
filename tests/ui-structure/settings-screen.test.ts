@@ -7,6 +7,7 @@ import {
   checkStructure,
   renderStructure,
   structureStats,
+  unmountStructure,
 } from "../../scripts/ui-structure/structure-check.ts";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state.ts";
 import { SettingsCard, SettingsRow } from "../../scripts/ui-structure/ui-doubles.tsx";
@@ -30,15 +31,16 @@ const surfaceProps = (compact: boolean) =>
 
 /** Install a ready settings override; returns the recorded save calls. */
 function readyHarness(values: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) {
-  const saveCalls: Array<{ values: any; revision: number }> = [];
+  // revision is a string per the SDK's settings.d.ts (z.ZodString); v3-r2 doubles mirror that.
+  const saveCalls: Array<{ values: any; revision: string }> = [];
   harness.settingsOverride = {
     status: "ready",
     values: hostTreePreferencesSchema.parse(values),
     saving: false,
     saveError: null,
     error: null,
-    revision: 7,
-    save: async (next: any, revision: number) => {
+    revision: "7",
+    save: async (next: any, revision: string) => {
       saveCalls.push({ values: next, revision });
       return true;
     },
@@ -58,7 +60,7 @@ test("ui-structure: loading renders Loading only and the structure is clean", as
   assert.equal(stats.rows, 0);
   assert.equal(stats.sections, 0);
   assert.equal(renderer.root.findAllByType("Loading" as any).length, 1);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: ready with default values (empty state) keeps both rows directly under SettingsSection", async () => {
@@ -76,7 +78,7 @@ test("ui-structure: ready with default values (empty state) keeps both rows dire
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.value, "standard");
   assert.equal(selectRow.props.disabled, false);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: ready with full customized values is clean and reflects the stored values", async () => {
@@ -98,12 +100,12 @@ test("ui-structure: ready with full customized values is clean and reflects the 
   assert.equal(stats.rows, 2);
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.value, true);
   assert.equal(renderer.root.findByProps({ label: "文字大小" }).props.value, "large");
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: error state disables both rows and the select carries the error", async () => {
   resetHarness();
-  readyHarness({}, { status: "error", error: { message: "daemon offline" }, revision: 1 });
+  readyHarness({}, { status: "error", error: { message: "daemon offline" }, revision: "1" });
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
   assertCleanStructure(renderer.toJSON());
   const switchRow = renderer.root.findByProps({ label: "显示后台工作区" });
@@ -112,19 +114,19 @@ test("ui-structure: error state disables both rows and the select carries the er
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.disabled, true);
   assert.deepEqual(selectRow.props.error, { message: "daemon offline" });
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: invalid state disables both rows and the select carries the error", async () => {
   resetHarness();
-  readyHarness({}, { status: "invalid", error: { message: "document invalid" }, revision: 1 });
+  readyHarness({}, { status: "invalid", error: { message: "document invalid" }, revision: "1" });
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
   assertCleanStructure(renderer.toJSON());
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.disabled, true);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.disabled, true);
   assert.deepEqual(selectRow.props.error, { message: "document invalid" });
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: saving (busy) locks both rows via disabled", async () => {
@@ -134,7 +136,7 @@ test("ui-structure: saving (busy) locks both rows via disabled", async () => {
   assertCleanStructure(renderer.toJSON());
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.disabled, true);
   assert.equal(renderer.root.findByProps({ label: "文字大小" }).props.disabled, true);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: save interaction keeps applyPreferenceChange semantics and the current revision", async () => {
@@ -150,7 +152,7 @@ test("ui-structure: save interaction keeps applyPreferenceChange semantics and t
     saveCalls[0].values,
     applyPreferenceChange(hostTreePreferencesSchema.parse({}), { type: "showBackgroundWorkspaces", value: true }),
   );
-  assert.equal(saveCalls[0].revision, 7);
+  assert.equal(saveCalls[0].revision, "7");
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   await act(async () => {
     selectRow.props.onValueChange("large");
@@ -160,9 +162,9 @@ test("ui-structure: save interaction keeps applyPreferenceChange semantics and t
     saveCalls[1].values,
     applyPreferenceChange(hostTreePreferencesSchema.parse({}), { type: "textSize", value: "large" }),
   );
-  assert.equal(saveCalls[1].revision, 7);
+  assert.equal(saveCalls[1].revision, "7");
   assertCleanStructure(renderer.toJSON());
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: compact smoke — the screen does not read layout and stays clean", async () => {
@@ -171,7 +173,7 @@ test("ui-structure: compact smoke — the screen does not read layout and stays 
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(true)));
   assertCleanStructure(renderer.toJSON());
   assert.equal(structureStats(renderer.toJSON()).rows, 2);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: anti-vacuity control — two rows in ONE card slot are reported as U5", async () => {
@@ -182,7 +184,7 @@ test("ui-structure: anti-vacuity control — two rows in ONE card slot are repor
   const result = checkStructure(renderer.toJSON());
   assert.equal(result.violations.length, 1);
   assert.equal(result.violations[0].rule, "U5");
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("ui-structure: anti-vacuity control — a row embedded in View is reported as U2 at runtime", async () => {
@@ -191,5 +193,5 @@ test("ui-structure: anti-vacuity control — a row embedded in View is reported 
   const result = checkStructure(renderer.toJSON());
   assert.equal(result.violations.length, 1);
   assert.equal(result.violations[0].rule, "U2");
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
