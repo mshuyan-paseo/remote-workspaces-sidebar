@@ -24,6 +24,10 @@
     "client/**/*.ts",
     "client/**/*.tsx",
     "server/**/*.ts",
-    "shared/**/*.ts"
+    "shared/**/*.ts",
+    "scripts/ui-structure/**/*.ts",
+    "scripts/ui-structure/**/*.tsx",
+    "tests/ui-structure/**/*.ts",
+    "tests/ui-structure/**/*.tsx"
   ]
 }
