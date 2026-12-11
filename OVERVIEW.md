@@ -4,7 +4,7 @@ Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个�
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
 - 最低 Paseo 版本：`>=0.20.3`；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.20.3`。
-- 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
+- 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
 
@@ -31,7 +31,8 @@ client/tree-model.ts            分组、搜索、排序、跨主机关系推导
 client/text-scale.ts            文字缩放上下文
 client/settings-screen.tsx      设置页
 client/project-removal.ts       移除项目的候选执行器选择、故障转移与重试（纯函数）
-client/preference-sync.ts       偏好保存的串行化：乐观本地文档 + 单一在途保存 + 冲突合并（纯函数）
+client/preference-sync.ts       偏好保存的串行化：乐观本地文档 + 单一在途保存 + 冲突合并 + 设置恢复后补存搁浅变更（纯函数）
+client/project-list-readiness.ts 空项目主机的权威就绪探测：每在线会话一次 projects.list，空应答确认就绪（纯函数）
 client/removal-rpc-pool.ts      跨宿主共享的移除执行器池（globalThis 上的 Symbol.for 键）
 client/server-id-resolver.ts    本机 serverId 的有限重试与惰性重取（纯函数）
 shared/contracts.ts             removeProjectRpc 契约（zod）
@@ -45,7 +46,7 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 
 ## 偏好保存
 
-侧边栏只用一个 `useWorkspaces` 订阅：每个工作区在一次投影中同时归入所属项目、置顶、状态分组与活跃计数，再由 `partitionWorkspaceGroups` 拆分给各个视图。偏好（视图、排序、折叠、文字大小）通过 `createPreferenceSync` 保存：界面立即显示本地文档，保存同一时刻只有一个在途；在途期间的新修改会合并进下一次保存，并使用上一次保存后宿主发布的 revision。保存被拒绝时先在较新的文档上重放一次修改（保留别处的改动），再次被拒绝则回退到宿主文档并提示“设置已在别处修改”。每次保存前会裁掉已不存在的主机 / 项目留下的折叠键（仅在主机目录加载完成后进行；项目键只在归属主机在线且项目列表已到达后才裁剪，离线或仍在加载的主机的键全部保留）。
+侧边栏只用一个 `useWorkspaces` 订阅：每个工作区在一次投影中同时归入所属项目、置顶、状态分组与活跃计数，再由 `partitionWorkspaceGroups` 拆分给各个视图。偏好（视图、排序、折叠、文字大小）通过 `createPreferenceSync` 保存：界面立即显示本地文档，保存同一时刻只有一个在途；在途期间的新修改会合并进下一次保存，并使用上一次保存后宿主发布的 revision。保存被拒绝时先在较新的文档上重放一次修改（保留别处的改动），再次被拒绝则回退到宿主文档并提示“设置已在别处修改”。若设备设置在保存往返期间短暂不可用（例如重连），已排队的变更会搁浅；设置恢复 ready 后控制器自动补存这批变更，不再依赖下一次用户操作。每次保存前会裁掉已不存在的主机 / 项目留下的折叠键（仅在主机目录加载完成后进行；项目键只在归属主机在线且项目列表已到达后才裁剪——项目 ref 到达，或对该在线主机的 `projects.list()` 探测权威应答为空列表，二者任一即视为已加载；离线或仍在加载的主机的键全部保留）。因主机离线 / 加载中 / 已移除而保留的失效项目键设有全局上限（200 个），超限时按最旧优先淘汰，仍存在的项目键永不淘汰。
 
 ## 移除项目的执行路径
 
@@ -110,3 +111,9 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 ## v0.7.3 变化
 
 - 宿主的工作区列表与项目列表是分别到达的。此前某台在线主机的工作区先到、项目列表尚未到达时，一次偏好保存会把该主机的全部项目折叠键误当作已失效而清除；现在只有项目列表真正到达后才会裁剪该主机的项目键，工作区分组本身不再被视为“数据已到达”。
+
+## v0.7.4 变化
+
+- 0 项目的在线主机不再永久滞留失效折叠键：侧边栏对每台在线且项目列表为空的主机，每个在线会话发起一次 `getPaseoClient(serverId).projects.list()` 只读探测，权威应答为空即视为“项目列表已加载”，其已删除项目的折叠键在确认后的下一次偏好保存时被清理。探测失败、宿主未提供该 API 或主机离线时保守保留，不裁剪；每个空列表段落至多探测一次，失败不重试。
+- 重连窗口搁浅的偏好变更自动补存：设备设置在保存往返期间短暂不可用导致排队变更搁浅时，设置恢复 ready 后控制器立即恢复保存，不再等到下一次用户操作；补存仍遵守既有的冲突重放 / 回滚契约。
+- 保留的失效项目折叠键设有全局上限（200 个），超限按最旧优先淘汰，覆盖频繁增删主机 / 项目时已移除主机键的累积；仍存在的项目键永不淘汰。

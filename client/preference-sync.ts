@@ -52,8 +52,12 @@ export interface PreferenceSync {
   submit(change: PreferenceChange): void;
   /**
    * Adopts the settings the host currently publishes. Called whenever the hook
-   * reports new settings; ignored while a save is in flight or changes are
-   * still queued, because the local values are ahead of the host in that case.
+   * reports new settings. While a save is in flight the flush loop owns
+   * settlement, so this is a no-op. When changes are stranded (the flush loop
+   * broke because settings went unavailable and they have since recovered),
+   * this resumes the flush instead of adopting the host document — the local
+   * values are ahead of the host, and "settings recovered" is the explicit
+   * event that drains the backlog (C6). Only an idle, empty queue adopts.
    */
   sync(): void;
   /** The document to display. */
@@ -166,7 +170,17 @@ export function createPreferenceSync(options: PreferenceSyncOptions): Preference
     sync() {
       const settings = options.getSettings();
       if (!settings) return;
-      if (inFlight || unsaved.length > 0) return;
+      // The in-flight flush loop is the sole settler; never race it.
+      if (inFlight) return;
+      if (unsaved.length > 0) {
+        // Stranded backlog: the loop broke when settings went unavailable.
+        // Settings are ready again, so resume saving rather than adopting the
+        // host document (which is behind the optimistic local one). A host
+        // that moved on during the outage is reconciled by the loop's existing
+        // reject-and-replay merge, not by overwriting local changes here.
+        void flush();
+        return;
+      }
       if (started && revision === settings.revision && sameDocument(values, settings.values)) return;
       started = true;
       values = settings.values;

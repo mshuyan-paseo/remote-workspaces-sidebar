@@ -126,6 +126,19 @@ export function hostIdOfProjectKey(key: string): string | null {
 }
 
 /**
+ * Upper bound on stale project keys retained because their owning host is not
+ * ready (offline, still loading, or removed from the directory) or cannot be
+ * determined. Readiness probing converges online hosts, but keys of hosts that
+ * stay offline or are removed would otherwise accumulate without limit across
+ * frequent host/project churn. The bound is generous (normal use is far below
+ * it); when exceeded, the oldest stale keys are evicted first. Array order
+ * approximates recency: `toggleKey` re-adds a re-collapsed key at the end, so
+ * the front holds the least recently collapsed keys — an LRU-like eviction
+ * without adding timestamps to the settings schema.
+ */
+export const MAX_RETAINED_STALE_PROJECT_KEYS = 200;
+
+/**
  * Drops collapse keys whose host, project, or group no longer exists. Keys
  * only ever grow while toggling, so a removed host or project would otherwise
  * stay in the document until "expand all". An unchanged document is returned
@@ -133,8 +146,12 @@ export function hostIdOfProjectKey(key: string): string | null {
  *
  * Host keys are pruned against the configured host directory. Project keys
  * are pruned per owning host: a stale key is dropped only when its host is
- * ready (online and its project list has arrived); keys of offline or
- * still-loading hosts, and keys whose owner cannot be determined, are kept.
+ * ready (online and its project list has arrived or was confirmed empty);
+ * keys of offline or still-loading hosts, and keys whose owner cannot be
+ * determined, are kept — but the retained stale keys are capped at
+ * `MAX_RETAINED_STALE_PROJECT_KEYS` (oldest evicted first) so the persisted
+ * document always has a bounded number of stale keys. Known keys (projects
+ * that still exist) are never evicted and keep their relative order.
  */
 export function pruneCollapsedKeys(
   values: HostTreePreferences,
@@ -147,11 +164,28 @@ export function pruneCollapsedKeys(
   const knownProjects = new Set(scope.projectKeys);
   const readyHosts = new Set(scope.readyHostIds);
   const collapsedHosts = keepKnown(values.collapsedHosts, new Set(scope.hostIds));
-  const collapsedProjects = values.collapsedProjects.filter((key) => {
+  let collapsedProjects = values.collapsedProjects.filter((key) => {
     if (knownProjects.has(key)) return true;
     const owner = hostIdOfProjectKey(key);
     return owner === null || !readyHosts.has(owner);
   });
+  // Bound the retained stale keys (those kept above because their owner is not
+  // ready or is unknown). Evict from the front (oldest) until within the cap;
+  // known keys are skipped so they are never dropped.
+  let staleCount = 0;
+  for (const key of collapsedProjects) if (!knownProjects.has(key)) staleCount += 1;
+  if (staleCount > MAX_RETAINED_STALE_PROJECT_KEYS) {
+    let toDrop = staleCount - MAX_RETAINED_STALE_PROJECT_KEYS;
+    const bounded: string[] = [];
+    for (const key of collapsedProjects) {
+      if (toDrop > 0 && !knownProjects.has(key)) {
+        toDrop -= 1;
+        continue;
+      }
+      bounded.push(key);
+    }
+    collapsedProjects = bounded;
+  }
   const collapsedGroups = keepKnown(values.collapsedGroups, new Set(scope.groupKeys));
   if (
     collapsedHosts.length === values.collapsedHosts.length &&
@@ -179,20 +213,32 @@ export interface CollapseScopeProjectGroup {
 
 /**
  * Builds the prune scope from the live subscriptions. A host is "ready" for
- * project-key pruning only when it is online AND its project list has
- * arrived, which is detected solely through project refs: the host app fills
- * its workspace map and its project map from two separate responses, so a
- * workspace group can arrive while the project list is still empty. Workspace
- * groups therefore only attribute `__unassigned__` placeholder keys; they
- * never make a host ready. Before a host is ready its keys look stale but
- * must be kept. `prunable` stays false until the host directory has answered,
- * so host keys are never pruned against an empty directory.
+ * project-key pruning only when it is online AND its project list is known to
+ * be complete. There are two authoritative sources of completeness:
+ *
+ *  1. Project refs have arrived (`arrivedHostIds`). The host app fills its
+ *     workspace map and its project map from two separate responses, so a
+ *     workspace group can arrive while the project list is still empty;
+ *     workspace groups therefore only attribute `__unassigned__` placeholder
+ *     keys and never make a host ready on their own.
+ *  2. An empty project list was authoritatively confirmed for this online
+ *     session (`confirmedEmptyHostIds`, fed by `client/project-list-readiness.ts`
+ *     from a resolved `projects.list()` probe). A host that genuinely has zero
+ *     projects never produces refs, so without this signal it would never be
+ *     ready and its deleted projects' keys would linger forever (R4 C5). An
+ *     empty answer counts as loaded.
+ *
+ * Before a host is ready its keys look stale but must be kept. `prunable`
+ * stays false until the host directory has answered, so host keys are never
+ * pruned against an empty directory.
  */
 export function buildCollapseKeyScope(input: {
   hosts: readonly CollapseScopeHost[];
   projects: readonly { readonly key: string; readonly hostId: string }[];
   projectGroups: readonly CollapseScopeProjectGroup[];
   groupKeys: Iterable<string>;
+  /** Online hosts whose project list was authoritatively confirmed empty this session. */
+  confirmedEmptyHostIds?: Iterable<string>;
 }): CollapseKeyScope & { prunable: boolean } {
   const hostIdByProjectKey = new Map<string, string>();
   const arrivedHostIds = new Set<string>();
@@ -209,8 +255,13 @@ export function buildCollapseKeyScope(input: {
       projectKeys.push(`${UNASSIGNED_PREFIX}${hostId}:${group.key}`);
     }
   }
+  const confirmedEmpty = new Set(input.confirmedEmptyHostIds ?? []);
   const readyHostIds = input.hosts
-    .filter((host) => host.status === "online" && arrivedHostIds.has(host.serverId))
+    .filter(
+      (host) =>
+        host.status === "online" &&
+        (arrivedHostIds.has(host.serverId) || confirmedEmpty.has(host.serverId)),
+    )
     .map((host) => host.serverId);
   return {
     prunable: input.hosts.length > 0,

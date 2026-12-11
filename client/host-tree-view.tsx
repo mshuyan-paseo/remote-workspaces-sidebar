@@ -5,6 +5,7 @@ import {
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
+  getPaseoClient,
   useAgents,
   useHosts,
   usePaseo,
@@ -19,6 +20,7 @@ import { Icon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
+import { type ProjectListReadiness, createProjectListReadiness } from "./project-list-readiness.ts";
 import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
 import {
   ActivityIndicator,
@@ -1549,6 +1551,29 @@ export function HostTreeSidebarView({
     });
   }
   const prefSync = prefSyncRef.current;
+
+  // Authoritative "project list loaded" readiness for hosts whose store is
+  // empty (a genuinely 0-project host never produces refs). One projects.list
+  // probe per online session confirms an empty list; see project-list-readiness.ts
+  // and the design doc. A probe confirmation bumps a tick so the next render
+  // rebuilds the prune scope with the newly ready host.
+  const [, setReadinessTick] = useState(0);
+  const readinessRef = useRef<ProjectListReadiness | null>(null);
+  if (!readinessRef.current) {
+    readinessRef.current = createProjectListReadiness({
+      probe: async (serverId) => {
+        // Older apps may not supply getPaseoClient; without it nothing is
+        // confirmed and pruning stays conservative (the probe rejects).
+        if (typeof getPaseoClient !== "function") throw new Error("getPaseoClient unavailable");
+        const result = await getPaseoClient(serverId).projects.list();
+        return result.projects.length;
+      },
+      onUpdate: () => setReadinessTick((tick) => tick + 1),
+    });
+  }
+  const readiness = readinessRef.current;
+  useEffect(() => () => readiness.dispose(), [readiness]);
+
   const settingsRevision = settings.status === "ready" ? settings.revision : null;
   const settingsValues = settings.status === "ready" ? settings.values : null;
   useEffect(() => {
@@ -1670,12 +1695,14 @@ export function HostTreeSidebarView({
 
   // Collapse keys of hosts and projects that no longer exist are dropped from
   // the next save — but project keys only for hosts that are online and whose
-  // project list has arrived, so an offline or still-loading host keeps its
-  // collapse state (see buildCollapseKeyScope). Workspace groups alone do not
-  // make a host ready: they can arrive before the project list does and only
-  // attribute "unassigned (syncing)" placeholder keys. Project keys come from
-  // the unfiltered project list so a running search does not make hidden
-  // projects look removed.
+  // project list is known complete, so an offline or still-loading host keeps
+  // its collapse state (see buildCollapseKeyScope). Workspace groups alone do
+  // not make a host ready: they can arrive before the project list does and
+  // only attribute "unassigned (syncing)" placeholder keys. Project keys come
+  // from the unfiltered project list so a running search does not make hidden
+  // projects look removed. A host whose store is empty is probed once per
+  // online session; an authoritative empty answer also makes it ready.
+  readiness.observe(hosts, allProjectRefs);
   pruneScopeRef.current = buildCollapseKeyScope({
     hosts,
     projects: allProjectRefs,
@@ -1685,6 +1712,7 @@ export function HostTreeSidebarView({
     })),
     // Status group keys are a fixed, small set and never go stale.
     groupKeys: [...STATUS_GROUP_ORDER.map((indicator) => `status:${indicator}`), "pinned"],
+    confirmedEmptyHostIds: readiness.confirmedEmptyHostIds(),
   });
 
   const collapsedHostSet = useMemo(() => new Set(prefs.collapsedHosts), [prefs.collapsedHosts]);
