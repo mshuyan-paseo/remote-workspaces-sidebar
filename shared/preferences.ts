@@ -78,6 +78,14 @@ export interface CollapseKeyScope {
    * because an offline or still-loading host's snapshot is absent, not removed.
    */
   readyHostIds: Iterable<string>;
+  /**
+   * Whether the host directory has answered (the same signal the view gates
+   * all pruning on). The definitely-stale key cap only applies when this is
+   * exactly `true`; before the directory answers, an empty `hostIds` cannot be
+   * told apart from "not loaded yet", so nothing is evicted. Absent is treated
+   * conservatively as "not answered".
+   */
+  prunable?: boolean;
 }
 
 const UNASSIGNED_PREFIX = "__unassigned__:";
@@ -126,12 +134,16 @@ export function hostIdOfProjectKey(key: string): string | null {
 }
 
 /**
- * Upper bound on stale project keys retained because their owning host is not
- * ready (offline, still loading, or removed from the directory) or cannot be
- * determined. Readiness probing converges online hosts, but keys of hosts that
- * stay offline or are removed would otherwise accumulate without limit across
- * frequent host/project churn. The bound is generous (normal use is far below
- * it); when exceeded, the oldest stale keys are evicted first. Array order
+ * Upper bound on DEFINITELY-stale retained project keys: keys whose owning
+ * host has been removed from the host directory, and keys that cannot be
+ * attributed to any host. Those would otherwise accumulate without limit
+ * across frequent host/project churn. Keys of hosts still registered in the
+ * directory (offline or online-but-not-ready) are NEVER evicted by this cap:
+ * their count is bounded by the host's real project count, and their stale
+ * keys are pruned by the per-host rule once the host becomes ready. Evicting
+ * them would lose valid collapse state depending on data arrival order
+ * (review S1). The bound is generous (normal use is far below it); when
+ * exceeded, the oldest definitely-stale keys are evicted first. Array order
  * approximates recency: `toggleKey` re-adds a re-collapsed key at the end, so
  * the front holds the least recently collapsed keys — an LRU-like eviction
  * without adding timestamps to the settings schema.
@@ -148,10 +160,12 @@ export const MAX_RETAINED_STALE_PROJECT_KEYS = 200;
  * are pruned per owning host: a stale key is dropped only when its host is
  * ready (online and its project list has arrived or was confirmed empty);
  * keys of offline or still-loading hosts, and keys whose owner cannot be
- * determined, are kept — but the retained stale keys are capped at
- * `MAX_RETAINED_STALE_PROJECT_KEYS` (oldest evicted first) so the persisted
- * document always has a bounded number of stale keys. Known keys (projects
- * that still exist) are never evicted and keep their relative order.
+ * determined, are kept. Of those, only the DEFINITELY-stale keys — owner
+ * removed from the directory, or owner unattributable — are capped at
+ * `MAX_RETAINED_STALE_PROJECT_KEYS` (oldest evicted first), and only once the
+ * host directory has answered (`scope.prunable === true`). Keys of hosts still
+ * registered in the directory are never evicted by the cap. Known keys
+ * (projects that still exist) are never evicted and keep their relative order.
  */
 export function pruneCollapsedKeys(
   values: HostTreePreferences,
@@ -169,22 +183,34 @@ export function pruneCollapsedKeys(
     const owner = hostIdOfProjectKey(key);
     return owner === null || !readyHosts.has(owner);
   });
-  // Bound the retained stale keys (those kept above because their owner is not
-  // ready or is unknown). Evict from the front (oldest) until within the cap;
-  // known keys are skipped so they are never dropped.
-  let staleCount = 0;
-  for (const key of collapsedProjects) if (!knownProjects.has(key)) staleCount += 1;
-  if (staleCount > MAX_RETAINED_STALE_PROJECT_KEYS) {
-    let toDrop = staleCount - MAX_RETAINED_STALE_PROJECT_KEYS;
-    const bounded: string[] = [];
-    for (const key of collapsedProjects) {
-      if (toDrop > 0 && !knownProjects.has(key)) {
-        toDrop -= 1;
-        continue;
+  // Cap only the DEFINITELY-stale retained keys: owner removed from the host
+  // directory, or owner unattributable. Keys of hosts still registered in the
+  // directory (offline or online-but-not-ready) are never evicted — their
+  // count is bounded by the host's real project count, and the per-host rule
+  // above prunes their stale keys once ready. The cap applies only once the
+  // host directory has answered (scope.prunable); before that, nothing is
+  // evicted. Evict from the front (oldest); known keys are never dropped.
+  if (scope.prunable === true) {
+    const directoryHosts = new Set(scope.hostIds);
+    const definitelyStale = (key: string): boolean => {
+      if (knownProjects.has(key)) return false;
+      const owner = hostIdOfProjectKey(key);
+      return owner === null || !directoryHosts.has(owner);
+    };
+    let staleCount = 0;
+    for (const key of collapsedProjects) if (definitelyStale(key)) staleCount += 1;
+    if (staleCount > MAX_RETAINED_STALE_PROJECT_KEYS) {
+      let toDrop = staleCount - MAX_RETAINED_STALE_PROJECT_KEYS;
+      const bounded: string[] = [];
+      for (const key of collapsedProjects) {
+        if (toDrop > 0 && definitelyStale(key)) {
+          toDrop -= 1;
+          continue;
+        }
+        bounded.push(key);
       }
-      bounded.push(key);
+      collapsedProjects = bounded;
     }
-    collapsedProjects = bounded;
   }
   const collapsedGroups = keepKnown(values.collapsedGroups, new Set(scope.groupKeys));
   if (

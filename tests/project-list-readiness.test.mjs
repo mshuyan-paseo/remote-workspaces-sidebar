@@ -12,8 +12,9 @@ import { createProjectListReadiness } from "../client/project-list-readiness.ts"
  * (no retry storm on failure); late / cross-session / post-dispose results are
  * discarded (C3); offline hosts are never probed; confirmation is cleared when
  * refs arrive or the session ends; dispose ends sessions without poisoning the
- * tracker (a StrictMode remount observes fresh sessions); a stale empty answer
- * never confirms a store that has refs.
+ * tracker (a StrictMode remount observes fresh sessions); an answer confirms
+ * only the episode that launched it (episode token) — a superseded answer,
+ * including one whose refs arrived mid-flight, never confirms.
  */
 
 function deferred() {
@@ -199,8 +200,8 @@ test("a late empty answer does not confirm while refs are present (readiness com
   const { calls, byHost, probe } = probeHarness();
   const readiness = createProjectListReadiness({ probe });
   readiness.observe([online("H")], []); // probe starts while the store is empty
-  readiness.observe([online("H")], [ref("H")]); // refs arrive mid-flight and STAY
-  byHost.get("H").resolve(0); // answer was computed before the refs arrived
+  readiness.observe([online("H")], [ref("H")]); // refs arrive mid-flight and STAY -> new episode
+  byHost.get("H").resolve(0); // answer from the pre-refs episode: superseded, must not confirm
   await drain();
   assert.equal(
     readiness.confirmedEmptyHostIds().has("H"),
@@ -215,17 +216,25 @@ test("a late empty answer does not confirm while refs are present (readiness com
   assert.equal(readiness.confirmedEmptyHostIds().has("H"), true);
 });
 
-test("at most one probe in flight even when the episode changes mid-flight", async () => {
+test("an answer from a superseded episode never confirms; the current episode probes again", async () => {
   const { calls, byHost, probe } = probeHarness();
-  const readiness = createProjectListReadiness({ probe });
-  readiness.observe([online("H")], []);
+  let updates = 0;
+  const readiness = createProjectListReadiness({ probe, onUpdate: () => (updates += 1) });
+  readiness.observe([online("H")], []); // episode A: probe P1 launches
   const first = byHost.get("H");
-  readiness.observe([online("H")], [ref("H")]); // refs appear mid-flight
-  readiness.observe([online("H")], []); // and disappear again
-  assert.equal(calls.length, 1, "the in-flight probe blocks a second one");
-  first.resolve(0); // answers reflects settle-time daemon state (empty)
+  readiness.observe([online("H")], [ref("H")]); // refs arrive mid-flight -> episode B
+  readiness.observe([online("H")], []); // empty again -> episode C
+  assert.equal(calls.length, 1, "the in-flight probe blocks a second one until it settles");
+  first.resolve(0); // P1's answer belongs to episode A, not the current episode C
   await drain();
-  assert.equal(readiness.confirmedEmptyHostIds().has("H"), true, "the in-flight answer applies to the current state");
+  assert.equal(readiness.confirmedEmptyHostIds().has("H"), false, "only the launching episode's probe may confirm it");
+  assert.equal(updates, 0, "a superseded answer never notifies");
+  readiness.observe([online("H")], []); // P1 settled -> episode C gets its own probe
+  assert.equal(calls.length, 2, "the current episode re-probes after the superseded answer");
+  byHost.get("H").resolve(0);
+  await drain();
+  assert.equal(readiness.confirmedEmptyHostIds().has("H"), true);
+  assert.equal(updates, 1);
 });
 
 test("offline hosts are never probed", () => {

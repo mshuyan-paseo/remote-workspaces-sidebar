@@ -24,6 +24,9 @@
  * is discarded by the identity guard. The tracker is reusable: a later observe()
  * begins fresh sessions (this keeps it working across a React StrictMode
  * simulated unmount/remount, while a real unmount simply never observes again).
+ * Each store-empty episode additionally carries an incrementing token: a
+ * probe's answer confirms only while its launching episode is still current;
+ * a superseded answer just releases inFlight so the new episode probes again.
  * At most one probe is in flight per host, and each "store empty" episode
  * attempts at most once, so a failing host is never probed in a storm
  * (C2: cancellation is not a failure).
@@ -74,21 +77,31 @@ interface HostState {
   emptyConfirmed: boolean;
   /** The store had refs for this host on the previous observe (detects non-empty -> empty edges). */
   hadRefs: boolean;
+  /**
+   * Generation of the current episode. Incremented on every refs-arrival and
+   * non-empty -> empty edge; a probe captures it at launch and its answer
+   * confirms only while it still matches (only this episode's probe may
+   * confirm this episode).
+   */
+  episode: number;
 }
 
 export function createProjectListReadiness(options: ProjectListReadinessOptions): ProjectListReadiness {
   const states = new Map<string, HostState>();
 
-  const settle = (serverId: string, state: HostState, count: number | null): void => {
-    // Generation guard: discard late results from an ended/replaced session or
+  const settle = (serverId: string, state: HostState, episode: number, count: number | null): void => {
+    // Session guard: discard late results from an ended/replaced session or
     // after dispose(). Clearing the map (offline, directory removal, dispose)
     // makes the captured state object stale, so identity alone is sufficient.
     if (states.get(serverId) !== state) return;
     state.inFlight = false;
-    // Confirm only while the store is still empty: if refs arrived mid-flight
-    // (hadRefs), readiness comes from those refs, and an empty answer computed
-    // before they arrived must not mark a non-empty store confirmed-empty.
-    if (count === 0 && !state.emptyConfirmed && !state.hadRefs) {
+    // Episode guard: only the episode that launched the probe may be confirmed
+    // by its answer. A superseded answer (refs arrived mid-flight, or the store
+    // emptied again into a new episode) just releases inFlight above, so the
+    // current episode probes again on the next observe. This subsumes the old
+    // "refs present" special case with one rule.
+    if (state.episode !== episode) return;
+    if (count === 0 && !state.emptyConfirmed) {
       state.emptyConfirmed = true;
       options.onUpdate?.();
     }
@@ -99,6 +112,7 @@ export function createProjectListReadiness(options: ProjectListReadinessOptions)
   const startProbe = (serverId: string, state: HostState): void => {
     state.inFlight = true;
     state.attempted = true;
+    const episode = state.episode;
     let promise: Promise<number>;
     try {
       promise = options.probe(serverId);
@@ -108,8 +122,8 @@ export function createProjectListReadiness(options: ProjectListReadinessOptions)
       return;
     }
     promise.then(
-      (count) => settle(serverId, state, count),
-      () => settle(serverId, state, null),
+      (count) => settle(serverId, state, episode, count),
+      () => settle(serverId, state, episode, null),
     );
   };
 
@@ -127,20 +141,26 @@ export function createProjectListReadiness(options: ProjectListReadinessOptions)
         if (host.status !== "online") continue;
         let state = states.get(host.serverId);
         if (!state) {
-          state = { inFlight: false, attempted: false, emptyConfirmed: false, hadRefs: false };
+          state = { inFlight: false, attempted: false, emptyConfirmed: false, hadRefs: false, episode: 0 };
           states.set(host.serverId, state);
         }
         if (refHosts.has(host.serverId)) {
-          // Refs arrived: readiness comes from refs; invalidate any prior empty
-          // confirmation and arm a fresh probe for the next time the store empties.
-          state.hadRefs = true;
-          state.attempted = false;
-          state.emptyConfirmed = false;
+          if (!state.hadRefs) {
+            // Refs arrived: readiness comes from refs. A new episode token
+            // supersedes any in-flight probe (its answer settles without
+            // confirming) and invalidates any prior empty confirmation; arm a
+            // fresh probe for the next time the store empties.
+            state.hadRefs = true;
+            state.episode += 1;
+            state.attempted = false;
+            state.emptyConfirmed = false;
+          }
           continue;
         }
         if (state.hadRefs) {
-          // Non-empty -> empty edge: a new episode, re-probe.
+          // Non-empty -> empty edge: a new episode with a fresh token.
           state.hadRefs = false;
+          state.episode += 1;
           state.attempted = false;
           state.emptyConfirmed = false;
         }

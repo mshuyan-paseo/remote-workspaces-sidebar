@@ -180,26 +180,29 @@ test("just-emptied host: stale keys pruned on the first save after empty confirm
 });
 
 // ---------------------------------------------------------------------------
-// 核心不变量 3：保留的失效键数量有上界
+// 核心不变量 3（评审 S1 后）：确定失效的保留键有上界；目录内主机的键永不因上限淘汰
+// 保护类别（离线/加载中主机、目录未应答）的完整用例见 collapse-cap-categories.test.mjs。
 // ---------------------------------------------------------------------------
 
-test("retained stale project keys are bounded by MAX_RETAINED_STALE_PROJECT_KEYS", () => {
+test("definitely-stale keys (removed host) are bounded by MAX_RETAINED_STALE_PROJECT_KEYS", () => {
   const total = MAX_RETAINED_STALE_PROJECT_KEYS + 50;
-  const stale = Array.from({ length: total }, (_, i) => projectKey("srv_off", `p${i}`));
+  const stale = Array.from({ length: total }, (_, i) => projectKey("srv_gone", `p${i}`));
   const values = collapsedValues({ projects: stale });
-  const scope = { hostIds: ["srv_off"], projectKeys: [], groupKeys: GROUP_KEYS, readyHostIds: [] };
+  // srv_gone 已不在主机目录中 → 确定失效，参与上限淘汰。
+  const scope = { prunable: true, hostIds: ["srv_elsewhere"], projectKeys: [], groupKeys: GROUP_KEYS, readyHostIds: ["srv_elsewhere"] };
   const pruned = pruneCollapsedKeys(values, scope);
-  assert.equal(pruned.collapsedProjects.length, MAX_RETAINED_STALE_PROJECT_KEYS, "offline host's stale keys are capped");
+  assert.equal(pruned.collapsedProjects.length, MAX_RETAINED_STALE_PROJECT_KEYS, "removed host's stale keys are capped");
   // 淘汰最旧（数组前部），保留最新。
   assert.deepEqual(pruned.collapsedProjects, stale.slice(50));
 });
 
 test("the cap never drops known keys and keeps the newest stale keys", () => {
   const known = projectKey("srv_on", "live");
-  const stale = Array.from({ length: MAX_RETAINED_STALE_PROJECT_KEYS + 5 }, (_, i) => projectKey("srv_off", `p${i}`));
+  const stale = Array.from({ length: MAX_RETAINED_STALE_PROJECT_KEYS + 5 }, (_, i) => projectKey("srv_gone", `p${i}`));
   const values = collapsedValues({ projects: [known, ...stale] });
   const scope = {
-    hostIds: ["srv_on", "srv_off"],
+    prunable: true,
+    hostIds: ["srv_on"],
     projectKeys: [known],
     groupKeys: GROUP_KEYS,
     readyHostIds: ["srv_on"],
@@ -211,9 +214,9 @@ test("the cap never drops known keys and keeps the newest stale keys", () => {
 });
 
 test("a document within the cap is returned unchanged (no redundant save)", () => {
-  const stale = Array.from({ length: 10 }, (_, i) => projectKey("srv_off", `p${i}`));
+  const stale = Array.from({ length: 10 }, (_, i) => projectKey("srv_gone", `p${i}`));
   const values = collapsedValues({ projects: stale });
-  const scope = { hostIds: ["srv_off"], projectKeys: [], groupKeys: GROUP_KEYS, readyHostIds: [] };
+  const scope = { prunable: true, hostIds: ["srv_elsewhere"], projectKeys: [], groupKeys: GROUP_KEYS, readyHostIds: ["srv_elsewhere"] };
   assert.equal(pruneCollapsedKeys(values, scope), values, "same object when nothing is pruned or capped");
 });
 
@@ -221,7 +224,7 @@ test("unattributable keys also count toward the bound", () => {
   const total = MAX_RETAINED_STALE_PROJECT_KEYS + 3;
   const keys = Array.from({ length: total }, (_, i) => `not-a-project-key-${i}`);
   const values = collapsedValues({ projects: keys });
-  const scope = { hostIds: ["srv_a"], projectKeys: [], groupKeys: GROUP_KEYS, readyHostIds: ["srv_a"] };
+  const scope = { prunable: true, hostIds: ["srv_a"], projectKeys: [], groupKeys: GROUP_KEYS, readyHostIds: ["srv_a"] };
   const pruned = pruneCollapsedKeys(values, scope);
   assert.equal(pruned.collapsedProjects.length, MAX_RETAINED_STALE_PROJECT_KEYS);
   for (const key of pruned.collapsedProjects) assert.equal(hostIdOfProjectKey(key), null);
