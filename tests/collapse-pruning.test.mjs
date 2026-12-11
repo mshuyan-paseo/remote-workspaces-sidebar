@@ -19,6 +19,12 @@ import {
  * `key = JSON.stringify([hostId, id])` (node_modules/@getpaseo/plugin/dist/
  * client/refs.js, identical in the 0.20.3 app bundle), and the unassigned
  * placeholder is `__unassigned__:<hostId>:<projectKey>` (client/tree-model.ts).
+ *
+ * A host is "ready" for pruning only once its project list has arrived. The
+ * host app fills workspaces and projects from two separate responses
+ * (`index-55bdf0…js`: `s.workspaces.set(...)` around offset 13248977 and
+ * `n.snapshot.projects.set(...)` around offset 13266595), so workspace groups
+ * can arrive first; they must never count as an arrived project list.
  */
 const projectKey = (hostId, id) => JSON.stringify([hostId, id]);
 const unassignedKey = (hostId, id) => `__unassigned__:${hostId}:${projectKey(hostId, id)}`;
@@ -249,7 +255,7 @@ test("hostIdOfProjectKey returns null for keys it cannot attribute", () => {
 // Scope construction (buildCollapseKeyScope)
 // ---------------------------------------------------------------------------
 
-test("buildCollapseKeyScope marks only online hosts with arrived data as ready", () => {
+test("buildCollapseKeyScope marks only online hosts whose project refs have arrived as ready", () => {
   const scope = buildCollapseKeyScope({
     hosts: [
       { serverId: "srv_a", status: "online" },
@@ -272,7 +278,12 @@ test("buildCollapseKeyScope is not prunable before the host directory answers", 
   assert.deepEqual([...scope.readyHostIds], []);
 });
 
-test("buildCollapseKeyScope counts workspace groups as arrived data and builds unassigned keys", () => {
+test("buildCollapseKeyScope builds unassigned keys from workspace groups without marking their host ready", () => {
+  // The host fills its workspace map and its project map from two separate
+  // responses (see the arrival-sequence test below), so a workspace group can
+  // belong to a project whose ref has not arrived yet. Such a group only
+  // yields an "unassigned (syncing)" placeholder; it is not proof that the
+  // host's project list is complete.
   const scope = buildCollapseKeyScope({
     hosts: [
       { serverId: "srv_b", status: "online" },
@@ -286,9 +297,59 @@ test("buildCollapseKeyScope counts workspace groups as arrived data and builds u
     ],
     groupKeys: GROUP_KEYS,
   });
-  // srv_c is connecting, so it is not ready even though its group arrived.
-  assert.deepEqual([...scope.readyHostIds], ["srv_b"]);
+  // Neither host is ready: srv_b is online but its project list has not
+  // arrived, and srv_c is still connecting.
+  assert.deepEqual([...scope.readyHostIds], []);
   assert.deepEqual([...scope.projectKeys], [unassignedKey("srv_b", "p9"), unassignedKey("srv_c", "p8")]);
+});
+
+test("saving after an online host's workspace groups arrived but before its project list keeps every regular project key", async () => {
+  const initial = collapsedValues({
+    projects: [projectKey("srv_a", "p1"), projectKey("srv_a", "gone"), unassignedKey("srv_a", "p9")],
+  });
+  let document = { revision: "r1", values: initial };
+  const save = async (values, revision) => {
+    if (revision !== document.revision) return false;
+    document = { revision: `r${Number(document.revision.slice(1)) + 1}`, values };
+    return true;
+  };
+  const hosts = [{ serverId: "srv_a", status: "online" }];
+  let projects = [];
+  // The workspace list lands first. Its group names a project whose ref is
+  // not registered yet, which the tree shows as "未分组工作区（同步中）".
+  let projectGroups = [{ key: projectKey("srv_a", "p9"), metaHostId: "srv_a" }];
+  const sync = createPreferenceSync({
+    getSettings: () => document,
+    save,
+    onChange: () => {},
+    onConflict: () => assert.fail("no conflict expected"),
+    settle: async () => {},
+    transform: (values) => {
+      const scope = buildCollapseKeyScope({ hosts, projects, projectGroups, groupKeys: GROUP_KEYS });
+      return scope.prunable ? pruneCollapsedKeys(values, scope) : values;
+    },
+  });
+
+  // 1) Save inside the window: the host is online and its groups arrived, but
+  //    its project list is still empty. Nothing may be pruned.
+  sync.submit({ type: "toggleGroup", groupKey: "pinned" });
+  await untilIdle(sync);
+  assert.deepEqual(
+    document.values.collapsedProjects,
+    [projectKey("srv_a", "p1"), projectKey("srv_a", "gone"), unassignedKey("srv_a", "p9")],
+    "a save before the project list arrived must keep every project key of the host",
+  );
+
+  // 2) The project list arrives: p1 and p9 exist, "gone" is genuinely stale.
+  //    The tree now shows p9 under its real project key, so the transitional
+  //    placeholder key is stale too and is cleared with the same save.
+  projects = [
+    { key: projectKey("srv_a", "p1"), hostId: "srv_a" },
+    { key: projectKey("srv_a", "p9"), hostId: "srv_a" },
+  ];
+  sync.submit({ type: "toggleGroup", groupKey: "status:running" });
+  await untilIdle(sync);
+  assert.deepEqual(document.values.collapsedProjects, [projectKey("srv_a", "p1")]);
 });
 
 test("buildCollapseKeyScope prefers the project ref's host over the group metadata", () => {

@@ -72,10 +72,10 @@ export interface CollapseKeyScope {
   projectKeys: Iterable<string>;
   groupKeys: Iterable<string>;
   /**
-   * Hosts that are online AND have delivered at least one project ref or
-   * workspace group. Only stale project keys owned by a ready host may be
-   * pruned; every other project key is kept, because an offline or
-   * still-loading host's snapshot is absent, not removed.
+   * Hosts that are online AND have delivered their project list (at least one
+   * project ref; workspace groups do not count). Only stale project keys
+   * owned by a ready host may be pruned; every other project key is kept,
+   * because an offline or still-loading host's snapshot is absent, not removed.
    */
   readyHostIds: Iterable<string>;
 }
@@ -133,8 +133,8 @@ export function hostIdOfProjectKey(key: string): string | null {
  *
  * Host keys are pruned against the configured host directory. Project keys
  * are pruned per owning host: a stale key is dropped only when its host is
- * ready (online and has delivered data); keys of offline or still-loading
- * hosts, and keys whose owner cannot be determined, are kept.
+ * ready (online and its project list has arrived); keys of offline or
+ * still-loading hosts, and keys whose owner cannot be determined, are kept.
  */
 export function pruneCollapsedKeys(
   values: HostTreePreferences,
@@ -179,8 +179,12 @@ export interface CollapseScopeProjectGroup {
 
 /**
  * Builds the prune scope from the live subscriptions. A host is "ready" for
- * project-key pruning only when it is online AND at least one of its project
- * refs or workspace groups has arrived; before that its keys look stale but
+ * project-key pruning only when it is online AND its project list has
+ * arrived, which is detected solely through project refs: the host app fills
+ * its workspace map and its project map from two separate responses, so a
+ * workspace group can arrive while the project list is still empty. Workspace
+ * groups therefore only attribute `__unassigned__` placeholder keys; they
+ * never make a host ready. Before a host is ready its keys look stale but
  * must be kept. `prunable` stays false until the host directory has answered,
  * so host keys are never pruned against an empty directory.
  */
@@ -201,7 +205,6 @@ export function buildCollapseKeyScope(input: {
     // Same resolution order as assembleHostTree: project ref first, group meta second.
     const hostId = hostIdByProjectKey.get(group.key) ?? group.metaHostId;
     if (hostId === null || hostId === undefined) continue;
-    arrivedHostIds.add(hostId);
     if (!hostIdByProjectKey.has(group.key)) {
       projectKeys.push(`${UNASSIGNED_PREFIX}${hostId}:${group.key}`);
     }

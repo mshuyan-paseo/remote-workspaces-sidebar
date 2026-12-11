@@ -1669,10 +1669,13 @@ export function HostTreeSidebarView({
   );
 
   // Collapse keys of hosts and projects that no longer exist are dropped from
-  // the next save — but project keys only for hosts that are online and have
-  // delivered data, so an offline or still-loading host keeps its collapse
-  // state (see buildCollapseKeyScope). Project keys come from the unfiltered
-  // project list so a running search does not make hidden projects look removed.
+  // the next save — but project keys only for hosts that are online and whose
+  // project list has arrived, so an offline or still-loading host keeps its
+  // collapse state (see buildCollapseKeyScope). Workspace groups alone do not
+  // make a host ready: they can arrive before the project list does and only
+  // attribute "unassigned (syncing)" placeholder keys. Project keys come from
+  // the unfiltered project list so a running search does not make hidden
+  // projects look removed.
   pruneScopeRef.current = buildCollapseKeyScope({
     hosts,
     projects: allProjectRefs,
