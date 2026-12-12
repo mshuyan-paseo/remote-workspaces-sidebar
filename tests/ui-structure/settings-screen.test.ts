@@ -10,7 +10,7 @@ import {
   unmountStructure,
 } from "../../scripts/ui-structure/structure-check.ts";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state.ts";
-import { SettingsCard, SettingsRow } from "../../scripts/ui-structure/ui-doubles.tsx";
+import { SettingsCard, SettingsRow, SettingsSection } from "../../scripts/ui-structure/ui-doubles.tsx";
 import { View } from "../../scripts/ui-structure/rn-mock.tsx";
 import { HostTreeSettingsScreen } from "../../client/settings-screen.tsx";
 import { applyPreferenceChange, hostTreePreferencesSchema } from "../../shared/preferences.ts";
@@ -22,8 +22,8 @@ import { applyPreferenceChange, hostTreePreferencesSchema } from "../../shared/p
  * direct section children. Coverage: loading / default(empty) / full / error / invalid /
  * saving(disabled) / compact smoke (the screen does not read layout) / save interaction.
  * No collapsible regions exist on this screen (collapse state belongs to the sidebar view).
- * Two anti-vacuity controls prove the runtime checker actually reports U5/U2 under this
- * repo's adapter wiring.
+ * Four anti-vacuity controls prove the runtime checker actually reports U5/U2 (v3) and
+ * U6/U7 (v3-r3) under this repo's adapter wiring.
  */
 
 const surfaceProps = (compact: boolean) =>
@@ -193,5 +193,33 @@ test("ui-structure: anti-vacuity control — a row embedded in View is reported 
   const result = checkStructure(renderer.toJSON());
   assert.equal(result.violations.length, 1);
   assert.equal(result.violations[0].rule, "U2");
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: anti-vacuity control — a card inside the section info heading slot is reported as U6 (v3-r3)", async () => {
+  resetHarness();
+  const renderer = await renderStructure(
+    h(SettingsSection, { title: "t", info: h(SettingsCard, null, h(SettingsRow, { label: "x" })) }),
+  );
+  const result = checkStructure(renderer.toJSON());
+  // The misplaced card is the violation; the row it legitimately contains stays shielded
+  // by its card slot (U5/U2 see one row in one slot, both legal).
+  assert.equal(result.violations.length, 1);
+  assert.equal(result.violations[0].rule, "U6");
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: anti-vacuity control — exceptionTestIDs cannot exempt a container with host rows (U7, v3-r3)", async () => {
+  resetHarness();
+  const renderer = await renderStructure(
+    h(
+      SettingsCard,
+      { testID: "fake-divided" },
+      h(Fragment, null, h(SettingsRow, { label: "a" }), h(SettingsRow, { label: "b" })),
+    ),
+  );
+  const result = checkStructure(renderer.toJSON(), { exceptionTestIDs: ["fake-divided"] });
+  // The registration is invalid (U7) and ignored, so the two-row slot still reports U5.
+  assert.deepEqual(result.violations.map((v) => v.rule).sort(), ["U5", "U7"]);
   await unmountStructure(renderer);
 });
