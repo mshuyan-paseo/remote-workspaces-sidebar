@@ -10,18 +10,24 @@ export const hostTreePreferencesSchema = z.object({
   collapsedHosts: z.array(z.string()).default([]),
   collapsedProjects: z.array(z.string()).default([]),
   collapsedGroups: z.array(z.string()).default([]),
-  textSize: z.enum(["small", "standard", "large", "xlarge", "xxlarge"]).catch("standard").default("standard"),
+  textSize: z
+    .enum(["auto", "small", "standard", "large", "xlarge", "xxlarge"])
+    .catch("auto")
+    .default("auto"),
 });
 
 export type HostTreePreferences = z.infer<typeof hostTreePreferencesSchema>;
 export type TextSize = HostTreePreferences["textSize"];
 
 /**
- * Body text size per option. "standard" matches Paseo's default UI base size
- * (14). The plugin SDK does not expose the app's font-size setting, so the
- * sidebar keeps its own per-device choice.
+ * Body text size per option. "auto" follows Paseo's appearance font size
+ * (`theme.fontSize.base`, 14 when the host does not supply one); "standard"
+ * matches Paseo's default UI base size (14). The fixed options keep their own
+ * per-device base sizes. The `base` of "auto" is only the fallback shown when
+ * the host base is unknown; `textScaleFor` computes the live scale for it.
  */
 export const TEXT_SIZE_OPTIONS: readonly { value: TextSize; label: string; base: number }[] = [
+  { value: "auto", label: "跟随 Paseo 外观", base: 14 },
   { value: "small", label: "小（13）", base: 13 },
   { value: "standard", label: "标准（14，与 Paseo 默认一致）", base: 14 },
   { value: "large", label: "大（16）", base: 16 },
@@ -32,7 +38,14 @@ export const TEXT_SIZE_OPTIONS: readonly { value: TextSize; label: string; base:
 /** Layout sizes in the view were designed for a 13px body; scale relative to that. */
 const DESIGN_BASE = 13;
 
-export function textScaleFor(size: TextSize): number {
+export function textScaleFor(size: TextSize, hostBaseFontSize?: number): number {
+  if (size === "auto") {
+    const base =
+      typeof hostBaseFontSize === "number" && Number.isFinite(hostBaseFontSize) && hostBaseFontSize > 0
+        ? hostBaseFontSize
+        : 14;
+    return base / DESIGN_BASE;
+  }
   return (TEXT_SIZE_OPTIONS.find((option) => option.value === size)?.base ?? 14) / DESIGN_BASE;
 }
 

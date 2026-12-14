@@ -2,7 +2,9 @@
  * @getpaseo/plugin/client stand-in — canonical-v3 G2 core (v3-r2).
  *
  * PROVENANCE: export surface = the 30 runtime value exports of @getpaseo/plugin@0.20.3
- * dist/client/index.d.ts (verified by alignment-guard.mjs against the installed SDK).
+ * dist/client/index.d.ts (verified by alignment-guard.mjs against the installed SDK;
+ * re-verified unchanged at 0.21.3 — sidebarView arrives via PluginClientContext, not
+ * as a new value export).
  * Shapes follow the SDK .d.ts contracts; host-runtime-dependent behavior is either
  * documented-minimal (empty collections, null snapshots, loading states) or recorded
  * and explicitly rejected with injection guidance — never a fabricated success.

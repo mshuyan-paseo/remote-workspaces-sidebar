@@ -3,7 +3,7 @@ import { textScaleFor } from "../shared/preferences.ts";
 
 export type ScaleSize = (designSize: number) => number;
 
-export const TextScaleContext = createContext<number>(textScaleFor("standard"));
+export const TextScaleContext = createContext<number>(textScaleFor("auto"));
 
 export function makeScaleSize(scale: number): ScaleSize {
   return (designSize) => Math.round(designSize * scale);

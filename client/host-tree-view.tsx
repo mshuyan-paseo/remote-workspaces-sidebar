@@ -2,6 +2,7 @@ import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plu
 import {
   type AgentRef,
   type PluginHostSummary,
+  type PluginSidebarViewController,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
@@ -16,7 +17,7 @@ import {
   useWorkspace,
   useWorkspaces,
 } from "@getpaseo/plugin/client";
-import { Icon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
@@ -172,6 +173,10 @@ function StatusGlyph({
     }
     case "warning":
       content = <Icon name="AlertCircle" size={iconSize} color={visual.color} />;
+      break;
+    case "waiting":
+      // Static clock: waiting is idle-by-design, unlike the running spinner.
+      content = <Icon name="Clock" size={iconSize} color={visual.color} />;
       break;
     case "error":
       content = (
@@ -637,6 +642,9 @@ function ProjectSection({
             color={theme.colors.foregroundMuted}
           />
           <StatusGlyph indicator={section.indicator} theme={theme} size="header" />
+          {project && (
+            <ProjectIcon project={section.projectRef} displayName={displayName} size={fs(15)} />
+          )}
           <Text
             numberOfLines={1}
             style={{
@@ -1506,7 +1514,11 @@ export function HostTreeSidebarView({
   navigation,
   theme,
   layout,
-}: PluginSidebarViewProps) {
+  sidebarView,
+}: PluginSidebarViewProps & {
+  /** Passed through from `client.sidebarView` by the entry; absent on older hosts. */
+  sidebarView?: PluginSidebarViewController;
+}) {
   const hosts = useHosts();
   const settings = useSettings(hostTreePreferences);
   const toast = useToast();
@@ -1581,7 +1593,7 @@ export function HostTreeSidebarView({
   }, [prefSync, settings.status, settingsRevision, settingsValues]);
 
   const prefs = prefValues;
-  const textScale = textScaleFor(prefs.textSize);
+  const textScale = textScaleFor(prefs.textSize, theme.fontSize?.base);
   const fs = makeScaleSize(textScale);
   const searchTerms = useMemo(() => parseSearchTerms(searchQuery), [searchQuery]);
   const searching = searchTerms.length > 0;
@@ -1866,6 +1878,17 @@ export function HostTreeSidebarView({
               color={theme.colors.foregroundMuted}
             />
           </Pressable>
+          {sidebarView && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="切换到 Paseo 默认侧栏"
+              onPress={() => void sidebarView.selectDefault()}
+              hitSlop={6}
+              style={{ padding: 4 }}
+            >
+              <Icon name="PanelLeft" size={fs(13)} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          )}
         </View>
       </View>
 

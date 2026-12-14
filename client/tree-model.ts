@@ -17,9 +17,10 @@ import type { HostTreePreferences } from "../shared/preferences.ts";
 export type { WorkspaceIndicator };
 
 const ACTIVE_PRIORITY: Record<WorkspaceIndicator, number> = {
-  needs_input: 4,
-  running: 3,
-  failed: 2,
+  needs_input: 5,
+  running: 4,
+  failed: 3,
+  waiting: 2,
   attention: 1,
   done: 0,
 };
@@ -114,8 +115,8 @@ export function compareWorkspaceSnapshots(
   if (prefs.runningFirst) {
     const leftIndicator = resolveIndicator ? resolveIndicator(left) : left.indicator;
     const rightIndicator = resolveIndicator ? resolveIndicator(right) : right.indicator;
-    const leftPriority = ACTIVE_PRIORITY[leftIndicator];
-    const rightPriority = ACTIVE_PRIORITY[rightIndicator];
+    const leftPriority = ACTIVE_PRIORITY[leftIndicator] ?? 0;
+    const rightPriority = ACTIVE_PRIORITY[rightIndicator] ?? 0;
     if (leftPriority !== rightPriority) return rightPriority - leftPriority;
   }
 
@@ -149,13 +150,14 @@ export function compareIndicatorSeverity(
   right: WorkspaceIndicator,
 ): number {
   const rank: Record<WorkspaceIndicator, number> = {
-    needs_input: 4,
-    failed: 3,
-    running: 2,
+    needs_input: 5,
+    failed: 4,
+    running: 3,
+    waiting: 2,
     attention: 1,
     done: 0,
   };
-  return rank[right] - rank[left];
+  return (rank[right] ?? 0) - (rank[left] ?? 0);
 }
 
 export interface ProjectGroupSummary {
@@ -404,6 +406,7 @@ const WORKSPACE_INDICATOR_VALUES: readonly WorkspaceIndicator[] = [
   "needs_input",
   "failed",
   "running",
+  "waiting",
   "attention",
   "done",
 ];
@@ -452,7 +455,8 @@ export interface ParentCrossHostActivity {
 }
 
 /**
- * Pick the more severe of two indicators (needs_input > failed > running > attention > done).
+ * Pick the more severe of two indicators
+ * (needs_input > failed > running > waiting > attention > done).
  * A parent's own failed/needs_input state is never downgraded by a running descendant.
  */
 export function mergeWorkspaceIndicator(
@@ -918,6 +922,7 @@ export const STATUS_GROUP_ORDER: readonly WorkspaceIndicator[] = [
   "needs_input",
   "running",
   "failed",
+  "waiting",
   "attention",
   "done",
 ];
@@ -926,6 +931,7 @@ export const STATUS_GROUP_LABELS: Record<WorkspaceIndicator, string> = {
   needs_input: "等待输入",
   running: "运行中",
   failed: "失败",
+  waiting: "等待中",
   attention: "待查看",
   done: "已完成",
 };
@@ -961,8 +967,11 @@ export function assembleStatusSections(input: {
 
 const RUNNING_LIGHT_COLOR = "#2563EB";
 const RUNNING_DARK_COLOR = "#60A5FA";
+/** Calm cyan for "waiting": distinct from running blue, warning amber, danger red, success green. */
+const WAITING_LIGHT_COLOR = "#0E7490";
+const WAITING_DARK_COLOR = "#22D3EE";
 
-export type StatusGlyphKind = "spinner" | "warning" | "error" | "attention" | "done";
+export type StatusGlyphKind = "spinner" | "warning" | "error" | "waiting" | "attention" | "done";
 
 export interface IndicatorVisual {
   indicator: WorkspaceIndicator;
@@ -980,6 +989,7 @@ const INDICATOR_GLYPH_KINDS: Record<WorkspaceIndicator, StatusGlyphKind> = {
   running: "spinner",
   needs_input: "warning",
   failed: "error",
+  waiting: "waiting",
   attention: "attention",
   done: "done",
 };
@@ -1042,9 +1052,14 @@ export function indicatorColor(
       return colors.statusDanger;
     case "running":
       return isDarkColor(colors.surface0) ? RUNNING_DARK_COLOR : RUNNING_LIGHT_COLOR;
+    case "waiting":
+      return isDarkColor(colors.surface0) ? WAITING_DARK_COLOR : WAITING_LIGHT_COLOR;
     case "attention":
       return colors.statusSuccess;
     case "done":
+      return colors.foregroundMuted;
+    default:
+      // Future Paseo indicators must never crash the color pipeline.
       return colors.foregroundMuted;
   }
 }
@@ -1069,9 +1084,11 @@ export function indicatorVisual(
 
   return {
     indicator,
-    glyphKind: INDICATOR_GLYPH_KINDS[indicator],
+    // Unknown future indicators fall back to a static, legal glyph and label
+    // instead of undefined (which would crash color parsing downstream).
+    glyphKind: INDICATOR_GLYPH_KINDS[indicator] ?? "done",
     color,
-    label: STATUS_GROUP_LABELS[indicator],
+    label: STATUS_GROUP_LABELS[indicator] ?? "未知状态",
     isActive,
     badgeBackground: isActive
       ? withColorAlpha(color, dark ? 0.18 : 0.12, colors.surface2)
@@ -1098,7 +1115,7 @@ export function resolveWorkspaceStatusDisplay(input: {
     };
   }
 
-  const defaultLabel = STATUS_GROUP_LABELS[input.indicator];
+  const defaultLabel = STATUS_GROUP_LABELS[input.indicator] ?? "未知状态";
   const resolved = customLabel ?? defaultLabel;
   if (input.hideRedundantBadge) {
     return {

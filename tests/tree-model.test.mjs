@@ -31,8 +31,10 @@ import {
   matchesProjectQuery,
   matchesWorkspaceQuery,
   mergeWorkspaceIndicator,
+  parseRgbChannels,
   parseSearchTerms,
   resolveWorkspaceStatusDisplay,
+  STATUS_GROUP_ORDER,
   summarizeCrossHostCollabByWorkspace,
   withColorAlpha,
 } from "../client/tree-model.ts";
@@ -538,19 +540,30 @@ test("aggregates active counts and highest severity per project, host, and pinne
   assert.equal(activePinnedGroups[0]?.title, "running");
 });
 
-test("text size preference defaults to standard, survives legacy or invalid documents, and scales from a 13px design base", () => {
-  assert.equal(defaultHostTreePreferences().textSize, "standard");
-  assert.equal(hostTreePreferencesSchema.parse({ viewMode: "status" }).textSize, "standard");
-  assert.equal(hostTreePreferencesSchema.parse({ textSize: "huge" }).textSize, "standard");
+test("text size preference defaults to auto, survives legacy or invalid documents, and scales from a 13px design base", () => {
+  assert.equal(defaultHostTreePreferences().textSize, "auto");
+  assert.equal(hostTreePreferencesSchema.parse({ viewMode: "status" }).textSize, "auto");
+  assert.equal(hostTreePreferencesSchema.parse({ textSize: "huge" }).textSize, "auto");
   assert.equal(hostTreePreferencesSchema.parse({ textSize: "huge" }).viewMode, "host");
-  assert.deepEqual(TEXT_SIZE_OPTIONS.map((option) => option.base), [13, 14, 16, 18, 20]);
+  // Legacy fixed tiers stay valid documents.
+  assert.equal(hostTreePreferencesSchema.parse({ textSize: "standard" }).textSize, "standard");
+  assert.deepEqual(TEXT_SIZE_OPTIONS.map((option) => option.base), [14, 13, 14, 16, 18, 20]);
   assert.equal(textScaleFor("small"), 1);
   assert.equal(Math.round(12 * textScaleFor("standard")), 13);
   assert.equal(Math.round(12 * textScaleFor("xlarge")), 17);
+  // "auto" follows the host appearance base size; absent or invalid bases fall back to 14.
+  assert.equal(textScaleFor("auto"), 14 / 13);
+  assert.equal(textScaleFor("auto", 16), 16 / 13);
+  assert.equal(textScaleFor("auto", 13), 1);
+  assert.equal(textScaleFor("auto", 0), 14 / 13);
+  assert.equal(textScaleFor("auto", Number.NaN), 14 / 13);
+  // Fixed tiers ignore the host base size.
+  assert.equal(textScaleFor("large", 20), 16 / 13);
   const current = defaultHostTreePreferences();
   const next = applyPreferenceChange(current, { type: "textSize", value: "large" });
   assert.equal(next.textSize, "large");
   assert.equal(applyPreferenceChange(next, { type: "textSize", value: "large" }), next);
+  assert.equal(applyPreferenceChange(next, { type: "textSize", value: "auto" }).textSize, "auto");
 });
 
 test("color utilities parse hex and rgb/rgba inputs safely and detect dark surfaces", () => {
@@ -597,15 +610,26 @@ test("indicatorColor and indicatorVisual separate running blue from green accent
   assert.notEqual(indicatorColor("running", lightGreenTheme), lightGreenTheme.statusSuccess);
   assert.notEqual(indicatorColor("running", lightGreenTheme), lightGreenTheme.foregroundMuted);
 
-  const states = ["running", "needs_input", "failed", "attention", "done"];
+  // Waiting uses a dedicated calm cyan, distinct from every other state color.
+  assert.equal(indicatorColor("waiting", lightGreenTheme), "#0E7490");
+  assert.equal(indicatorColor("waiting", darkGreenTheme), "#22D3EE");
+  for (const theme of [lightGreenTheme, darkGreenTheme]) {
+    const waitingColor = indicatorColor("waiting", theme);
+    for (const other of ["running", "needs_input", "failed", "attention", "done"]) {
+      assert.notEqual(waitingColor, indicatorColor(other, theme));
+    }
+    assert.ok(parseRgbChannels(waitingColor), "waiting color must be parseable");
+  }
+
+  const states = ["running", "needs_input", "failed", "waiting", "attention", "done"];
   const visuals = states.map((s) => indicatorVisual(s, lightGreenTheme));
   assert.deepEqual(
     visuals.map((v) => v.glyphKind),
-    ["spinner", "warning", "error", "attention", "done"],
+    ["spinner", "warning", "error", "waiting", "attention", "done"],
   );
-  assert.equal(new Set(visuals.map((v) => v.glyphKind)).size, 5);
+  assert.equal(new Set(visuals.map((v) => v.glyphKind)).size, 6);
 
-  for (const activeVisual of visuals.slice(0, 4)) {
+  for (const activeVisual of visuals.slice(0, 5)) {
     assert.equal(activeVisual.isActive, true);
     assert.equal(activeVisual.iconOpacity, 1);
     assert.ok(activeVisual.badgeBackground.startsWith("rgba("));
@@ -613,12 +637,110 @@ test("indicatorColor and indicatorVisual separate running blue from green accent
     assert.ok(activeVisual.rowTint.startsWith("rgba("));
   }
 
-  const doneVisual = visuals[4];
+  const doneVisual = visuals[5];
   assert.equal(doneVisual.isActive, false);
   assert.equal(doneVisual.badgeBackground, "transparent");
   assert.equal(doneVisual.badgeBorder, "transparent");
   assert.equal(doneVisual.rowTint, "transparent");
   assert.equal(doneVisual.iconOpacity, 0.45);
+});
+
+test("waiting indicator: severity order, runningFirst sort, status sections and visuals stay safe; unknown indicators fall back", () => {
+  // Severity is a total order with waiting between running and attention; never NaN.
+  const severityOrder = ["needs_input", "failed", "running", "waiting", "attention", "done"];
+  for (let i = 0; i < severityOrder.length; i += 1) {
+    for (let j = 0; j < severityOrder.length; j += 1) {
+      const cmp = compareIndicatorSeverity(severityOrder[i], severityOrder[j]);
+      assert.ok(Number.isFinite(cmp), `severity ${severityOrder[i]} vs ${severityOrder[j]}`);
+      // compareIndicatorSeverity(left, right) = rank[right] - rank[left]:
+      // a more severe left operand yields a negative result.
+      assert.equal(Math.sign(cmp), Math.sign(i - j));
+    }
+  }
+  assert.deepEqual(STATUS_GROUP_ORDER, ["needs_input", "running", "failed", "waiting", "attention", "done"]);
+
+  const project = makeProject("h1", "p1", "P1");
+  const waiting = makeWorkspace("h1", project, "w-waiting", { indicator: "waiting" });
+  const running = makeWorkspace("h1", project, "w-running", { indicator: "running" });
+  const done = makeWorkspace("h1", project, "w-done", { indicator: "done" });
+  const prefs = { sort: "recent", direction: "desc", runningFirst: true };
+  const sorted = [done, waiting, running].sort((a, b) => compareWorkspaceSnapshots(a, b, prefs));
+  assert.deepEqual(sorted.map((ws) => ws.id), ["w-running", "w-waiting", "w-done"]);
+
+  // An unknown future indicator must not produce NaN priorities in sorting.
+  const unknown = makeWorkspace("h1", project, "w-unknown", { indicator: "future_state" });
+  assert.ok(Number.isFinite(compareWorkspaceSnapshots(unknown, done, prefs)));
+  assert.ok(Number.isFinite(compareWorkspaceSnapshots(unknown, waiting, prefs)));
+  assert.ok(Number.isFinite(compareIndicatorSeverity("future_state", "done")));
+
+  // Status grouping keeps waiting workspaces instead of dropping them.
+  const sections = assembleStatusSections({
+    statusGroups: [
+      { key: "done", title: "done", color: null, items: [done.ref] },
+      { key: "waiting", title: "waiting", color: null, items: [waiting.ref] },
+    ],
+  });
+  assert.deepEqual(sections.map((section) => section.indicator), ["waiting", "done"]);
+  assert.equal(sections[0].label, "等待中");
+  assert.equal(sections[0].groupKey, "status:waiting");
+  assert.deepEqual(sections[0].workspaceRefs, [waiting.ref]);
+
+  // Visuals: waiting is active with its own glyph; unknown indicators stay legal.
+  const theme = {
+    surface0: "#ffffff",
+    surface1: "#f4f4f5",
+    surface2: "#e4e4e7",
+    border: "#d4d4d8",
+    foreground: "#09090b",
+    foregroundMuted: "#71717a",
+    accent: "#16a34a",
+    accentForeground: "#ffffff",
+    statusSuccess: "#22c55e",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+  };
+  const waitingVisual = indicatorVisual("waiting", theme);
+  assert.equal(waitingVisual.glyphKind, "waiting");
+  assert.equal(waitingVisual.label, "等待中");
+  assert.equal(waitingVisual.isActive, true);
+  assert.ok(waitingVisual.badgeBackground.startsWith("rgba("));
+  assert.ok(waitingVisual.badgeBorder.startsWith("rgba("));
+  assert.ok(waitingVisual.rowTint.startsWith("rgba("));
+  const darkWaitingVisual = indicatorVisual("waiting", { ...theme, surface0: "#111827" });
+  assert.equal(darkWaitingVisual.color, "#22D3EE");
+  assert.ok(darkWaitingVisual.rowTint.startsWith("rgba("));
+
+  const unknownVisual = indicatorVisual("future_state", theme);
+  assert.equal(unknownVisual.color, theme.foregroundMuted);
+  assert.ok(unknownVisual.label.length > 0);
+  assert.ok(["spinner", "warning", "error", "waiting", "attention", "done"].includes(unknownVisual.glyphKind));
+  assert.ok(unknownVisual.badgeBackground.startsWith("rgba("));
+  assert.ok(unknownVisual.rowTint.startsWith("rgba("));
+  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "waiting" }), {
+    badgeLabel: "等待中",
+    metaStatusLabel: null,
+  });
+  assert.equal(resolveWorkspaceStatusDisplay({ indicator: "future_state" }).badgeLabel, "未知状态");
+
+  // Merging keeps the more severe indicator around waiting.
+  assert.equal(mergeWorkspaceIndicator("waiting", "running"), "running");
+  assert.equal(mergeWorkspaceIndicator("running", "waiting"), "running");
+  assert.equal(mergeWorkspaceIndicator("waiting", "attention"), "waiting");
+  assert.equal(mergeWorkspaceIndicator("done", "waiting"), "waiting");
+  assert.equal(mergeWorkspaceIndicator("waiting", null), "waiting");
+
+  // Lineage metadata accepts waiting as a valid indicator value.
+  const meta = decodeAgentLineageMeta(
+    JSON.stringify({
+      workspaceKey: waiting.ref.key,
+      parentAgentId: null,
+      parentServerId: null,
+      indicator: "waiting",
+      activeIndicator: null,
+      title: null,
+    }),
+  );
+  assert.equal(meta?.indicator, "waiting");
 });
 
 test("resolveWorkspaceStatusDisplay avoids duplicate meta labels and handles status-group redundancy", () => {

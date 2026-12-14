@@ -7,12 +7,15 @@ import {
   type TextSize,
 } from "../shared/preferences.ts";
 
-const OPTIONS = TEXT_SIZE_OPTIONS.map(({ value, label }) => ({ value, label }));
-
-export function HostTreeSettingsScreen(_props: PluginSurfaceProps) {
+export function HostTreeSettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(hostTreePreferences);
   if (settings.status === "loading") return <Loading />;
   const ready = settings.status === "ready";
+  const hostBaseFontSize = theme.fontSize?.base ?? 14;
+  const options = TEXT_SIZE_OPTIONS.map(({ value, label }) => ({
+    value,
+    label: value === "auto" ? `${label}（当前 ${hostBaseFontSize}）` : label,
+  }));
   return (
     <SettingsSection title="显示">
       <SettingsSwitch
@@ -30,10 +33,10 @@ export function HostTreeSettingsScreen(_props: PluginSurfaceProps) {
       />
       <SettingsSelect<TextSize>
         label="文字大小"
-        hint="「主机与项目」侧边栏的文字与图标大小，仅保存在本设备。Paseo 目前未向插件开放外观中的字体大小设置，需在此单独调整。"
+        hint="「主机与项目」侧边栏的文字与图标大小，仅保存在本设备。「跟随 Paseo 外观」会随 Paseo「设置 → 外观」中的基础字号缩放，其余档位为固定大小。"
         error={settings.status === "error" || settings.status === "invalid" ? settings.error : settings.saveError}
-        value={ready ? settings.values.textSize : "standard"}
-        options={OPTIONS}
+        value={ready ? settings.values.textSize : "auto"}
+        options={options}
         disabled={!ready || settings.saving}
         onValueChange={(value) => {
           if (settings.status !== "ready") return;

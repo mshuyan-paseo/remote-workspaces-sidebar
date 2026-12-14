@@ -76,8 +76,29 @@ test("ui-structure: ready with default values (empty state) keeps both rows dire
   assert.equal(switchRow.props.value, false);
   assert.equal(switchRow.props.disabled, false);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
-  assert.equal(selectRow.props.value, "standard");
+  assert.equal(selectRow.props.value, "auto");
   assert.equal(selectRow.props.disabled, false);
+  // The auto option is offered and annotates the fallback host base size (14).
+  const autoOption = selectRow.props.options.find((option: any) => option.value === "auto");
+  assert.equal(autoOption.label, "跟随 Paseo 外观（当前 14）");
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: auto option label reflects the host appearance base font size", async () => {
+  resetHarness();
+  const props = {
+    theme: { colors: {}, fontSize: { sm: 12, base: 16, lg: 18, xl: 20, "2xl": 24, "3xl": 30, "4xl": 36, content: 16, code: 14 } },
+    host: { id: "h1", label: "H1" },
+    layout: { compact: false, platform: "web" },
+  } as any;
+  const renderer = await renderStructure(h(HostTreeSettingsScreen, props));
+  assertCleanStructure(renderer.toJSON());
+  const selectRow = renderer.root.findByProps({ label: "文字大小" });
+  const autoOption = selectRow.props.options.find((option: any) => option.value === "auto");
+  assert.equal(autoOption.label, "跟随 Paseo 外观（当前 16）");
+  // Fixed tiers keep their static labels.
+  const largeOption = selectRow.props.options.find((option: any) => option.value === "large");
+  assert.equal(largeOption.label, "大（16）");
   await unmountStructure(renderer);
 });
 
@@ -163,6 +184,13 @@ test("ui-structure: save interaction keeps applyPreferenceChange semantics and t
     applyPreferenceChange(hostTreePreferencesSchema.parse({}), { type: "textSize", value: "large" }),
   );
   assert.equal(saveCalls[1].revision, "7");
+  // Switching back to auto persists the new default tier.
+  await act(async () => {
+    selectRow.props.onValueChange("auto");
+  });
+  assert.equal(saveCalls.length, 3);
+  assert.equal(saveCalls[2].values.textSize, "auto");
+  assert.equal(saveCalls[2].revision, "7");
   assertCleanStructure(renderer.toJSON());
   await unmountStructure(renderer);
 });

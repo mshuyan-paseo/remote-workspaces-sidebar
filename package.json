@@ -10,9 +10,9 @@
     "test:ui-structure": "node --experimental-strip-types --import ./scripts/ui-structure/node-test-adapter.mjs --test tests/ui-structure/*.test.ts"
   },
   "devDependencies": {
-    "@getpaseo/client": "0.20.3",
-    "@getpaseo/plugin": "0.20.3",
-    "@getpaseo/protocol": "0.20.3",
+    "@getpaseo/client": "0.21.3",
+    "@getpaseo/plugin": "0.21.3",
+    "@getpaseo/protocol": "0.21.3",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.3.1",
     "esbuild": "0.28.2",
@@ -20,6 +20,6 @@
     "react-native": "0.81.5",
     "react-test-renderer": "19.1.0",
     "typescript": "^5.9.3",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   }
 }
