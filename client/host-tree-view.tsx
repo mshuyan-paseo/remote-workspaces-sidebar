@@ -2,7 +2,6 @@ import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plu
 import {
   type AgentRef,
   type PluginHostSummary,
-  type PluginSidebarViewController,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
@@ -1514,11 +1513,7 @@ export function HostTreeSidebarView({
   navigation,
   theme,
   layout,
-  sidebarView,
-}: PluginSidebarViewProps & {
-  /** Passed through from `client.sidebarView` by the entry; absent on older hosts. */
-  sidebarView?: PluginSidebarViewController;
-}) {
+}: PluginSidebarViewProps) {
   const hosts = useHosts();
   const settings = useSettings(hostTreePreferences);
   const toast = useToast();
@@ -1842,17 +1837,6 @@ export function HostTreeSidebarView({
             theme={theme}
             onPress={() => updatePrefs({ type: "runningFirst", value: !prefs.runningFirst })}
           />
-          <ToolbarChip
-            label="后台"
-            active={prefs.showBackgroundWorkspaces}
-            theme={theme}
-            onPress={() =>
-              updatePrefs({
-                type: "showBackgroundWorkspaces",
-                value: !prefs.showBackgroundWorkspaces,
-              })
-            }
-          />
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={allCollapsed ? "全部展开" : "全部折叠"}
@@ -1878,17 +1862,6 @@ export function HostTreeSidebarView({
               color={theme.colors.foregroundMuted}
             />
           </Pressable>
-          {sidebarView && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="切换到 Paseo 默认侧栏"
-              onPress={() => void sidebarView.selectDefault()}
-              hitSlop={6}
-              style={{ padding: 4 }}
-            >
-              <Icon name="PanelLeft" size={fs(13)} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          )}
         </View>
       </View>
 

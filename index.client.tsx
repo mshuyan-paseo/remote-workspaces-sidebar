@@ -34,9 +34,7 @@ export default function contribute(client: PluginClientContext) {
       id: "host-tree",
       title: "主机与项目",
       description: "按主机分组展示项目与工作区，支持跨主机搜索、排序与快捷操作",
-      // PluginSidebarViewProps does not carry the controller; pass the client's
-      // scoped one through so the view can offer "back to the default sidebar".
-      Component: (props) => <HostTreeSidebarView {...props} sidebarView={client.sidebarView} />,
+      Component: (props) => <HostTreeSidebarView {...props} />,
     }),
     client.addSettingsScreen({
       id: "host-tree-settings",

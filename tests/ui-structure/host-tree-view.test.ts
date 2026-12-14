@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement as h } from "react";
-import { act, type ReactTestRenderer } from "react-test-renderer";
+import { type ReactTestRenderer } from "react-test-renderer";
 import {
   assertCleanStructure,
   renderStructure,
@@ -12,12 +12,12 @@ import { HostTreeSidebarView } from "../../client/host-tree-view.tsx";
 import { hostTreePreferencesSchema } from "../../shared/preferences.ts";
 
 /**
- * 0.21.3 upgrade scenarios for the sidebar view itself (G2 runtime rendering):
+ * 0.21.2-compatible scenarios for the sidebar view itself (G2 runtime rendering):
  *  - <ProjectIcon> in the project group header (ref / displayName / scaled size);
  *  - the new "waiting" indicator renders a static Clock glyph and keeps its
  *    status section (no spinner, no dropped group);
- *  - the "back to Paseo default sidebar" button exists only when the entry
- *    passes client.sidebarView through, and presses call selectDefault();
+ *  - the toolbar no longer offers the background toggle nor the "back to Paseo
+ *    default sidebar" switch; the remaining chips and collapse control stay.
  *  - textSize "auto" scales with theme.fontSize.base.
  */
 
@@ -184,45 +184,56 @@ test("ui-structure: status view keeps the waiting section alongside done", async
   await unmountStructure(renderer);
 });
 
-test("ui-structure: selectDefault button exists only with a sidebarView controller and calls selectDefault on press", async () => {
-  resetHarness();
-  seedHarness([makeWorkspace(makeProject("p1", "演示项目"), "ws-1", "done")]);
-  const calls: string[] = [];
+test("ui-structure: toolbar omits the background toggle and the default-sidebar switch", async () => {
   const controller = {
     isActive: () => true,
-    select: async () => {
-      calls.push("select");
-    },
+    select: async () => {},
     selectDefault: async () => {
-      calls.push("selectDefault");
+      throw new Error("selectDefault must not be reachable from the sidebar toolbar");
     },
-    toggle: async () => {
-      calls.push("toggle");
-    },
+    toggle: async () => {},
     subscribe: () => () => {},
   };
 
-  const withController = await renderStructure(
-    h(HostTreeSidebarView, sidebarProps({ sidebarView: controller })),
-  );
-  const buttons = withController.root.findAllByProps({
-    accessibilityLabel: "切换到 Paseo 默认侧栏",
-  });
-  assert.equal(buttons.length, 1);
-  await act(async () => {
-    buttons[0].props.onPress();
-  });
-  assert.deepEqual(calls, ["selectDefault"]);
-  await unmountStructure(withController);
-
-  resetHarness();
-  seedHarness([makeWorkspace(makeProject("p1", "演示项目"), "ws-1", "done")]);
-  const withoutController = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
-  assert.equal(
-    withoutController.root.findAllByProps({ accessibilityLabel: "切换到 Paseo 默认侧栏" }).length,
-    0,
-  );
-  await unmountStructure(withoutController);
+  for (const scenario of [
+    { name: "without a controller", extra: {} },
+    { name: "with a host-provided controller", extra: { sidebarView: controller } },
+  ]) {
+    resetHarness();
+    seedHarness([
+      makeWorkspace(makeProject("p1", "演示项目"), "ws-1", "done"),
+      { ...makeWorkspace(makeProject("p1", "演示项目"), "ws-bg", "done"), background: true },
+    ]);
+    const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps(scenario.extra)));
+    assertCleanStructure(renderer.toJSON());
+    // The remaining toolbar controls still render...
+    for (const label of ["按主机", "按状态", "运行优先", "全部折叠"]) {
+      assert.equal(
+        renderer.root.findAllByProps({ accessibilityLabel: label }).length,
+        1,
+        `${scenario.name}: ${label} control still renders`,
+      );
+    }
+    // ...but the background toggle and the default-sidebar switch are gone.
+    assert.equal(
+      renderer.root.findAllByProps({ accessibilityLabel: "后台" }).length,
+      0,
+      `${scenario.name}: no 后台 toolbar button`,
+    );
+    assert.equal(
+      renderer.root.findAllByProps({ accessibilityLabel: "切换到 Paseo 默认侧栏" }).length,
+      0,
+      `${scenario.name}: no default-sidebar button`,
+    );
+    assert.equal(
+      renderer.root.findAll(
+        (node) => String(node.type) === "Icon" && node.props.name === "PanelLeft",
+      ).length,
+      0,
+      `${scenario.name}: no PanelLeft glyph`,
+    );
+    await unmountStructure(renderer);
+  }
 });
 
 test("ui-structure: textSize auto scales titles with theme.fontSize.base", async () => {
