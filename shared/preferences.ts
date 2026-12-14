@@ -101,7 +101,18 @@ export interface CollapseKeyScope {
   prunable?: boolean;
 }
 
-const UNASSIGNED_PREFIX = "__unassigned__:";
+/**
+ * Placeholder group for a workspace whose project ref has not synced yet:
+ * `__unassigned__:<hostId>:<projectKey>` (built in `client/tree-model.ts`).
+ */
+export const UNASSIGNED_PREFIX = "__unassigned__:";
+
+/**
+ * Group for workspaces that genuinely have no project (`ws.project === null`,
+ * allowed since Paseo 0.21.4): `__projectless__:<hostId>`. Distinct from the
+ * unassigned placeholder — these workspaces are synced, just projectless.
+ */
+export const PROJECTLESS_GROUP_PREFIX = "__projectless__:";
 
 /** Parses a project ref key, which the SDK builds as `JSON.stringify([hostId, id])`. */
 function parseProjectRefKey(key: string): readonly [string, string] | null {
@@ -129,9 +140,13 @@ function parseProjectRefKey(key: string): readonly [string, string] | null {
  * the 0.20.3 app bundle). Unassigned placeholders are
  * `__unassigned__:<hostId>:<projectKey>` (see `client/tree-model.ts`); the
  * inner ref key repeats the hostId, so each candidate split is validated
- * against it instead of guessing at separators.
+ * against it instead of guessing at separators. Projectless groups are
+ * `__projectless__:<hostId>` and carry their owner directly in the suffix.
  */
 export function hostIdOfProjectKey(key: string): string | null {
+  if (key.startsWith(PROJECTLESS_GROUP_PREFIX)) {
+    return key.slice(PROJECTLESS_GROUP_PREFIX.length) || null;
+  }
   if (key.startsWith(UNASSIGNED_PREFIX)) {
     const rest = key.slice(UNASSIGNED_PREFIX.length);
     let separator = rest.indexOf(":[");
@@ -259,7 +274,7 @@ export interface CollapseScopeProjectGroup {
  *     workspace map and its project map from two separate responses, so a
  *     workspace group can arrive while the project list is still empty;
  *     workspace groups therefore only attribute `__unassigned__` placeholder
- *     keys and never make a host ready on their own.
+ *     and `__projectless__` group keys and never make a host ready on their own.
  *  2. An empty project list was authoritatively confirmed for this online
  *     session (`confirmedEmptyHostIds`, fed by `client/project-list-readiness.ts`
  *     from a resolved `projects.list()` probe). A host that genuinely has zero
@@ -287,6 +302,12 @@ export function buildCollapseKeyScope(input: {
   }
   const projectKeys = [...hostIdByProjectKey.keys()];
   for (const group of input.projectGroups) {
+    if (group.key.startsWith(PROJECTLESS_GROUP_PREFIX)) {
+      // Projectless group keys (`__projectless__:<hostId>`) are already the
+      // exact collapse keys the tree toggles; they never match a project ref.
+      projectKeys.push(group.key);
+      continue;
+    }
     // Same resolution order as assembleHostTree: project ref first, group meta second.
     const hostId = hostIdByProjectKey.get(group.key) ?? group.metaHostId;
     if (hostId === null || hostId === undefined) continue;

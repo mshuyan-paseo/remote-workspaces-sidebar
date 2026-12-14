@@ -11,8 +11,25 @@ import type {
   WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import type { HostTreePreferences } from "../shared/preferences.ts";
+import { PROJECTLESS_GROUP_PREFIX, UNASSIGNED_PREFIX } from "../shared/preferences.ts";
 
 export type { WorkspaceIndicator };
+
+/** Fixed header label for the per-host group of workspaces without a project. */
+export const PROJECTLESS_GROUP_LABEL = "独立工作区";
+
+/**
+ * The workspace's project ref, or `null` for a projectless workspace. Paseo
+ * 0.21.4 delivers `project: null` (and null `projectId` / `projectDisplayName`
+ * / `projectRootPath`) for workspaces created without a project; the pinned
+ * 0.21.3 SDK still types `project` as non-null, so the nullable read goes
+ * through this single widening helper instead of scattered casts.
+ */
+export function workspaceProjectRef(
+  ws: Pick<PluginWorkspaceSnapshot, "project">,
+): ProjectRef | null {
+  return (ws.project as ProjectRef | null) ?? null;
+}
 
 const ACTIVE_PRIORITY: Record<WorkspaceIndicator, number> = {
   needs_input: 5,
@@ -81,8 +98,11 @@ export function matchesWorkspaceQuery(
   if (terms.length === 0) return true;
   const haystack = [
     hostLabel,
-    ws.projectDisplayName,
-    ws.projectRootPath,
+    // Projectless workspaces (Paseo 0.21.4) carry null project fields; their
+    // directory is the searchable path instead.
+    ws.projectDisplayName ?? "",
+    ws.projectRootPath ?? "",
+    ws.directory,
     ws.title ?? "",
     ws.name,
     ws.branch ?? "",
@@ -245,7 +265,19 @@ export function hostEmptyProjectsLabel(status: HostConnectionStatus): string {
   }
 }
 
+/**
+ * What a project section actually is:
+ *  - "project": a real project ref from the host's project list;
+ *  - "unassigned": placeholder for a workspace whose project ref has not
+ *    synced yet ("未分组工作区（同步中）");
+ *  - "projectless": workspaces that genuinely have no project (Paseo 0.21.4
+ *    `ws.project === null`), grouped per host under a fixed label.
+ * Only "project" sections may resolve `useProject` or offer project actions.
+ */
+export type ProjectSectionKind = "project" | "unassigned" | "projectless";
+
 export interface ProjectSectionModel {
+  kind: ProjectSectionKind;
   projectRef: ProjectRef;
   fallbackDisplayName?: string;
   workspaceRefs: readonly WorkspaceRef[];
@@ -314,6 +346,35 @@ export function assembleHostTree(input: {
   for (const group of input.workspaceGroups) {
     const projectRef = projectRefByKey.get(group.key);
     const meta = decodeProjectGroupMeta(group.title);
+
+    // Projectless workspaces (Paseo 0.21.4 `ws.project === null`) share one
+    // fixed group per host, keyed `__projectless__:<hostId>` by workspaceGroupKeys.
+    if (!projectRef && group.key.startsWith(PROJECTLESS_GROUP_PREFIX)) {
+      const hostId = group.key.slice(PROJECTLESS_GROUP_PREFIX.length);
+      if (!hostId) continue;
+      const section = ensureHostSection(hostId);
+      seenProjectKeys.add(group.key);
+      const activeInfo = activeGroupByProject.get(group.key);
+      const indicator = activeInfo?.indicator ?? (hasIndicatorGroups ? "done" : meta?.indicator ?? "done");
+      const activeCount = hasIndicatorGroups
+        ? Math.min(activeInfo?.count ?? 0, group.items.length)
+        : 0;
+      section.projects.push({
+        kind: "projectless",
+        projectRef: { kind: "project", key: group.key, hostId, id: "__projectless__" },
+        fallbackDisplayName: PROJECTLESS_GROUP_LABEL,
+        workspaceRefs: group.items,
+        activeCount,
+        indicator,
+      });
+      section.workspaceCount += group.items.length;
+      section.activeCount += activeCount;
+      if (compareIndicatorSeverity(indicator, section.indicator) < 0) {
+        section.indicator = indicator;
+      }
+      continue;
+    }
+
     const hostId = projectRef?.hostId ?? meta?.hostId;
     if (!hostId) continue;
 
@@ -322,7 +383,7 @@ export function assembleHostTree(input: {
     if (!effectiveProjectRef) {
       effectiveProjectRef = {
         kind: "project",
-        key: `__unassigned__:${hostId}:${group.key}`,
+        key: `${UNASSIGNED_PREFIX}${hostId}:${group.key}`,
         hostId,
         id: "__unassigned__",
       };
@@ -331,13 +392,17 @@ export function assembleHostTree(input: {
 
     const section = ensureHostSection(hostId);
     seenProjectKeys.add(effectiveProjectRef.key);
-    const activeInfo = activeGroupByProject.get(effectiveProjectRef.key);
+    // Active groups are keyed by the ORIGINAL project key; the unassigned
+    // placeholder rewrites the key, so querying the rewritten key would always
+    // miss and report done/0 for syncing projects.
+    const activeInfo = activeGroupByProject.get(group.key);
     const indicator = activeInfo?.indicator ?? (hasIndicatorGroups ? "done" : meta?.indicator ?? "done");
     const activeCount = hasIndicatorGroups
       ? Math.min(activeInfo?.count ?? 0, group.items.length)
       : 0;
 
     section.projects.push({
+      kind: projectRef ? "project" : "unassigned",
       projectRef: effectiveProjectRef,
       fallbackDisplayName,
       workspaceRefs: group.items,
@@ -359,6 +424,7 @@ export function assembleHostTree(input: {
     if (seenProjectKeys.has(projectRef.key)) continue;
     const section = ensureHostSection(projectRef.hostId);
     section.projects.push({
+      kind: "project",
       projectRef,
       workspaceRefs: [],
       activeCount: 0,
@@ -408,9 +474,13 @@ export function workspaceGroupKeys(
   ws: Pick<PluginWorkspaceSnapshot, "project" | "pinnedAt"> & ProjectGroupMetaSource,
 ): GroupKey[] {
   const indicator = ws.indicator;
+  // Projectless workspaces (Paseo 0.21.4) join one fixed group per host instead
+  // of dereferencing a null project ref; never the "__unassigned__" placeholder,
+  // which means "project ref still syncing".
+  const projectKey = workspaceProjectRef(ws)?.key ?? `${PROJECTLESS_GROUP_PREFIX}${ws.hostId}`;
   const keys: GroupKey[] = [
     {
-      key: WORKSPACE_GROUP_PREFIXES.project + ws.project.key,
+      key: WORKSPACE_GROUP_PREFIXES.project + projectKey,
       title: encodeProjectGroupMeta(ws),
     },
   ];
@@ -421,7 +491,7 @@ export function workspaceGroupKeys(
   }
   if (indicator !== "done") {
     keys.push({
-      key: WORKSPACE_GROUP_PREFIXES.activeProject + `${ws.project.key}:${indicator}`,
+      key: WORKSPACE_GROUP_PREFIXES.activeProject + `${projectKey}:${indicator}`,
       title: indicator,
     });
     if (ws.pinnedAt) {

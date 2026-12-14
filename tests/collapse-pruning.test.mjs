@@ -427,3 +427,62 @@ test("the builder-driven scope keeps an offline host's keys through the whole ar
     unassignedKey("srv_b", "p9"),
   ]);
 });
+
+// ---------------------------------------------------------------------------
+// Projectless group keys (Paseo 0.21.4): `__projectless__:<hostId>`
+// ---------------------------------------------------------------------------
+
+const projectlessKey = (hostId) => `__projectless__:${hostId}`;
+
+test("hostIdOfProjectKey attributes projectless group keys to their host", () => {
+  assert.equal(hostIdOfProjectKey(projectlessKey("srv_a")), "srv_a");
+  assert.equal(hostIdOfProjectKey("__projectless__:"), null, "an empty host suffix is unattributable");
+});
+
+test("buildCollapseKeyScope keeps projectless group keys as-is and never marks a host ready from them", () => {
+  const scope = buildCollapseKeyScope({
+    hosts: [{ serverId: "srv_a", status: "online" }],
+    projects: [],
+    projectGroups: [{ key: projectlessKey("srv_a"), metaHostId: "srv_a" }],
+    groupKeys: GROUP_KEYS,
+  });
+  assert.deepEqual([...scope.projectKeys], [projectlessKey("srv_a")], "no __unassigned__ wrapper around a projectless key");
+  assert.deepEqual([...scope.readyHostIds], [], "workspace groups alone never make a host ready");
+  assert.equal(scope.prunable, true);
+});
+
+test("projectless collapse keys follow the per-host pruning rule", () => {
+  const values = collapsedValues({
+    projects: [projectlessKey("srv_a"), projectlessKey("srv_b")],
+  });
+  // srv_a is ready and its projectless group is gone -> pruned;
+  // srv_b is offline -> its key must stay.
+  const scope = {
+    hostIds: ["srv_a", "srv_b"],
+    projectKeys: [],
+    groupKeys: GROUP_KEYS,
+    readyHostIds: ["srv_a"],
+  };
+  assert.deepEqual(pruneCollapsedKeys(values, scope).collapsedProjects, [projectlessKey("srv_b")]);
+
+  // While the group still exists its key is known and kept, even on a ready host.
+  const scopeKnown = { ...scope, projectKeys: [projectlessKey("srv_a")] };
+  assert.deepEqual(pruneCollapsedKeys(values, scopeKnown).collapsedProjects, values.collapsedProjects);
+});
+
+test("attributable projectless keys of directory hosts are never evicted by the stale cap", () => {
+  // 201 unattributable keys exceed the cap; the projectless key of a host that
+  // is still registered (but not ready) is attributable and must survive.
+  const stale = Array.from({ length: 201 }, (_, index) => `not-a-ref-${index}`);
+  const values = collapsedValues({ projects: [...stale, projectlessKey("srv_b")] });
+  const scope = {
+    hostIds: ["srv_b"],
+    projectKeys: [],
+    groupKeys: GROUP_KEYS,
+    readyHostIds: [],
+    prunable: true,
+  };
+  const pruned = pruneCollapsedKeys(values, scope);
+  assert.ok(pruned.collapsedProjects.includes(projectlessKey("srv_b")));
+  assert.equal(pruned.collapsedProjects.length, 201, "200 capped stale keys + the attributable projectless key");
+});

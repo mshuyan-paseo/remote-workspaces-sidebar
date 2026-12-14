@@ -434,3 +434,184 @@ test("ui-structure: removing a project warns about running and waiting agents", 
   );
   await unmountStructure(renderer);
 });
+
+// ---------------------------------------------------------------------------
+// Projectless workspaces (Paseo 0.21.4) and live-count / background-filter fixes
+// ---------------------------------------------------------------------------
+
+/** A synced workspace with null project fields, as Paseo 0.21.4 delivers them. */
+function makeProjectlessWorkspace(
+  id: string,
+  indicator: string,
+  hostId = "h1",
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    ...makeWorkspace(makeProject("__none__", ""), id, indicator, hostId),
+    project: null,
+    projectId: null,
+    projectDisplayName: null,
+    projectRootPath: null,
+    directory: `/free/${id}`,
+    projectKind: "directory",
+    kind: "directory",
+    ...extra,
+  };
+}
+
+test("ui-structure: projectless workspaces render the fixed 独立工作区 group without project actions", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const normal = makeWorkspace(project, "普通工作区", "done");
+  const free = makeProjectlessWorkspace("独立工作区一", "running");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [normal, free];
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  assertCleanStructure(renderer.toJSON());
+  assert.ok(textNodes(renderer, "独立工作区一").length >= 1, "the projectless workspace row renders");
+  assert.equal(
+    renderer.root.findAllByProps({ accessibilityLabel: "切换分组 独立工作区，1 活跃，共 1 个" }).length,
+    1,
+    "the projectless group header renders with its live active count",
+  );
+  // Only the real project keeps the icon, the + button and the ··· menu.
+  assert.equal(renderer.root.findAllByType("ProjectIcon" as any).length, 1);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "项目操作 独立工作区" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "在 独立工作区 新建工作区" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "项目操作 演示项目" }).length, 1);
+  // No null project field may leak into rendered text.
+  const nullLeaks = renderer.root.findAll(
+    (node) =>
+      String(node.type) === "Text" &&
+      (node.children ?? []).some((child) => typeof child === "string" && child.includes("null")),
+  );
+  assert.equal(nullLeaks.length, 0, "no rendered text contains 'null'");
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: a pinned projectless row shows host context without a null project name", async () => {
+  resetHarness();
+  const free = makeProjectlessWorkspace("置顶独立", "done", "h1", {
+    pinnedAt: "2026-12-02T00:00:00Z",
+  });
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.workspaces = [free];
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  assertCleanStructure(renderer.toJSON());
+  assert.ok(
+    textNodes(renderer, "主机一 · 已完成").length >= 1,
+    "the pinned row meta joins host and status only — no project segment",
+  );
+  assert.equal(textNodes(renderer, "主机一 · null").length, 0);
+  const trailingSeparator = renderer.root.findAll(
+    (node) =>
+      String(node.type) === "Text" &&
+      (node.children ?? []).some((child) => typeof child === "string" && /·\s*$/.test(child)),
+  );
+  assert.equal(trailingSeparator.length, 0, "no meta text ends with a trailing separator");
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: projectless workspaces are searchable by their directory", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const normal = makeWorkspace(project, "普通工作区", "done");
+  const free = makeProjectlessWorkspace("独立工作区一", "done", "h1", {
+    directory: "E:\\free\\solo-dir",
+  });
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [normal, free];
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  const search = renderer.root.findAllByProps({ accessibilityLabel: "搜索主机与工作区" })[0]!;
+  await act(async () => {
+    search.props.onChangeText("solo-dir");
+  });
+  assert.ok(textNodes(renderer, "独立工作区一").length >= 1, "the directory term finds the projectless workspace");
+  assert.ok(textNodes(renderer, "独立工作区").length >= 1, "its group header stays visible");
+  assert.equal(textNodes(renderer, "普通工作区").length, 0, "non-matching workspaces stay hidden");
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: the remove confirmation counts live workspaces, excluding archiving ones", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [
+    makeWorkspace(project, "工作区甲", "done"),
+    makeWorkspace(project, "工作区乙", "done"),
+  ];
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  const trigger = renderer.root.findAllByProps({ accessibilityLabel: "项目操作 演示项目" })[0]!;
+  await act(async () => {
+    trigger.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  const remove = renderer.root.findAllByProps({ accessibilityLabel: "移除项目" })[0]!;
+  await act(async () => {
+    remove.props.onPress();
+  });
+  assert.ok(textNodes(renderer, "其下 2 个工作区将被归档。").length >= 1);
+
+  // A workspace created while the confirmation is open is counted immediately —
+  // the dialog must not keep the snapshot captured when the menu opened.
+  harness.clientState.workspaces = [
+    ...harness.clientState.workspaces,
+    makeWorkspace(project, "工作区丙", "done"),
+  ];
+  await act(async () => {
+    renderer.update(h(HostTreeSidebarView, sidebarProps()));
+  });
+  assert.ok(textNodes(renderer, "其下 3 个工作区将被归档。").length >= 1, "the count follows live state");
+
+  // An already-archiving workspace will not be archived again and is excluded.
+  harness.clientState.workspaces = [
+    ...harness.clientState.workspaces,
+    { ...makeWorkspace(project, "归档中", "done"), archivingAt: "2026-12-06T00:00:00Z" },
+  ];
+  await act(async () => {
+    renderer.update(h(HostTreeSidebarView, sidebarProps()));
+  });
+  assert.ok(textNodes(renderer, "其下 3 个工作区将被归档。").length >= 1);
+  assert.equal(textNodes(renderer, "其下 4 个工作区将被归档。").length, 0);
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: a background workspace whose only agents are background helpers stays hidden", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const backgroundWorkspace = {
+    ...makeWorkspace(project, "后台工作区", "done"),
+    background: true,
+  };
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [backgroundWorkspace];
+  harness.clientState.agents = [
+    makeAgent(backgroundWorkspace, "agent-helper", { background: true }),
+  ];
+  readySettings({ showBackgroundWorkspaces: false });
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  assertCleanStructure(renderer.toJSON());
+  assert.equal(
+    textNodes(renderer, "后台工作区").length,
+    0,
+    "background helpers must not force their own workspace visible",
+  );
+  await unmountStructure(renderer);
+
+  // Control: a non-background agent still keeps the workspace visible.
+  harness.clientState.agents = [
+    makeAgent(backgroundWorkspace, "agent-user", { background: false }),
+  ];
+  const visible = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  assertCleanStructure(visible.toJSON());
+  assert.ok(textNodes(visible, "后台工作区").length >= 1);
+  await unmountStructure(visible);
+});

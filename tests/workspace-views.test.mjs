@@ -250,3 +250,56 @@ test("host titles distinguish online, reconnecting, offline and unknown hosts", 
 test("a workspace title always keeps a minimum width", () => {
   assert.ok(WORKSPACE_TITLE_MIN_WIDTH >= 60, "enough for about five CJK characters at 12px");
 });
+
+// ---------------------------------------------------------------------------
+// Projectless workspaces (Paseo 0.21.4)
+// ---------------------------------------------------------------------------
+
+test("projectless group keys survive the merged partition even though they contain colons", () => {
+  const free = {
+    ...makeWorkspace("srv_a", projectA1, "w-free", { indicator: "running" }),
+    project: null,
+    projectId: null,
+    projectDisplayName: null,
+    projectRootPath: null,
+    directory: "/free/w-free",
+  };
+  const merged = createCollectionQuery()([free], {
+    where: () => true,
+    groupBy: (ws) => workspaceGroupKeys(ws),
+  });
+  const views = partitionWorkspaceGroups(merged);
+  assert.deepEqual(views.workspaceGroups.map((group) => group.key), ["__projectless__:srv_a"]);
+  assert.deepEqual(views.projectIndicatorGroups, [
+    { key: "__projectless__:srv_a", title: "running", color: null, items: [free.ref] },
+  ]);
+  assert.deepEqual(views.statusGroups.map((group) => group.key), ["running"]);
+  assert.deepEqual(views.pinnedRefs, []);
+  assert.equal(views.activePinnedCount, 0);
+});
+
+test("projectless and project workspaces share one projection without cross-contamination", () => {
+  const prefs = defaultHostTreePreferences();
+  const free = {
+    ...makeWorkspace("srv_a", projectA1, "w-free", { indicator: "needs_input" }),
+    project: null,
+    projectId: null,
+    projectDisplayName: null,
+    projectRootPath: null,
+    directory: "/free/w-free",
+  };
+  const merged = createCollectionQuery()([fixtures[0], free], {
+    where: (ws) => isVisibleWorkspace(ws, prefs),
+    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
+    groupBy: (ws) => workspaceGroupKeys(ws),
+  });
+  const views = partitionWorkspaceGroups(merged);
+  assert.deepEqual(
+    views.workspaceGroups.map((group) => group.key).sort(),
+    [projectA1.ref.key, "__projectless__:srv_a"].sort(),
+  );
+  const activeKeys = views.projectIndicatorGroups.map((group) => group.key).sort();
+  assert.deepEqual(activeKeys, [projectA1.ref.key, "__projectless__:srv_a"].sort());
+  // The pinned projection still only contains the pinned project workspace.
+  assert.deepEqual(views.pinnedRefs, [fixtures[0].ref]);
+});

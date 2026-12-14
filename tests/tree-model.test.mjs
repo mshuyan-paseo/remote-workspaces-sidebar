@@ -25,10 +25,14 @@ import {
   matchesWorkspaceQuery,
   parseRgbChannels,
   parseSearchTerms,
+  partitionWorkspaceGroups,
+  PROJECTLESS_GROUP_LABEL,
   resolveWorkspaceStatusDisplay,
   summarizeActiveAgents,
   STATUS_GROUP_ORDER,
   withColorAlpha,
+  workspaceGroupKeys,
+  workspaceProjectRef,
 } from "../client/tree-model.ts";
 
 function makeProject(hostId, id, displayName, rootPath = `/work/${id}`) {
@@ -890,4 +894,183 @@ test("summarizeActiveAgents counts running agents and waiting workspaces without
     }),
     { running: 0, waiting: 0, total: 0 },
   );
+});
+
+// ---------------------------------------------------------------------------
+// Projectless workspaces (Paseo 0.21.4: project / projectId / projectDisplayName
+// / projectRootPath may be null) and the unassigned active-count regression.
+// ---------------------------------------------------------------------------
+
+/** A synced workspace that genuinely has no project (0.21.4 null fields). */
+function makeProjectlessWorkspace(hostId, id, opts = {}) {
+  const base = makeWorkspace(hostId, makeProject(hostId, "__none__", ""), id, opts);
+  return {
+    ...base,
+    project: null,
+    projectId: null,
+    projectDisplayName: null,
+    projectRootPath: null,
+    directory: opts.directory ?? `/free/${id}`,
+    projectKind: "directory",
+    kind: "directory",
+  };
+}
+
+function mergedViews(workspaces, prefs) {
+  const merged = createCollectionQuery()(workspaces, {
+    where: (ws) => isVisibleWorkspace(ws, prefs),
+    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
+    groupBy: (ws) => workspaceGroupKeys(ws),
+  });
+  return partitionWorkspaceGroups(merged);
+}
+
+test("workspaceProjectRef and workspaceGroupKeys never dereference a null project", () => {
+  const free = makeProjectlessWorkspace("h1", "ws-free", { indicator: "running" });
+  assert.equal(workspaceProjectRef(free), null);
+  assert.deepEqual(workspaceGroupKeys(free), [
+    { key: "project:__projectless__:h1", title: encodeProjectGroupMeta(free) },
+    { key: "status:running", title: "running" },
+    { key: "active-project:__projectless__:h1:running", title: "running" },
+  ]);
+
+  const pinnedDone = makeProjectlessWorkspace("h1", "ws-pin", {
+    indicator: "done",
+    pinnedAt: "2026-12-02T00:00:00Z",
+  });
+  assert.deepEqual(workspaceGroupKeys(pinnedDone), [
+    { key: "project:__projectless__:h1", title: encodeProjectGroupMeta(pinnedDone) },
+    { key: "pinned", title: "done" },
+  ]);
+
+  const pinnedActive = makeProjectlessWorkspace("h2", "ws-pin-active", {
+    indicator: "needs_input",
+    pinnedAt: "2026-12-02T00:00:00Z",
+  });
+  assert.deepEqual(workspaceGroupKeys(pinnedActive), [
+    { key: "project:__projectless__:h2", title: encodeProjectGroupMeta(pinnedActive) },
+    { key: "pinned", title: "needs_input" },
+    { key: "active-project:__projectless__:h2:needs_input", title: "needs_input" },
+    { key: "active-pinned:needs_input", title: "needs_input" },
+  ]);
+
+  // Regular workspaces keep the exact pre-0.21.4 keys.
+  const p1 = makeProject("h1", "p1", "repo");
+  const normal = makeWorkspace("h1", p1, "ws-normal", { indicator: "running" });
+  assert.equal(workspaceProjectRef(normal), p1.ref);
+  assert.deepEqual(workspaceGroupKeys(normal), [
+    { key: `project:${p1.ref.key}`, title: encodeProjectGroupMeta(normal) },
+    { key: "status:running", title: "running" },
+    { key: `active-project:${p1.ref.key}:running`, title: "running" },
+  ]);
+});
+
+test("matchesWorkspaceQuery tolerates null project fields and searches the directory", () => {
+  const free = makeProjectlessWorkspace("h1", "ws-free", {
+    directory: "E:\\ai-workspace\\solo-dir",
+  });
+  assert.equal(matchesWorkspaceQuery(free, "主机一", parseSearchTerms("solo-dir")), true);
+  assert.equal(matchesWorkspaceQuery(free, "主机一", parseSearchTerms("主机一")), true);
+  assert.equal(matchesWorkspaceQuery(free, "主机一", parseSearchTerms("ws-free")), true);
+  assert.equal(matchesWorkspaceQuery(free, "主机一", parseSearchTerms("不存在")), false);
+  // Null fields must not stringify into a matchable "null".
+  assert.equal(matchesWorkspaceQuery(free, "主机一", parseSearchTerms("null")), false);
+});
+
+test("assembleHostTree groups projectless workspaces per host under the fixed 独立工作区 label", () => {
+  const hosts = [
+    { serverId: "h1", label: "主机一", status: "online" },
+    { serverId: "h2", label: "主机二", status: "online" },
+  ];
+  const p1 = makeProject("h1", "p1", "repo");
+  const workspaces = [
+    makeWorkspace("h1", p1, "ws-p", { indicator: "done" }),
+    makeProjectlessWorkspace("h1", "ws-f1", { indicator: "running" }),
+    makeProjectlessWorkspace("h1", "ws-f2", { indicator: "done" }),
+    makeProjectlessWorkspace("h2", "ws-f3", { indicator: "needs_input" }),
+  ];
+  const prefs = defaultHostTreePreferences();
+  const views = mergedViews(workspaces, prefs);
+  const tree = assembleHostTree({
+    hosts,
+    allProjectRefs: [p1.ref],
+    matchingProjectRefs: [p1.ref],
+    workspaceGroups: views.workspaceGroups,
+    projectIndicatorGroups: views.projectIndicatorGroups,
+    searchTerms: [],
+  });
+
+  const h1 = tree.find((section) => section.host.serverId === "h1");
+  const free = h1.projects.find((section) => section.kind === "projectless");
+  assert.ok(free, "the projectless group exists");
+  assert.equal(free.fallbackDisplayName, PROJECTLESS_GROUP_LABEL);
+  assert.equal(free.projectRef.key, "__projectless__:h1");
+  assert.equal(free.projectRef.hostId, "h1");
+  assert.deepEqual(free.workspaceRefs.map((ref) => ref.id).sort(), ["ws-f1", "ws-f2"]);
+  assert.equal(free.activeCount, 1);
+  assert.equal(free.indicator, "running");
+  // Projectless workspaces never mix into the unassigned syncing placeholder.
+  assert.equal(h1.projects.some((section) => section.kind === "unassigned"), false);
+  const real = h1.projects.find((section) => section.kind === "project");
+  assert.equal(real.projectRef.id, "p1");
+  assert.equal(h1.workspaceCount, 3);
+  assert.equal(h1.activeCount, 1);
+  assert.equal(h1.indicator, "running");
+
+  const h2 = tree.find((section) => section.host.serverId === "h2");
+  assert.equal(h2.projects.length, 1);
+  assert.equal(h2.projects[0].kind, "projectless");
+  assert.equal(h2.projects[0].projectRef.key, "__projectless__:h2");
+  assert.equal(h2.projects[0].activeCount, 1);
+  assert.equal(h2.projects[0].indicator, "needs_input");
+  assert.equal(h2.indicator, "needs_input");
+});
+
+test("projectless groups fall back to group metadata when no indicator groups are supplied", () => {
+  const hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  const waiting = makeProjectlessWorkspace("h1", "ws-waiting", { indicator: "waiting" });
+  const tree = assembleHostTree({
+    hosts,
+    allProjectRefs: [],
+    matchingProjectRefs: [],
+    workspaceGroups: [
+      { key: "__projectless__:h1", title: encodeProjectGroupMeta(waiting), color: null, items: [waiting.ref] },
+    ],
+    searchTerms: [],
+  });
+  assert.equal(tree[0].projects[0].kind, "projectless");
+  assert.equal(tree[0].projects[0].indicator, "waiting");
+  assert.equal(tree[0].projects[0].activeCount, 0, "active counts stay owned by projectIndicatorGroups");
+  assert.equal(tree[0].indicator, "waiting");
+});
+
+test("unassigned placeholder groups keep live active counts from the ORIGINAL project key", () => {
+  const hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  const p1 = makeProject("h1", "p1", "repo");
+  const running = makeWorkspace("h1", p1, "ws-run", { indicator: "running" });
+  const done = makeWorkspace("h1", p1, "ws-done", { indicator: "done" });
+
+  // The project list has not synced yet (no refs), but the active-indicator
+  // groups already arrive keyed by the original project key.
+  const tree = assembleHostTree({
+    hosts,
+    allProjectRefs: [],
+    matchingProjectRefs: [],
+    workspaceGroups: [
+      { key: p1.ref.key, title: encodeProjectGroupMeta(running), color: null, items: [running.ref, done.ref] },
+    ],
+    projectIndicatorGroups: [
+      { key: p1.ref.key, title: "running", color: null, items: [running.ref] },
+    ],
+    searchTerms: [],
+  });
+
+  const placeholder = tree[0].projects[0];
+  assert.equal(placeholder.kind, "unassigned");
+  assert.equal(placeholder.projectRef.id, "__unassigned__");
+  assert.equal(placeholder.fallbackDisplayName, "未分组工作区（同步中）");
+  assert.equal(placeholder.activeCount, 1, "the rewritten placeholder key must not zero the active count");
+  assert.equal(placeholder.indicator, "running");
+  assert.equal(tree[0].activeCount, 1);
+  assert.equal(tree[0].indicator, "running");
 });

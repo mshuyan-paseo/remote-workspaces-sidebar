@@ -16,7 +16,7 @@ import {
   useWorkspaces,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
 import { type ProjectListReadiness, createProjectListReadiness } from "./project-list-readiness.ts";
@@ -74,6 +74,7 @@ import {
   summarizeActiveAgents,
   workspaceDisplayTitle,
   workspaceGroupKeys,
+  workspaceProjectRef,
 } from "./tree-model.ts";
 
 type MenuAction =
@@ -89,7 +90,6 @@ type MenuAction =
       target: "project";
       kind: "menu";
       ref: ProjectRef;
-      workspaceCount: number;
       hostOnline: boolean;
       anchor: AnchorRect;
     }
@@ -97,7 +97,6 @@ type MenuAction =
       target: "project";
       kind: "remove";
       ref: ProjectRef;
-      workspaceCount: number;
       hostOnline: boolean;
       anchor: AnchorRect;
       errorMessage?: string;
@@ -280,7 +279,8 @@ interface WorkspaceRowSelection {
   pinnedAt: string | null;
   background: boolean;
   hostId: string;
-  projectDisplayName: string;
+  /** Null for projectless workspaces (Paseo 0.21.4); never rendered as "null". */
+  projectDisplayName: string | null;
 }
 
 function selectWorkspaceRow(workspace: PluginWorkspaceSnapshot): WorkspaceRowSelection {
@@ -293,7 +293,7 @@ function selectWorkspaceRow(workspace: PluginWorkspaceSnapshot): WorkspaceRowSel
     pinnedAt: workspace.pinnedAt,
     background: workspace.background,
     hostId: workspace.hostId,
-    projectDisplayName: workspace.projectDisplayName,
+    projectDisplayName: (workspace.projectDisplayName as string | null) ?? null,
   };
 }
 
@@ -350,8 +350,12 @@ function WorkspaceRow({
     workspace.diffStat && (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
       ? `+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`
       : null;
-  const contextLabel = hostLabelMap
-    ? `${hostLabelMap.get(workspace.hostId) ?? workspace.hostId} · ${workspace.projectDisplayName}`
+  const hostLabel = hostLabelMap
+    ? (hostLabelMap.get(workspace.hostId) ?? workspace.hostId)
+    : null;
+  // Projectless rows show only the host; never "主机名 · null" or a trailing " · ".
+  const contextLabel = hostLabel
+    ? [hostLabel, workspace.projectDisplayName?.trim() || null].filter(Boolean).join(" · ")
     : null;
   const metaParts = [contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
 
@@ -501,19 +505,7 @@ function CountBadge({
   );
 }
 
-function ProjectSection({
-  section,
-  collapsed,
-  searching,
-  hostOnline,
-  activeWorkspaceKey,
-  compact,
-  theme,
-  navigation,
-  onToggle,
-  onOpenWorkspaceMenu,
-  onOpenProjectMenu,
-}: {
+interface ProjectSectionProps {
   section: ProjectSectionModel;
   collapsed: boolean;
   searching: boolean;
@@ -524,19 +516,35 @@ function ProjectSection({
   navigation: PluginSidebarViewProps["navigation"];
   onToggle: (projectKey: string) => void;
   onOpenWorkspaceMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
-  onOpenProjectMenu: (
-    ref: ProjectRef,
-    workspaceCount: number,
-    hostOnline: boolean,
-    anchor: AnchorRect,
-  ) => void;
+  onOpenProjectMenu: (ref: ProjectRef, hostOnline: boolean, anchor: AnchorRect) => void;
+}
+
+/**
+ * Header row plus workspace list shared by real project sections and the
+ * placeholder groups (unassigned / projectless). `leadingIcon` and
+ * `headerActions` are only supplied for real projects.
+ */
+function ProjectSectionFrame({
+  section,
+  collapsed,
+  searching,
+  compact,
+  theme,
+  navigation,
+  activeWorkspaceKey,
+  onToggle,
+  onOpenWorkspaceMenu,
+  displayName,
+  noun,
+  leadingIcon,
+  headerActions,
+}: ProjectSectionProps & {
+  displayName: string;
+  noun: string;
+  leadingIcon?: ReactNode;
+  headerActions?: ReactNode;
 }) {
   const fs = useScaleSize();
-  const menuTriggerRef = useRef<View>(null);
-  const project = useProject(section.projectRef);
-  const displayName = project?.displayName ?? section.fallbackDisplayName ?? section.projectRef.id;
-  if (!project && !section.fallbackDisplayName) return null;
-
   const expanded = searching || !collapsed;
 
   return (
@@ -553,7 +561,7 @@ function ProjectSection({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`切换项目 ${displayName}${section.activeCount > 0 ? `，${section.activeCount} 活跃，共 ${section.workspaceRefs.length} 个` : `，共 ${section.workspaceRefs.length} 个`}`}
+          accessibilityLabel={`切换${noun} ${displayName}${section.activeCount > 0 ? `，${section.activeCount} 活跃，共 ${section.workspaceRefs.length} 个` : `，共 ${section.workspaceRefs.length} 个`}`}
           onPress={() => onToggle(section.projectRef.key)}
           style={{
             flex: 1,
@@ -570,9 +578,7 @@ function ProjectSection({
             color={theme.colors.foregroundMuted}
           />
           <StatusGlyph indicator={section.indicator} theme={theme} size="header" />
-          {project && (
-            <ProjectIcon project={section.projectRef} displayName={displayName} size={fs(15)} />
-          )}
+          {leadingIcon}
           <Text
             numberOfLines={1}
             style={{
@@ -592,39 +598,7 @@ function ProjectSection({
             theme={theme}
           />
         </Pressable>
-        {project && hostOnline && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`在 ${displayName} 新建工作区`}
-            onPress={() => navigation.openProject(section.projectRef)}
-            hitSlop={6}
-            style={{ padding: 4, borderRadius: 4 }}
-          >
-            <Icon name="Plus" size={fs(13)} color={theme.colors.foregroundMuted} />
-          </Pressable>
-        )}
-        {project && (
-          <View ref={menuTriggerRef} collapsable={false}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`项目操作 ${displayName}`}
-              onPress={(event) =>
-                measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
-                  onOpenProjectMenu(
-                    section.projectRef,
-                    section.workspaceRefs.length,
-                    hostOnline,
-                    anchor,
-                  ),
-                )
-              }
-              hitSlop={6}
-              style={{ padding: 4, borderRadius: 4 }}
-            >
-              <Icon name="MoreHorizontal" size={fs(13)} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        )}
+        {headerActions}
       </View>
 
       {expanded && section.workspaceRefs.length > 0 && (
@@ -651,6 +625,73 @@ function ProjectSection({
       )}
     </View>
   );
+}
+
+/** A real project: resolves the live snapshot and offers project actions. */
+function RealProjectSection(props: ProjectSectionProps) {
+  const { section, hostOnline, theme, navigation, onOpenProjectMenu } = props;
+  const fs = useScaleSize();
+  const menuTriggerRef = useRef<View>(null);
+  const project = useProject(section.projectRef);
+  if (!project) return null;
+  const displayName = project.displayName;
+
+  return (
+    <ProjectSectionFrame
+      {...props}
+      displayName={displayName}
+      noun="项目"
+      leadingIcon={
+        <ProjectIcon project={section.projectRef} displayName={displayName} size={fs(15)} />
+      }
+      headerActions={
+        <>
+          {hostOnline && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`在 ${displayName} 新建工作区`}
+              onPress={() => navigation.openProject(section.projectRef)}
+              hitSlop={6}
+              style={{ padding: 4, borderRadius: 4 }}
+            >
+              <Icon name="Plus" size={fs(13)} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          )}
+          <View ref={menuTriggerRef} collapsable={false}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`项目操作 ${displayName}`}
+              onPress={(event) =>
+                measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
+                  onOpenProjectMenu(section.projectRef, hostOnline, anchor),
+                )
+              }
+              hitSlop={6}
+              style={{ padding: 4, borderRadius: 4 }}
+            >
+              <Icon name="MoreHorizontal" size={fs(13)} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        </>
+      }
+    />
+  );
+}
+
+/**
+ * Placeholder groups (unassigned syncing / projectless). They have no project
+ * snapshot: never call `useProject`, never render the project icon, the `+`
+ * new-workspace button or the `···` project menu.
+ */
+function PlaceholderProjectSection(props: ProjectSectionProps) {
+  const { section } = props;
+  const displayName = section.fallbackDisplayName ?? section.projectRef.id;
+  return <ProjectSectionFrame {...props} displayName={displayName} noun="分组" />;
+}
+
+function ProjectSection(props: ProjectSectionProps) {
+  if (props.section.kind === "project") return <RealProjectSection {...props} />;
+  return <PlaceholderProjectSection {...props} />;
 }
 
 function PinnedSection({
@@ -1235,9 +1276,12 @@ function ProjectPopoverMenu({
 
   // Removing a project archives every workspace under it, which stops that
   // project's running/waiting agents. Count them from the same live collections
-  // the tree renders instead of trusting a stale workspace count.
+  // the tree renders instead of trusting a stale workspace count. The query is
+  // unfiltered by search/background settings; workspaces already archiving are
+  // excluded because they will not be archived again by the removal.
   const projectWorkspaces = useWorkspaces({
-    where: (workspace) => workspace.project.key === action.ref.key,
+    where: (workspace) =>
+      workspaceProjectRef(workspace)?.key === action.ref.key && workspace.archivingAt === null,
   });
   const projectWorkspaceKeys = useMemo(
     () => new Set(projectWorkspaces.map((workspace) => workspace.key)),
@@ -1250,7 +1294,7 @@ function ProjectPopoverMenu({
   });
   const projectWaitingWorkspaces = useWorkspaces({
     where: (workspace) =>
-      workspace.project.key === action.ref.key && workspace.indicator === "waiting",
+      workspaceProjectRef(workspace)?.key === action.ref.key && workspace.indicator === "waiting",
   });
 
   if (!project) return null;
@@ -1337,7 +1381,6 @@ function ProjectPopoverMenu({
         target: "project",
         kind: "remove",
         ref: action.ref,
-        workspaceCount: action.workspaceCount,
         hostOnline: liveHostOnline,
         anchor: action.anchor,
         errorMessage: message,
@@ -1381,7 +1424,6 @@ function ProjectPopoverMenu({
                 target: "project",
                 kind: "remove",
                 ref: action.ref,
-                workspaceCount: action.workspaceCount,
                 hostOnline: action.hostOnline,
                 anchor: action.anchor,
               })
@@ -1400,8 +1442,8 @@ function ProjectPopoverMenu({
           </Text>
           <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
             仅从 Paseo 移除记录，不会删除磁盘上的工作目录文件夹。
-            {action.workspaceCount > 0
-              ? ` 其下 ${action.workspaceCount} 个工作区将被归档。`
+            {projectWorkspaces.length > 0
+              ? ` 其下 ${projectWorkspaces.length} 个工作区将被归档。`
               : ""}
           </Text>
           {activeAgentWarning && (
@@ -1542,10 +1584,12 @@ export function HostTreeSidebarView({
   }, [hosts]);
 
   // Only workspace membership is needed so background workspaces with unarchived
-  // agents stay visible even when `showBackgroundWorkspaces` is off. Grouping by
+  // agents stay visible even when `showBackgroundWorkspaces` is off. Background
+  // helper agents are excluded: a background workspace whose only agents are its
+  // own `background: true` helpers must not be forced visible. Grouping by
   // `a.workspace.key` avoids re-projecting on agent status/title updates.
   const agentWorkspaceGroups = useAgents({
-    where: () => true,
+    where: (a: PluginAgentSnapshot) => !a.background,
     groupBy: (a: PluginAgentSnapshot) => a.workspace.key,
   });
   const workspacesWithAgents = useMemo(
@@ -1913,12 +1957,11 @@ export function HostTreeSidebarView({
                               anchor,
                             })
                           }
-                          onOpenProjectMenu={(ref, workspaceCount, projectHostOnline, anchor) =>
+                          onOpenProjectMenu={(ref, projectHostOnline, anchor) =>
                             setMenuAction({
                               target: "project",
                               kind: "menu",
                               ref,
-                              workspaceCount,
                               hostOnline: projectHostOnline,
                               anchor,
                             })
