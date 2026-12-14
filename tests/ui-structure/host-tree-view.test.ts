@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement as h } from "react";
-import { type ReactTestRenderer } from "react-test-renderer";
+import { act, type ReactTestRenderer } from "react-test-renderer";
 import {
   assertCleanStructure,
   renderStructure,
@@ -376,4 +376,61 @@ test("ui-structure: a background workspace with an unarchived agent stays visibl
   assertCleanStructure(withoutAgents.toJSON());
   assert.equal(textNodes(withoutAgents, "后台工作区").length, 0);
   await unmountStructure(withoutAgents);
+});
+
+test("ui-structure: archiving a workspace warns about the agents it will stop", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const workspace = makeWorkspace(project, "运行工作区", "running");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [workspace];
+  harness.clientState.agents = [
+    makeAgent(workspace, "agent-1", { status: "running" }),
+    makeAgent(workspace, "agent-2", { status: "idle" }),
+  ];
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  const trigger = renderer.root.findAllByProps({ accessibilityLabel: "工作区操作 运行工作区" })[0]!;
+  await act(async () => {
+    trigger.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  const archive = renderer.root.findAllByProps({ accessibilityLabel: "归档工作区" })[0]!;
+  await act(async () => {
+    archive.props.onPress();
+  });
+  assert.ok(
+    textNodes(renderer, "将同时停止 1 个正在运行/等待中的代理。").length >= 1,
+    "the archive confirmation names the one running agent it would stop",
+  );
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: removing a project warns about running and waiting agents", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const running = makeWorkspace(project, "运行工作区", "running");
+  const waiting = makeWorkspace(project, "等待工作区", "waiting");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [running, waiting];
+  harness.clientState.agents = [
+    makeAgent(running, "agent-1", { status: "running" }),
+    makeAgent(waiting, "agent-2", { status: "idle" }),
+  ];
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  const trigger = renderer.root.findAllByProps({ accessibilityLabel: "项目操作 演示项目" })[0]!;
+  await act(async () => {
+    trigger.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  const remove = renderer.root.findAllByProps({ accessibilityLabel: "移除项目" })[0]!;
+  await act(async () => {
+    remove.props.onPress();
+  });
+  assert.ok(
+    textNodes(renderer, "将同时停止 2 个正在运行/等待中的代理。").length >= 1,
+    "one running agent plus one waiting workspace are both counted",
+  );
+  await unmountStructure(renderer);
 });

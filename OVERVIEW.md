@@ -70,7 +70,7 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 
 插件 SDK 自身的 RPC 层错误（如 `Transport not connected`、`Plugin has stopped`）不带代码，仍按其稳定的英文文案识别。v0.7.2 起不再保留按中文文案匹配的回退：其他不带代码的服务端消息（例如尚未升级的旧版服务端返回的文案）一律视为未知失败，保守处理——不换下一个执行器，也不重发，用户看到的是原始错误。
 
-服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid` 的监听地址与 `local-credential`，用本地凭据连接 daemon 后发送 `project.remove.request`；目标主机不是本机时先建立 `hosts.route` 再在隧道内握手（本机凭据不会进入隧道）。监听地址为通配地址（`0.0.0.0` / `[::]`）时会映射到对应的环回地址（`127.0.0.1` / `[::1]`），与 Paseo 自身的处理一致；Unix Socket 与 Windows 命名管道监听不受支持，会直接报错说明。
+服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid` 的监听地址与 `local-credential`，用本地凭据连接 daemon 后发送 `project.remove.request`；目标主机不是本机时先建立 `hosts.route` 再在隧道内握手（本机凭据不会进入隧道）。监听地址由 Paseo 的 `parseHostTarget` 解析：通配地址（`0.0.0.0` / `[::]`）映射到对应的环回地址（`127.0.0.1` / `[::1]`），Unix Socket 与 Windows 命名管道走本地 IPC（`ws` 的 `socketPath`）。Paseo 0.21 起只在环回或本地 IPC 连接上接受本地凭证，因此监听为非环回 LAN / Tailscale 地址时会在读取或发送凭据之前明确报错并提示改用环回监听或 `paseo project delete`，不再静默发送注定被拒绝的凭据。
 
 每个宿主实例的本机 `serverId` 通过 `client.paseo.hosts.list()` 获取。获取失败或返回为空时，会以递增间隔（1s、2s、5s）做有限次重试；之后每次执行器被调用而身份仍未知时，再触发一轮同样的有限重试。拿到 `serverId` 之前，该执行器仍以未知身份作为最后手段参与。
 
@@ -125,3 +125,11 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 - 全主机 `useAgents` 订阅精简为仅按 `a.workspace.key` 维护后台工作区归属，零 JSON 序列化，不随 agent 状态或标题更新重投影；「显示后台工作区关闭时，含未归档活跃会话的后台工作区仍强制显示」契约保持不变。
 - `compareWorkspaceSnapshots`、`encodeProjectGroupMeta`、`workspaceGroupKeys` 去掉额外的指示器解析参数，`assembleHostTree` 去掉跨主机协作 / 父会话活动参数，项目与主机状态直接由原生指示器聚合。
 - 最低 Paseo 版本提高到 `>=0.21.2`，SDK 升级到 `0.21.3`。
+
+## v0.9.1 变化
+
+- 保留「移除项目」，并修复非环回监听与本地 IPC 的兼容：监听地址改由 Paseo 的 `parseHostTarget` 解析，通配地址仍映射到环回；Unix Socket / Windows 命名管道改走本地 IPC（`ws` 的 `socketPath`），不再直接报“不支持”。Paseo 0.21 起只在环回或本地 IPC 上接受本地凭证，非环回 LAN / Tailscale 监听会在读取凭据前明确报错，避免静默发送注定被拒的 `localCredential`。
+- 归档工作区与移除项目的确认弹窗会统计目标范围内 `running` 代理与 `waiting` 工作区，提示「将同时停止 N 个正在运行/等待中的代理」；同一工作区的 running 与 waiting 不会重复计数。
+- 渲染纯度与 Hook 规则：`readiness.observe` 从渲染期迁入 `useEffect`；去掉 `useAgents` 的条件调用与 `getPaseoClient` 的运行期存在性检查；`WorkspaceRow` 用字段 selector + 浅比较订阅，无关 metadata 变化不再重渲染整行。
+- 新增全局动作、快捷键 `Mod+Shift+H` 与 Command Center 条目，一键在「主机与项目」和 Paseo 默认侧栏之间切换，不占用视图工具栏空间。
+- 新增 `@getpaseo/protocol` 与 `ws` 运行时依赖，安装时以 `npm ci --omit=dev` 准备 IPC 传输。

@@ -724,3 +724,47 @@ export function resolveWorkspaceStatusDisplay(input: {
 
 /** Design-pixel width a workspace title keeps no matter how many badges share its row. */
 export const WORKSPACE_TITLE_MIN_WIDTH = 72;
+
+/** How many agents an archive or project-removal confirmation would stop. */
+export interface ActiveAgentSummary {
+  /** Agents whose own status is `running`. */
+  readonly running: number;
+  /** Workspaces waiting on background work with no running agent of their own. */
+  readonly waiting: number;
+  readonly total: number;
+}
+
+/**
+ * Counts the agents a destructive confirmation would stop.
+ *
+ * Agent snapshots expose `running` but not `waiting`; a workspace's native
+ * `waiting` indicator is what proves at least one of its agents is waiting on
+ * background work. Running agents are counted directly, then a waiting
+ * workspace is counted once only when it has no running agent, so the same
+ * agent is never counted twice.
+ */
+export function summarizeActiveAgents(input: {
+  runningWorkspaceKeys: Iterable<string>;
+  waitingWorkspaceKeys: Iterable<string>;
+  scopeWorkspaceKeys: ReadonlySet<string>;
+}): ActiveAgentSummary {
+  const runningWorkspaces = new Set<string>();
+  let running = 0;
+  for (const key of input.runningWorkspaceKeys) {
+    if (!input.scopeWorkspaceKeys.has(key)) continue;
+    running += 1;
+    runningWorkspaces.add(key);
+  }
+  let waiting = 0;
+  for (const key of input.waitingWorkspaceKeys) {
+    if (!input.scopeWorkspaceKeys.has(key) || runningWorkspaces.has(key)) continue;
+    waiting += 1;
+  }
+  return { running, waiting, total: running + waiting };
+}
+
+/** The warning line shown in a destructive confirmation, or null when idle. */
+export function describeActiveAgents(summary: ActiveAgentSummary): string | null {
+  if (summary.total <= 0) return null;
+  return `将同时停止 ${summary.total} 个正在运行/等待中的代理。`;
+}

@@ -262,6 +262,20 @@ test("an empty listen address is a local daemon failure", async (t) => {
   await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => codeOf(error) === "RWS_LOCAL_DAEMON_UNAVAILABLE");
 });
 
+test("a non-loopback listen refuses before dialing or sending the credential", async (t) => {
+  // Paseo 0.21 rejects localCredential on a non-loopback address; opening the
+  // socket first would turn this into an opaque handshake refusal.
+  const { run, serverId } = setup(t, { pid: { listen: "192.168.1.20:6767", serverId: "srv_local" } });
+  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
+    assert.equal(codeOf(error), "RWS_LOCAL_DAEMON_UNAVAILABLE");
+    assert.match(error.message, /192\.168\.1\.20:6767/);
+    assert.match(error.message, /环回|IPC/);
+    assert.equal(shouldFailoverToNextCandidate(error, true), true, "another executor may still route to the target");
+    return true;
+  });
+  assert.equal(FakeDaemonSocket.instance, null, "no socket is opened against a non-loopback daemon");
+});
+
 test("a rejected local handshake is a local daemon failure", async (t) => {
   const { run, serverId } = setup(t);
   scriptDaemon({ serverId, hello: () => ({ type: "hello.rejected", reason: "bad_credential" }) });

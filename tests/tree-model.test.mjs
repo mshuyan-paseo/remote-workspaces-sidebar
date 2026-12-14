@@ -26,6 +26,7 @@ import {
   parseRgbChannels,
   parseSearchTerms,
   resolveWorkspaceStatusDisplay,
+  summarizeActiveAgents,
   STATUS_GROUP_ORDER,
   withColorAlpha,
 } from "../client/tree-model.ts";
@@ -859,4 +860,34 @@ test("encodeProjectGroupMeta always carries the workspace's native indicator", (
   assert.equal(decodeProjectGroupMeta(encodeProjectGroupMeta(ws)).indicator, "waiting");
   ws.indicator = "done";
   assert.equal(decodeProjectGroupMeta(encodeProjectGroupMeta(ws)).indicator, "done");
+});
+
+test("summarizeActiveAgents counts running agents and waiting workspaces without double counting", () => {
+  const scope = new Set(["ws-r", "ws-w", "ws-idle"]);
+  const summary = summarizeActiveAgents({
+    runningWorkspaceKeys: ["ws-r", "ws-r", "ws-outside"],
+    waitingWorkspaceKeys: ["ws-w", "ws-r", "ws-outside"],
+    scopeWorkspaceKeys: scope,
+  });
+  assert.deepEqual(summary, { running: 2, waiting: 1, total: 3 });
+
+  // A waiting workspace that still has a running agent is already covered by it.
+  assert.deepEqual(
+    summarizeActiveAgents({
+      runningWorkspaceKeys: ["ws-w"],
+      waitingWorkspaceKeys: ["ws-w"],
+      scopeWorkspaceKeys: scope,
+    }),
+    { running: 1, waiting: 0, total: 1 },
+  );
+
+  // Nothing active in scope: no warning line is shown.
+  assert.deepEqual(
+    summarizeActiveAgents({
+      runningWorkspaceKeys: ["ws-outside"],
+      waitingWorkspaceKeys: [],
+      scopeWorkspaceKeys: scope,
+    }),
+    { running: 0, waiting: 0, total: 0 },
+  );
 });

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { isLocalHostTarget, parseHostTarget } from "@getpaseo/protocol/host-target";
+import { WebSocket as NodeWebSocket } from "ws";
 import {
   RemovalError,
   type RemovalErrorCode,
@@ -52,6 +54,24 @@ export function parseLocalCredential(raw: string): string | null {
 }
 
 /**
+ * How this plugin reaches the executor host's own daemon.
+ *
+ * Paseo 0.21 (#12823) accepts `localCredential` only on a direct loopback
+ * connection or a local IPC channel (Unix socket / Windows named pipe). A
+ * daemon bound to a LAN or Tailscale address is reachable over TCP but its
+ * local credential is rejected there, so `local` records whether Paseo would
+ * accept this connection's credential at all.
+ */
+export interface DaemonEndpoint {
+  /** WebSocket URL handed to the socket constructor. */
+  readonly url: string;
+  /** Unix socket path or Windows named pipe; when set the socket dials IPC. */
+  readonly socketPath?: string;
+  /** True only when the bytes never leave this machine (loopback or IPC). */
+  readonly local: boolean;
+}
+
+/**
  * Wildcard bind addresses accept loopback connections but are not themselves
  * valid connect targets on every platform, so they map to their loopback
  * counterpart exactly like Paseo's own `resolvePrimaryLoopbackTarget` does.
@@ -61,41 +81,59 @@ const WILDCARD_TO_LOOPBACK_HOST: ReadonlyMap<string, string> = new Map([
   ["[::]", "[::1]"],
 ]);
 
-/** Converts Paseo's `listen` string into a WebSocket URL for the local daemon. */
-export function resolveListenWsUrl(listen: string): string {
+/**
+ * Converts Paseo's `paseo.pid` `listen` value into a concrete dial target.
+ *
+ * The address grammar (host:port, `tcp://`, `ws(s)://`, `unix://`, `pipe://`,
+ * `\\.\pipe\…`) is parsed by Paseo's own `parseHostTarget`, so this plugin
+ * never guesses about a form Paseo accepts. Wildcard binds are rewritten to
+ * loopback before the locality check, because that is how Paseo's own client
+ * reaches a daemon that listens on every interface.
+ */
+export function resolveDaemonEndpoint(listen: string): DaemonEndpoint {
   const trimmed = listen.trim();
   if (!trimmed) {
     throw new Error("本机 Paseo daemon 监听地址为空");
   }
-  if (
-    trimmed.startsWith("unix://") ||
-    trimmed.startsWith("pipe://") ||
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("\\\\.\\pipe\\")
-  ) {
-    throw new Error("当前主机使用本地管道或 Unix Socket 监听，暂不支持通过该通道移除项目");
+
+  const target = parseHostTarget(trimmed);
+  if (target.kind !== "socket") {
+    throw new Error(`不支持的 daemon 监听目标：${target.description}`);
+  }
+  if (target.socketPath) {
+    return { url: target.url, socketPath: target.socketPath, local: true };
   }
 
-  let candidate = trimmed;
-  if (candidate.startsWith("tcp://")) {
-    candidate = `ws://${candidate.slice("tcp://".length)}`;
-  } else if (!candidate.startsWith("ws://") && !candidate.startsWith("wss://")) {
-    candidate = `ws://${candidate}`;
-  }
-
-  const parsed = new URL(candidate);
-  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
-    throw new Error(`不支持的 daemon 监听协议：${parsed.protocol}`);
-  }
+  const parsed = new URL(target.url);
   // `URL.hostname` is lower-cased and keeps IPv6 brackets, so `[::]` matches as-is.
   const loopbackHost = WILDCARD_TO_LOOPBACK_HOST.get(parsed.hostname);
   if (loopbackHost) {
     parsed.hostname = loopbackHost;
   }
-  if (!parsed.pathname || parsed.pathname === "/") {
-    parsed.pathname = "/ws";
+  const url = parsed.toString();
+  return {
+    url,
+    local: isLocalHostTarget({ ...target, url }),
+  };
+}
+
+/**
+ * The reason a removal cannot run against a non-loopback daemon. Sending the
+ * local credential there would be rejected by Paseo, so failing early with the
+ * fix keeps the failure actionable instead of an opaque handshake refusal.
+ */
+export function describeNonLoopbackEndpoint(endpoint: DaemonEndpoint, projectId: string): string {
+  let host = endpoint.url;
+  try {
+    host = new URL(endpoint.url).host;
+  } catch {
+    // Keep the raw target when the URL is unusual.
   }
-  return parsed.toString();
+  return (
+    `本机 Paseo daemon 监听在非环回地址 ${host}，Paseo 0.21 起只接受环回或本地 IPC 连接上的本地凭证，` +
+    `该地址无法安全认证。请把 daemon 监听改为环回（如 127.0.0.1）或本地 pipe/socket，` +
+    `或在该主机执行 paseo project delete ${projectId}。`
+  );
 }
 
 /** Formats daemon/transport errors cleanly while redacting any sensitive tokens. */
@@ -140,6 +178,38 @@ async function readLocalCredential(paseoHome: string): Promise<string> {
   return token;
 }
 
+/** The subset of the WebSocket API shared by `globalThis.WebSocket` and `ws`. */
+interface DaemonSocket {
+  readonly readyState: number;
+  addEventListener(type: string, listener: (event: any) => void): void;
+  removeEventListener(type: string, listener: (event: any) => void): void;
+  send(data: string): void;
+  close(): void;
+}
+
+const SOCKET_CONNECTING = 0;
+const SOCKET_OPEN = 1;
+
+/**
+ * Dials the executor host's daemon.
+ *
+ * Plain TCP uses the runtime's built-in WebSocket; IPC needs the `ws` package,
+ * which is the same transport Paseo's own client uses for `unix://` and
+ * `pipe://` listen addresses. Only a local endpoint ever reaches this point:
+ * the caller refuses non-loopback addresses before reading the credential.
+ */
+function openDaemonSocket(endpoint: DaemonEndpoint): DaemonSocket {
+  if (endpoint.socketPath) {
+    return new NodeWebSocket(endpoint.url, undefined, {
+      socketPath: endpoint.socketPath,
+    }) as unknown as DaemonSocket;
+  }
+  if (typeof globalThis.WebSocket !== "function") {
+    throw new Error("当前插件运行时不支持 WebSocket");
+  }
+  return new globalThis.WebSocket(endpoint.url) as unknown as DaemonSocket;
+}
+
 function parseEnvelope(raw: unknown): EnvelopeMessage | null {
   if (typeof raw !== "string") return null;
   try {
@@ -167,7 +237,7 @@ function extractRemovedWorkspaceIds(payload: Record<string, unknown> | undefined
  * takes the code of the phase it ends, because a timeout before the request
  * is sent is recoverable while one after it leaves the outcome unknown.
  */
-function createMessageReader(ws: WebSocket, timeoutMs: number) {
+function createMessageReader(ws: DaemonSocket, timeoutMs: number) {
   const queue: EnvelopeMessage[] = [];
   const waiters: Array<{
     predicate: (msg: EnvelopeMessage) => boolean;
@@ -219,7 +289,7 @@ function createMessageReader(ws: WebSocket, timeoutMs: number) {
 
   const waitForOpen = () =>
     new Promise<void>((resolveOpen, rejectOpen) => {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws.readyState === SOCKET_OPEN) {
         resolveOpen();
         return;
       }
@@ -306,7 +376,7 @@ function createMessageReader(ws: WebSocket, timeoutMs: number) {
   return { waitForOpen, nextMatching };
 }
 
-function sendJson(ws: WebSocket, payload: unknown): void {
+function sendJson(ws: DaemonSocket, payload: unknown): void {
   ws.send(JSON.stringify(payload));
 }
 
@@ -358,22 +428,25 @@ export async function removeProjectOnHost({
 
   const home = paseoHome ? resolvePaseoHome({ PASEO_HOME: paseoHome }) : resolvePaseoHome();
   let token = "";
-  let ws: WebSocket | null = null;
+  let ws: DaemonSocket | null = null;
   let openedRouteId: string | null = null;
   let requestSent = false;
 
   try {
-    const [pidInfo, credToken] = await localDaemon(() =>
-      Promise.all([readDaemonPid(home), readLocalCredential(home)]),
-    );
-    token = credToken;
-    const wsUrl = await localDaemon(() => resolveListenWsUrl(pidInfo.listen));
-
-    if (typeof globalThis.WebSocket !== "function") {
-      throw new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "当前插件运行时不支持 WebSocket");
+    const pidInfo = await localDaemon(() => readDaemonPid(home));
+    const endpoint = await localDaemon(() => resolveDaemonEndpoint(pidInfo.listen));
+    // Paseo rejects a local credential on a non-loopback TCP connection, so
+    // stop here instead of opening a socket whose hello can only be refused.
+    if (!endpoint.local) {
+      throw new RemovalError(
+        "RWS_LOCAL_DAEMON_UNAVAILABLE",
+        describeNonLoopbackEndpoint(endpoint, targetProjectId),
+      );
     }
+    const credToken = await localDaemon(() => readLocalCredential(home));
+    token = credToken;
 
-    ws = await localDaemon(() => new globalThis.WebSocket(wsUrl));
+    ws = await localDaemon(() => openDaemonSocket(endpoint));
     const reader = createMessageReader(ws, timeoutMs);
     await reader.waitForOpen();
 
@@ -597,7 +670,7 @@ export async function removeProjectOnHost({
       `移除请求已发出但连接中断，结果未知：${stripRemovalCode(formatted)}`,
     );
   } finally {
-    if (ws && ws.readyState === WebSocket.OPEN && openedRouteId) {
+    if (ws && ws.readyState === SOCKET_OPEN && openedRouteId) {
       try {
         sendJson(ws, {
           type: "session",
@@ -607,7 +680,7 @@ export async function removeProjectOnHost({
         // Best-effort cleanup before socket close.
       }
     }
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    if (ws && (ws.readyState === SOCKET_OPEN || ws.readyState === SOCKET_CONNECTING)) {
       try {
         ws.close();
       } catch {

@@ -34,7 +34,22 @@ export default function contribute(client: PluginClientContext) {
       id: "host-tree",
       title: "主机与项目",
       description: "按主机分组展示项目与工作区，支持跨主机搜索、排序与快捷操作",
-      Component: (props) => <HostTreeSidebarView {...props} />,
+      Component: HostTreeSidebarView,
+    }),
+    // A global action/keybinding/Command Center row switches back to the default
+    // sidebar without taking any toolbar space inside the view.
+    client.addAction({
+      id: "toggle-host-tree",
+      title: "切换主机与项目侧边栏",
+      icon: "PanelLeft",
+      context: "global",
+      run: () => client.sidebarView.toggle("host-tree"),
+    }),
+    client.addKeybinding({ action: "toggle-host-tree", combo: "Mod+Shift+H" }),
+    client.addCommandCenterItem({
+      id: "toggle-host-tree",
+      action: "toggle-host-tree",
+      keywords: ["主机", "项目", "侧边栏", "sidebar", "host tree"],
     }),
     client.addSettingsScreen({
       id: "host-tree-settings",

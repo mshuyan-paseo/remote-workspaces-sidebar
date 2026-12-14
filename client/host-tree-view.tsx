@@ -1,4 +1,4 @@
-import type { PluginAgentSnapshot } from "@getpaseo/plugin";
+import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   type PluginHostSummary,
   type PluginSidebarViewProps,
@@ -59,6 +59,7 @@ import {
   assembleStatusSections,
   compareWorkspaceSnapshots,
   decodeProjectGroupMeta,
+  describeActiveAgents,
   hostEmptyProjectsLabel,
   hostStatusLabel,
   indicatorColor,
@@ -70,6 +71,7 @@ import {
   parseSearchTerms,
   partitionWorkspaceGroups,
   resolveWorkspaceStatusDisplay,
+  summarizeActiveAgents,
   workspaceDisplayTitle,
   workspaceGroupKeys,
 } from "./tree-model.ts";
@@ -268,6 +270,48 @@ function StatusBadge({
   );
 }
 
+/** Exactly the workspace fields a row renders; anything else must not re-render it. */
+interface WorkspaceRowSelection {
+  title: string;
+  indicator: WorkspaceIndicator;
+  indicatorLabel: string | null;
+  diffStat: { additions: number; deletions: number } | null;
+  branch: string | null;
+  pinnedAt: string | null;
+  background: boolean;
+  hostId: string;
+  projectDisplayName: string;
+}
+
+function selectWorkspaceRow(workspace: PluginWorkspaceSnapshot): WorkspaceRowSelection {
+  return {
+    title: workspaceDisplayTitle(workspace),
+    indicator: workspace.indicator,
+    indicatorLabel: workspace.indicatorLabel,
+    diffStat: workspace.diffStat,
+    branch: workspace.branch,
+    pinnedAt: workspace.pinnedAt,
+    background: workspace.background,
+    hostId: workspace.hostId,
+    projectDisplayName: workspace.projectDisplayName,
+  };
+}
+
+/** Shallow equality over a plain selection object (the SDK exports no public comparator). */
+function shallowEqualSelection(
+  left: WorkspaceRowSelection | null,
+  right: WorkspaceRowSelection | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left) as Array<keyof WorkspaceRowSelection>;
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  for (const key of leftKeys) {
+    if (!Object.is(left[key], right[key])) return false;
+  }
+  return true;
+}
+
 function WorkspaceRow({
   reference,
   active,
@@ -291,10 +335,10 @@ function WorkspaceRow({
 }) {
   const fs = useScaleSize();
   const menuTriggerRef = useRef<View>(null);
-  const workspace = useWorkspace(reference);
+  const workspace = useWorkspace(reference, selectWorkspaceRow, shallowEqualSelection);
   if (!workspace) return null;
 
-  const title = workspaceDisplayTitle(workspace);
+  const title = workspace.title;
   const visual = indicatorVisual(workspace.indicator, theme.colors);
   const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
     indicator: workspace.indicator,
@@ -921,9 +965,25 @@ function WorkspacePopoverMenu({
   const paseo = usePaseo();
   const toast = useToast();
   const workspace = useWorkspace(action.ref);
+  // Archiving stops the workspace's agents; the count comes from the live agent
+  // collection plus the workspace's own native waiting indicator. Agent refs do
+  // not carry their workspace, so the query groups by `workspace.key`.
+  const runningAgentGroups = useAgents({
+    where: (agent) => agent.status === "running" && agent.workspace.key === action.ref.key,
+    groupBy: (agent) => agent.workspace.key,
+  });
   const [busy, setBusy] = useState(false);
 
   if (!workspace) return null;
+
+  const activeAgents = summarizeActiveAgents({
+    runningWorkspaceKeys: runningAgentGroups.flatMap((group) =>
+      group.items.map(() => group.key),
+    ),
+    waitingWorkspaceKeys: workspace.indicator === "waiting" ? [action.ref.key] : [],
+    scopeWorkspaceKeys: new Set([action.ref.key]),
+  });
+  const activeAgentWarning = describeActiveAgents(activeAgents);
 
   const title = workspaceDisplayTitle(workspace);
   const pinned = Boolean(workspace.pinnedAt);
@@ -946,7 +1006,9 @@ function WorkspacePopoverMenu({
     action.kind === "rename"
       ? 128
       : action.kind === "archive"
-        ? 124
+        ? activeAgentWarning
+          ? 150
+          : 124
         : workspace.branch
           ? 186
           : 150;
@@ -1101,6 +1163,13 @@ function WorkspacePopoverMenu({
           <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
             归档后从侧边栏隐藏，不删除磁盘文件夹。
           </Text>
+          {activeAgentWarning && (
+            <Text
+              style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}
+            >
+              {activeAgentWarning}
+            </Text>
+          )}
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
             <AnchorCompactButton
               label="取消"
@@ -1164,12 +1233,44 @@ function ProjectPopoverMenu({
     };
   }, []);
 
+  // Removing a project archives every workspace under it, which stops that
+  // project's running/waiting agents. Count them from the same live collections
+  // the tree renders instead of trusting a stale workspace count.
+  const projectWorkspaces = useWorkspaces({
+    where: (workspace) => workspace.project.key === action.ref.key,
+  });
+  const projectWorkspaceKeys = useMemo(
+    () => new Set(projectWorkspaces.map((workspace) => workspace.key)),
+    [projectWorkspaces],
+  );
+  const projectRunningAgents = useAgents({
+    where: (agent) =>
+      agent.status === "running" && projectWorkspaceKeys.has(agent.workspace.key),
+    groupBy: (agent) => agent.workspace.key,
+  });
+  const projectWaitingWorkspaces = useWorkspaces({
+    where: (workspace) =>
+      workspace.project.key === action.ref.key && workspace.indicator === "waiting",
+  });
+
   if (!project) return null;
+
+  const activeAgentWarning = describeActiveAgents(
+    summarizeActiveAgents({
+      runningWorkspaceKeys: projectRunningAgents.flatMap((group) =>
+        group.items.map(() => group.key),
+      ),
+      waitingWorkspaceKeys: projectWaitingWorkspaces.map((workspace) => workspace.key),
+      scopeWorkspaceKeys: projectWorkspaceKeys,
+    }),
+  );
 
   const width = action.kind === "remove" ? 244 : 184;
   // Error state needs room for a multi-line Chinese diagnostic plus the CLI copy row.
   const estimatedHeight =
-    action.kind === "remove" ? (action.errorMessage ? 268 : 140) : 84;
+    action.kind === "remove"
+      ? (action.errorMessage ? 268 : 140) + (activeAgentWarning ? 24 : 0)
+      : 84;
   const cliDeleteCommand = `paseo project delete ${action.ref.id}`;
 
   const handleCopyPath = async () => {
@@ -1303,6 +1404,13 @@ function ProjectPopoverMenu({
               ? ` 其下 ${action.workspaceCount} 个工作区将被归档。`
               : ""}
           </Text>
+          {activeAgentWarning && (
+            <Text
+              style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}
+            >
+              {activeAgentWarning}
+            </Text>
+          )}
           {Boolean(action.errorMessage) && (
             <View style={{ gap: 4 }}>
               <Text
@@ -1406,9 +1514,6 @@ export function HostTreeSidebarView({
   if (!readinessRef.current) {
     readinessRef.current = createProjectListReadiness({
       probe: async (serverId) => {
-        // Older apps may not supply getPaseoClient; without it nothing is
-        // confirmed and pruning stays conservative (the probe rejects).
-        if (typeof getPaseoClient !== "function") throw new Error("getPaseoClient unavailable");
         const result = await getPaseoClient(serverId).projects.list();
         return result.projects.length;
       },
@@ -1436,18 +1541,13 @@ export function HostTreeSidebarView({
     return map;
   }, [hosts]);
 
-  // Feature-guard useAgents defensively; 0.20.3 hosts expose it, but the guard costs nothing.
-  const useAgentsHook = typeof useAgents === "function" ? useAgents : undefined;
-
   // Only workspace membership is needed so background workspaces with unarchived
   // agents stay visible even when `showBackgroundWorkspaces` is off. Grouping by
   // `a.workspace.key` avoids re-projecting on agent status/title updates.
-  const agentWorkspaceGroups = useAgentsHook
-    ? useAgentsHook({
-        where: () => true,
-        groupBy: (a: PluginAgentSnapshot) => a.workspace.key,
-      })
-    : [];
+  const agentWorkspaceGroups = useAgents({
+    where: () => true,
+    groupBy: (a: PluginAgentSnapshot) => a.workspace.key,
+  });
   const workspacesWithAgents = useMemo(
     () => new Set(agentWorkspaceGroups.map((group) => group.key)),
     [agentWorkspaceGroups],
@@ -1459,6 +1559,11 @@ export function HostTreeSidebarView({
     where: (project) =>
       matchesProjectQuery(project, hostLabelMap.get(project.hostId) ?? project.hostId, searchTerms),
   });
+  // Render stays pure: observing readiness mutates the probe registry and may
+  // confirm an empty host, so it runs after commit instead of during render.
+  useEffect(() => {
+    readiness.observe(hosts, allProjectRefs);
+  }, [readiness, hosts, allProjectRefs]);
   // One workspace subscription feeds every view. Each workspace joins the
   // groups it belongs to (project, pinned, status, active counts) in a single
   // pass, so the store is filtered and sorted once per change rather than five
@@ -1522,7 +1627,6 @@ export function HostTreeSidebarView({
   // from the unfiltered project list so a running search does not make hidden
   // projects look removed. A host whose store is empty is probed once per
   // online session; an authoritative empty answer also makes it ready.
-  readiness.observe(hosts, allProjectRefs);
   pruneScopeRef.current = buildCollapseKeyScope({
     hosts,
     projects: allProjectRefs,
