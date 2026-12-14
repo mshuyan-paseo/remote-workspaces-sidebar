@@ -49,10 +49,10 @@ const fontSizes = (base: number) => ({
   code: base - 1,
 });
 
-function makeProject(id: string, displayName: string) {
+function makeProject(id: string, displayName: string, hostId = "h1") {
   return {
-    ref: { kind: "project", key: `["h1","${id}"]`, hostId: "h1", id },
-    hostId: "h1",
+    ref: { kind: "project", key: `["${hostId}","${id}"]`, hostId, id },
+    hostId,
     displayName,
     rootPath: `/work/${id}`,
     kind: "git",
@@ -60,10 +60,10 @@ function makeProject(id: string, displayName: string) {
   };
 }
 
-function makeWorkspace(project: any, id: string, indicator: string) {
+function makeWorkspace(project: any, id: string, indicator: string, hostId = "h1") {
   return {
-    ref: { kind: "workspace", key: `["h1","${id}"]`, hostId: "h1", id },
-    hostId: "h1",
+    ref: { kind: "workspace", key: `["${hostId}","${id}"]`, hostId, id },
+    hostId,
     project: project.ref,
     pinnedAt: null,
     labels: [],
@@ -89,6 +89,35 @@ function makeWorkspace(project: any, id: string, indicator: string) {
     archivingAt: null,
     diffStat: null,
     metadata: {},
+  };
+}
+
+function makeAgent(workspace: any, id: string, extra: Record<string, unknown> = {}) {
+  return {
+    ref: { kind: "agent", key: `["${workspace.hostId}","${id}"]`, hostId: workspace.hostId, id },
+    hostId: workspace.hostId,
+    workspace: workspace.ref,
+    parentAgent: null,
+    id,
+    workspaceId: workspace.id,
+    provider: "default",
+    status: "running",
+    backgroundWork: { count: 0 },
+    background: false,
+    createdAt: "2026-12-01T00:00:00Z",
+    updatedAt: "2026-12-01T00:00:00Z",
+    lastActivityAt: "2026-12-01T00:00:00Z",
+    title: null,
+    cwd: "/",
+    model: null,
+    currentModeId: null,
+    thinkingOptionId: null,
+    requiresAttention: false,
+    attentionReason: null,
+    parentAgentId: null,
+    labels: {},
+    metadata: {},
+    ...extra,
   };
 }
 
@@ -262,4 +291,89 @@ test("ui-structure: empty directory renders the empty state without crashing", a
   assertCleanStructure(renderer.toJSON());
   assert.ok(textNodes(renderer, "暂无连接的主机或项目").length >= 1);
   await unmountStructure(renderer);
+});
+
+test("ui-structure: a cross-host running child never overrides the parent's native waiting indicator", async () => {
+  resetHarness();
+  const parentProject = makeProject("p1", "演示项目");
+  const childProject = makeProject("p2", "远端项目", "h2");
+  const parentWorkspace = makeWorkspace(parentProject, "父工作区", "waiting");
+  const childWorkspace = makeWorkspace(childProject, "子工作区", "running", "h2");
+  harness.hosts = [
+    { serverId: "h1", label: "主机一", status: "online" },
+    { serverId: "h2", label: "主机二", status: "online" },
+  ];
+  harness.clientState.projects = [parentProject, childProject];
+  harness.clientState.workspaces = [parentWorkspace, childWorkspace];
+  // A running remote child that still carries the legacy cross-host lineage labels.
+  harness.clientState.agents = [
+    makeAgent(parentWorkspace, "agent-parent", { status: "idle" }),
+    makeAgent(childWorkspace, "agent-child", {
+      status: "running",
+      parentAgentId: "agent-parent",
+      labels: {
+        "paseo.parent-agent-id": "agent-parent",
+        "paseo.parent-server-id": "h1",
+      },
+    }),
+  ];
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  assertCleanStructure(renderer.toJSON());
+
+  // Both the parent project header and the parent row show the static Clock;
+  // the remote running child contributes the only two spinners (its header and row).
+  const clocks = renderer.root.findAll(
+    (node) => String(node.type) === "Icon" && node.props.name === "Clock",
+  );
+  assert.equal(clocks.length, 2, "the parent project header and row both keep the static Clock glyph");
+  const spinners = renderer.root.findAllByType("ActivityIndicator" as any);
+  assert.equal(spinners.length, 2, "only the running remote child still spins");
+
+  assert.ok(textNodes(renderer, "等待中").length >= 1, "the parent keeps its 等待中 badge");
+  for (const legacyLabel of ["跨主机运行中", "跨主机待确认"]) {
+    assert.equal(
+      textNodes(renderer, legacyLabel).length,
+      0,
+      `${legacyLabel} must never be rendered again`,
+    );
+  }
+  for (const badgeLabel of ["子任务", "协作"]) {
+    assert.equal(
+      textNodes(renderer, badgeLabel).length,
+      0,
+      `no ${badgeLabel} badge may appear anywhere in the tree`,
+    );
+  }
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: a background workspace with an unarchived agent stays visible when the switch is off", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const backgroundWorkspace = {
+    ...makeWorkspace(project, "后台工作区", "done"),
+    background: true,
+  };
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [backgroundWorkspace];
+  harness.clientState.agents = [makeAgent(backgroundWorkspace, "agent-bg")];
+  readySettings({ showBackgroundWorkspaces: false });
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  assertCleanStructure(renderer.toJSON());
+  assert.ok(
+    textNodes(renderer, "后台工作区").length >= 1,
+    "groupBy(a.workspace.key) keeps the background workspace visible with an unarchived agent",
+  );
+  await unmountStructure(renderer);
+
+  // Control: the same workspace disappears once its last agent is gone, proving
+  // visibility comes from the agent membership query, not from the background flag.
+  harness.clientState.agents = [];
+  const withoutAgents = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  assertCleanStructure(withoutAgents.toJSON());
+  assert.equal(textNodes(withoutAgents, "后台工作区").length, 0);
+  await unmountStructure(withoutAgents);
 });

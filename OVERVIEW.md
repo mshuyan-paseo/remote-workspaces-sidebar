@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.20.3`；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.20.3`。
+- 最低 Paseo 版本：`>=0.21.2`；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.21.3`。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
@@ -14,9 +14,10 @@ Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个�
 | 顶部置顶区 | 固定在列表最上方展示已置顶的工作区，并汇总活跃数量与状态 |
 | 搜索与排序 | 跨主机搜索主机名、项目名、工作区名与分支名；按最近 / 名称排序并可切换方向；「运行优先」把非完成状态排在前面 |
 | 工作区行 | 状态图标、分支、增删行数、主机名；长按或点击「···」打开贴边菜单：置顶 / 取消置顶、重命名、复制路径、复制分支名、归档 |
-| 跨主机协作 | 根据 agent 的血缘元数据推导「协作 N」（跨主机子会话）与「子任务 N」（运行中的跨主机子任务）徽标，点击可跳转到对应会话；离线主机的过期快照不会把祖先工作区锁定为「运行中」 |
 | 项目菜单 | 复制项目根路径、移除项目（见下文） |
 | 设置页 | 「主机与项目侧边栏」：是否显示后台工作区、文字大小（小 / 标准 / 大 / 特大 / 超大，仅保存在本设备） |
+
+工作区的等待状态（「等待中」）与跨主机子任务造成的等待，直接依托 Paseo 原生 `waiting` 指示器与 `waitingOn` 等待计数呈现，插件不再自行推导或覆写状态。
 
 后台工作区默认隐藏，但只要其下存在未归档的活跃会话仍会强制显示。偏好（视图模式、排序、折叠状态、文字大小）通过 `defineSettings` 以 `device` 作用域保存。
 
@@ -27,7 +28,7 @@ index.client.tsx                注册侧边栏、设置页、移除执行器；
 client/host-tree-view.tsx       侧边栏视图与贴边菜单（React Native 跨端组件）
 client/anchor-menu.tsx          基于锚点矩形定位的弹出菜单
 client/anchor-position.ts       菜单定位计算
-client/tree-model.ts            分组、搜索、排序、跨主机关系推导（纯函数）
+client/tree-model.ts            分组、搜索、排序与状态聚合（纯函数）
 client/text-scale.ts            文字缩放上下文
 client/settings-screen.tsx      设置页
 client/project-removal.ts       移除项目的候选执行器选择、故障转移与重试（纯函数）
@@ -117,3 +118,10 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 - 0 项目的在线主机不再永久滞留失效折叠键：侧边栏对每台在线且项目列表为空的主机，在每个“空列表段落”发起一次 `getPaseoClient(serverId).projects.list()` 只读探测，权威应答为空即视为“项目列表已加载”，其已删除项目的折叠键在确认后的下一次偏好保存时被清理。只有发起探测时段落仍是当前段落，应答才会确认（段落中途项目列表变非空再变空会重新探测，旧应答作废）；探测失败、宿主未提供该 API 或主机离线时保守保留，不裁剪；每个段落至多探测一次，失败不重试。
 - 重连窗口搁浅的偏好变更自动补存：设备设置在保存往返期间短暂不可用导致排队变更搁浅时，设置恢复 ready 后控制器立即恢复保存，不再等到下一次用户操作；补存仍遵守既有的冲突重放 / 回滚契约。
 - “确定失效”的保留项目折叠键（归属主机已移除、或无法归属任何已知主机）设有全局上限（200 个），超限按最旧优先淘汰，覆盖频繁增删主机时已移除主机键的累积；仍登记主机（离线 / 加载中）的键永不因上限淘汰，仍存在的项目键永不淘汰；主机目录未应答时不淘汰任何键。
+
+## v0.9.0 变化
+
+- 状态完全信任 Paseo 原生工作区指示器：删除整套跨主机血缘推导引擎（状态覆写、「跨主机运行中 / 跨主机待确认」与「协作 N」「子任务 N」徽标及其跳转菜单项）。等待状态与跨主机子任务等待由 Paseo `>=0.21.2` 原生 `waiting` 指示器与 `waitingOn` 等待计数承载，不再被客户端推导掩盖。
+- 全主机 `useAgents` 订阅精简为仅按 `a.workspace.key` 维护后台工作区归属，零 JSON 序列化，不随 agent 状态或标题更新重投影；「显示后台工作区关闭时，含未归档活跃会话的后台工作区仍强制显示」契约保持不变。
+- `compareWorkspaceSnapshots`、`encodeProjectGroupMeta`、`workspaceGroupKeys` 去掉额外的指示器解析参数，`assembleHostTree` 去掉跨主机协作 / 父会话活动参数，项目与主机状态直接由原生指示器聚合。
+- 最低 Paseo 版本提高到 `>=0.21.2`，SDK 升级到 `0.21.3`。

@@ -3,24 +3,18 @@ import test from "node:test";
 import { createCollectionQuery } from "../node_modules/@getpaseo/plugin/dist/client/query.js";
 import { defaultHostTreePreferences } from "../shared/preferences.ts";
 import {
-  MAX_TITLE_ROW_BADGES,
   WORKSPACE_TITLE_MIN_WIDTH,
   assembleHostTree,
   compareIndicatorSeverity,
   compareWorkspaceSnapshots,
-  decodeProjectGroupMeta,
-  deriveCrossHostRelationshipsFromAgents,
   encodeProjectGroupMeta,
   hostEmptyProjectsLabel,
   hostStatusLabel,
-  indicatorHostIds,
   isHostOnline,
   isVisibleWorkspace,
   matchesWorkspaceQuery,
-  mergeWorkspaceIndicator,
   partitionWorkspaceGroups,
   unknownHostSummary,
-  workspaceBadgePlan,
   workspaceGroupKeys,
 } from "../client/tree-model.ts";
 
@@ -67,34 +61,6 @@ function makeWorkspace(hostId, project, id, opts = {}) {
   };
 }
 
-function makeAgent(hostId, id, workspace, opts = {}) {
-  return {
-    ref: { kind: "agent", key: `${hostId}:agent:${id}`, hostId, id },
-    hostId,
-    workspace: workspace.ref,
-    parentAgent: null,
-    id,
-    workspaceId: workspace.id,
-    provider: "default",
-    status: opts.status ?? "running",
-    backgroundWork: { count: 0 },
-    background: false,
-    createdAt: "2026-12-01T00:00:00Z",
-    updatedAt: "2026-12-01T00:00:00Z",
-    lastActivityAt: "2026-12-01T00:00:00Z",
-    title: null,
-    cwd: "/",
-    model: null,
-    currentModeId: null,
-    thinkingOptionId: null,
-    requiresAttention: false,
-    attentionReason: null,
-    parentAgentId: opts.parentAgentId ?? null,
-    labels: opts.labels ?? {},
-    metadata: {},
-  };
-}
-
 const HOST_A = { serverId: "srv_a", label: "A", status: "online" };
 const HOST_B = { serverId: "srv_b", label: "B", status: "online" };
 
@@ -118,33 +84,33 @@ const fixtures = [
 ];
 
 /** The five projections the view used to subscribe to, kept as the reference. */
-function legacyViews(workspaces, prefs, resolveIndicator, terms) {
+function legacyViews(workspaces, prefs, terms) {
   const label = () => "label";
   const visible = (ws) => isVisibleWorkspace(ws, prefs) && matchesWorkspaceQuery(ws, label(), terms);
-  const order = (a, b) => compareWorkspaceSnapshots(a, b, prefs, resolveIndicator);
-  const severity = (a, b) => compareIndicatorSeverity(resolveIndicator(a), resolveIndicator(b));
+  const order = (a, b) => compareWorkspaceSnapshots(a, b, prefs);
+  const severity = (a, b) => compareIndicatorSeverity(a.indicator, b.indicator);
   const query = () => createCollectionQuery();
   return {
     pinnedRefs: query()(workspaces, { where: (ws) => visible(ws) && Boolean(ws.pinnedAt), orderBy: order }),
     workspaceGroups: query()(workspaces, {
       where: visible,
       orderBy: order,
-      groupBy: (ws) => ({ key: ws.project.key, title: encodeProjectGroupMeta(ws, resolveIndicator(ws)) }),
+      groupBy: (ws) => ({ key: ws.project.key, title: encodeProjectGroupMeta(ws) }),
     }),
     statusGroups: query()(workspaces, {
       where: (ws) => visible(ws) && !ws.pinnedAt,
       orderBy: order,
-      groupBy: (ws) => ({ key: resolveIndicator(ws), title: resolveIndicator(ws) }),
+      groupBy: (ws) => ({ key: ws.indicator, title: ws.indicator }),
     }),
     projectIndicatorGroups: query()(workspaces, {
-      where: (ws) => visible(ws) && resolveIndicator(ws) !== "done",
+      where: (ws) => visible(ws) && ws.indicator !== "done",
       orderBy: severity,
-      groupBy: (ws) => ({ key: ws.project.key, title: resolveIndicator(ws) }),
+      groupBy: (ws) => ({ key: ws.project.key, title: ws.indicator }),
     }),
     activePinnedGroups: query()(workspaces, {
-      where: (ws) => visible(ws) && Boolean(ws.pinnedAt) && resolveIndicator(ws) !== "done",
+      where: (ws) => visible(ws) && Boolean(ws.pinnedAt) && ws.indicator !== "done",
       orderBy: severity,
-      groupBy: (ws) => ({ key: "pinned", title: resolveIndicator(ws) }),
+      groupBy: (ws) => ({ key: "pinned", title: ws.indicator }),
     }),
   };
 }
@@ -160,13 +126,12 @@ function indicatorSummary(groups) {
 
 test("the merged single projection yields the same five views as the former five queries", () => {
   const prefs = defaultHostTreePreferences();
-  const resolveIndicator = (ws) => ws.indicator;
-  const legacy = legacyViews(fixtures, prefs, resolveIndicator, []);
+  const legacy = legacyViews(fixtures, prefs, []);
 
   const merged = createCollectionQuery()(fixtures, {
     where: (ws) => isVisibleWorkspace(ws, prefs) && matchesWorkspaceQuery(ws, "label", []),
-    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs, resolveIndicator),
-    groupBy: (ws) => workspaceGroupKeys(ws, resolveIndicator(ws)),
+    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
+    groupBy: (ws) => workspaceGroupKeys(ws),
   });
   const views = partitionWorkspaceGroups(merged);
 
@@ -185,13 +150,12 @@ test("the merged single projection yields the same five views as the former five
 
 test("the merged projection keeps its results when the search changes", () => {
   const prefs = defaultHostTreePreferences();
-  const resolveIndicator = (ws) => ws.indicator;
   for (const terms of [["w1"], ["srv_b"], ["nothing-matches"], ["w"]]) {
-    const legacy = legacyViews(fixtures, prefs, resolveIndicator, terms);
+    const legacy = legacyViews(fixtures, prefs, terms);
     const merged = createCollectionQuery()(fixtures, {
       where: (ws) => isVisibleWorkspace(ws, prefs) && matchesWorkspaceQuery(ws, "label", terms),
-      orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs, resolveIndicator),
-      groupBy: (ws) => workspaceGroupKeys(ws, resolveIndicator(ws)),
+      orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
+      groupBy: (ws) => workspaceGroupKeys(ws),
     });
     const views = partitionWorkspaceGroups(merged);
     assert.deepEqual(views.pinnedRefs, legacy.pinnedRefs, terms.join(" "));
@@ -205,34 +169,32 @@ test("the merged projection keeps its results when the search changes", () => {
   }
 });
 
-test("a cross-host activated workspace counts as active in the merged projection", () => {
+test("an active pinned workspace feeds the merged projection with its native indicator", () => {
   const prefs = defaultHostTreePreferences();
-  const plain = makeWorkspace("srv_a", projectA1, "w9", { indicator: "done", pinnedAt: "2026-12-01T00:00:00Z" });
-  const resolveIndicator = (ws) => mergeWorkspaceIndicator(ws.indicator, ws.id === "w9" ? "running" : null);
-  const merged = createCollectionQuery()([plain], {
+  const active = makeWorkspace("srv_a", projectA1, "w9", { indicator: "running", pinnedAt: "2026-12-01T00:00:00Z" });
+  const merged = createCollectionQuery()([active], {
     where: () => true,
-    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs, resolveIndicator),
-    groupBy: (ws) => workspaceGroupKeys(ws, resolveIndicator(ws)),
+    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
+    groupBy: (ws) => workspaceGroupKeys(ws),
   });
   const views = partitionWorkspaceGroups(merged);
   assert.equal(views.activePinnedCount, 1);
   assert.equal(views.pinnedIndicator, "running");
   assert.deepEqual(views.projectIndicatorGroups, [
-    { key: plain.project.key, title: "running", color: null, items: [plain.ref] },
+    { key: active.project.key, title: "running", color: null, items: [active.ref] },
   ]);
   assert.deepEqual(views.statusGroups, [], "pinned workspaces never join a status group");
 });
 
 test("the host tree built from merged groups matches the one built from legacy groups", () => {
   const prefs = defaultHostTreePreferences();
-  const resolveIndicator = (ws) => ws.indicator;
-  const legacy = legacyViews(fixtures, prefs, resolveIndicator, []);
+  const legacy = legacyViews(fixtures, prefs, []);
   const projects = [projectA1, projectA2, projectB1];
   const allProjectRefs = createCollectionQuery()(projects, { orderBy: "displayName" });
   const merged = createCollectionQuery()(fixtures, {
     where: (ws) => isVisibleWorkspace(ws, prefs),
-    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs, resolveIndicator),
-    groupBy: (ws) => workspaceGroupKeys(ws, resolveIndicator(ws)),
+    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, prefs),
+    groupBy: (ws) => workspaceGroupKeys(ws),
   });
   const views = partitionWorkspaceGroups(merged);
   const input = {
@@ -281,73 +243,10 @@ test("host titles distinguish online, reconnecting, offline and unknown hosts", 
   assert.equal(isHostOnline({ status: "online" }), true);
 });
 
-test("indicatorHostIds trusts online and reconnecting hosts only, and nothing before the directory loads", () => {
-  const hosts = [HOST_A, { ...HOST_B, status: "connecting" }, { serverId: "srv_c", label: "C", status: "offline" }, { serverId: "srv_d", label: "D", status: "error" }];
-  assert.deepEqual([...indicatorHostIds(hosts)].sort(), ["srv_a", "srv_b"]);
-  assert.equal(indicatorHostIds([]), undefined, "no filtering until the directory has loaded");
-});
-
-test("a host that is reconnecting keeps the indicator of its last snapshot", () => {
-  const parentWs = makeWorkspace("srv_a", projectA1, "parent", { indicator: "done" });
-  const childWs = makeWorkspace("srv_b", projectB1, "child");
-  const parent = makeAgent("srv_a", "agent-parent", parentWs, { status: "idle" });
-  const child = makeAgent("srv_b", "agent-child", childWs, { status: "running", parentAgentId: "agent-parent", labels: { "paseo.parent-server-id": "srv_a" } });
-  const agents = [parent, child];
-
-  const online = deriveCrossHostRelationshipsFromAgents(agents, indicatorHostIds([HOST_A, HOST_B]));
-  assert.equal(online.parentActivityByWorkspace.get(parentWs.ref.key)?.indicator, "running");
-
-  // B drops and reconnects: its last snapshot still feeds the ancestor, so
-  // the row does not flip between "running" and "done" while it is away.
-  const connecting = deriveCrossHostRelationshipsFromAgents(
-    agents,
-    indicatorHostIds([HOST_A, { ...HOST_B, status: "connecting" }]),
-  );
-  assert.equal(connecting.parentActivityByWorkspace.get(parentWs.ref.key)?.indicator, "running");
-
-  const offline = deriveCrossHostRelationshipsFromAgents(
-    agents,
-    indicatorHostIds([HOST_A, { ...HOST_B, status: "offline" }]),
-  );
-  assert.equal(offline.parentActivityByWorkspace.has(parentWs.ref.key), false);
-});
-
 // ---------------------------------------------------------------------------
 // Badge layout on narrow sidebars
 // ---------------------------------------------------------------------------
 
 test("a workspace title always keeps a minimum width", () => {
   assert.ok(WORKSPACE_TITLE_MIN_WIDTH >= 60, "enough for about five CJK characters at 12px");
-});
-
-test("up to two badges share the title row", () => {
-  assert.equal(MAX_TITLE_ROW_BADGES, 2);
-  assert.deepEqual(workspaceBadgePlan({ statusBadge: true, background: true, collab: false, parent: false }), {
-    titleRow: ["status", "background"],
-    metaRow: [],
-  });
-  assert.deepEqual(workspaceBadgePlan({ statusBadge: false, background: false, collab: true, parent: true }), {
-    titleRow: ["collab", "parent"],
-    metaRow: [],
-  });
-  assert.deepEqual(workspaceBadgePlan({ statusBadge: true, background: false, collab: true, parent: false }), {
-    titleRow: ["status", "collab"],
-    metaRow: [],
-  });
-});
-
-test("activity badges move to the meta line once the title row is full", () => {
-  assert.deepEqual(workspaceBadgePlan({ statusBadge: true, background: true, collab: true, parent: true }), {
-    titleRow: ["status", "background"],
-    metaRow: ["collab", "parent"],
-  });
-  assert.deepEqual(workspaceBadgePlan({ statusBadge: true, background: false, collab: true, parent: true }), {
-    titleRow: ["status", "collab"],
-    metaRow: ["parent"],
-  });
-  // The status badge is never demoted; the title always keeps its two slots.
-  assert.deepEqual(workspaceBadgePlan({ statusBadge: true, background: false, collab: false, parent: true }), {
-    titleRow: ["status", "parent"],
-    metaRow: [],
-  });
 });
