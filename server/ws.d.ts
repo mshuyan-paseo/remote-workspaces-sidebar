@@ -10,6 +10,9 @@
 declare module "ws" {
   export interface WebSocketOptions {
     socketPath?: string;
+    /** Upstream 21b2705 IPC dial shape: net.connect to a Unix socket / named pipe. */
+    createConnection?: () => import("node:net").Socket;
+    maxPayload?: number;
   }
 
   export class WebSocket {

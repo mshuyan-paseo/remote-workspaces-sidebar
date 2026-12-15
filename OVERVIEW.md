@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.21.2`；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.21.3`。
+- 最低 Paseo 版本：`>=0.21.2`；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.21.4`。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
@@ -70,7 +70,7 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 
 插件 SDK 自身的 RPC 层错误（如 `Transport not connected`、`Plugin has stopped`）不带代码，仍按其稳定的英文文案识别。v0.7.2 起不再保留按中文文案匹配的回退：其他不带代码的服务端消息（例如尚未升级的旧版服务端返回的文案）一律视为未知失败，保守处理——不换下一个执行器，也不重发，用户看到的是原始错误。
 
-服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid` 的监听地址与 `local-credential`，用本地凭据连接 daemon 后发送 `project.remove.request`；目标主机不是本机时先建立 `hosts.route` 再在隧道内握手（本机凭据不会进入隧道）。监听地址由 Paseo 的 `parseHostTarget` 解析：通配地址（`0.0.0.0` / `[::]`）映射到对应的环回地址（`127.0.0.1` / `[::1]`），Unix Socket 与 Windows 命名管道走本地 IPC（`ws` 的 `socketPath`）。Paseo 0.21 起只在环回或本地 IPC 连接上接受本地凭证，因此监听为非环回 LAN / Tailscale 地址时会在读取或发送凭据之前明确报错并提示改用环回监听或 `paseo project delete`，不再静默发送注定被拒绝的凭据。
+服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid`，按 #13415 双轨解析连接地址：优先采用合法本地 `ownerEndpoint`（daemon 私有 IPC，owner 预准入，不读取 `local-credential`、hello 不携带 `auth`）；无 `ownerEndpoint` 时回退 `paseo.pid.listen`（仅环回 TCP 或本地 IPC），此时容错读取 `local-credential`——文件缺失（新 daemon 不再写该文件）、为空或格式非法一律按无凭据连接，绝不抛 `ENOENT`。若 `ownerEndpoint` 陈旧（管道/socket 已不存在）且存在本地回退 `listen`，连接失败时自动回退一次。目标主机不是本机时先建立 `hosts.route` 再在隧道内握手（本机凭据不会进入隧道）。地址由 Paseo 的 `parseHostTarget` 解析：通配地址（`0.0.0.0` / `[::]`）映射到对应的环回地址（`127.0.0.1` / `[::1]`）；Unix Socket 与 Windows 命名管道统一按上游 21b2705 形状拨号（`new WebSocket("ws://localhost/ws", { createConnection: () => net.connect(socketPath) })`）。远端 IP / 域名 / 远程 UNC / 目录穿越注入一律拒绝：监听为非环回 LAN / Tailscale 地址时会在读取或发送凭据之前明确报错并提示改用环回监听或 `paseo project delete`，不再静默发送注定被拒绝的凭据。
 
 每个宿主实例的本机 `serverId` 通过 `client.paseo.hosts.list()` 获取。获取失败或返回为空时，会以递增间隔（1s、2s、5s）做有限次重试；之后每次执行器被调用而身份仍未知时，再触发一轮同样的有限重试。拿到 `serverId` 之前，该执行器仍以未知身份作为最后手段参与。
 
@@ -133,3 +133,13 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 - 渲染纯度与 Hook 规则：`readiness.observe` 从渲染期迁入 `useEffect`；去掉 `useAgents` 的条件调用与 `getPaseoClient` 的运行期存在性检查；`WorkspaceRow` 用字段 selector + 浅比较订阅，无关 metadata 变化不再重渲染整行。
 - 新增全局动作、快捷键 `Mod+Shift+H` 与 Command Center 条目，一键在「主机与项目」和 Paseo 默认侧栏之间切换，不占用视图工具栏空间。
 - 新增 `@getpaseo/protocol` 与 `ws` 运行时依赖，安装时以 `npm ci --omit=dev` 准备 IPC 传输。
+
+## v0.9.4 变化
+
+- 适配上游 #13415 私有 IPC（`ownerEndpoint`）：「移除项目」优先拨 `paseo.pid.ownerEndpoint` 本地命名管道 / Unix socket（owner 预准入，无需 `local-credential`，hello 不带 `auth`）；新 daemon 不再写 `local-credential` 文件后功能不再失效。
+- 旧 daemon 回退容错：无 `ownerEndpoint` 时回退 `listen` 环回/本地 IPC，`local-credential` 缺失、为空或非法一律按无凭据连接，彻底消除 `ENOENT` 抛错。
+- 陈旧 `ownerEndpoint`（daemon 重启换管道名等）连接失败时自动回退一次本地 `listen`；每次移除都新鲜读取 `paseo.pid`，重启后的新随机管道名即时生效。
+- IPC 拨号统一为上游 21b2705 形状：`new WebSocket("ws://localhost/ws", { createConnection: () => net.connect(socketPath), maxPayload })`，Windows 命名管道实测稳定。
+- 安全边界不放松：`ownerEndpoint` 仅接受合法本地 IPC（Windows 命名管道 / 绝对 Unix socket 路径），远程 UNC、目录穿越、相对路径与非 IPC 目标一律拒绝；非环回监听仍在拨号前明确报错。
+- 新增真实 OS 级本地 IPC 集成测试（`tests/project-remover-ipc.test.mjs`）：真实 `http` + `ws WebSocketServer` 监听 Windows 命名管道 / Unix socket，覆盖无凭据 owner 握手、无 `ownerEndpoint` 无凭据不抛 `ENOENT`、陈旧端点回退、重启换新管道重读与远端/注入拒绝。
+- 修正 `client/tree-model.ts` 过时的 0.21.3 SDK 注释为 0.21.4。

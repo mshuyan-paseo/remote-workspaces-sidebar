@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { isLocalHostTarget, parseHostTarget } from "@getpaseo/protocol/host-target";
@@ -16,7 +17,9 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 interface DaemonPidInfo {
-  listen: string;
+  listen?: string;
+  /** #13415: private local IPC endpoint of the owner listener (random per daemon start). */
+  ownerEndpoint?: string;
   serverId?: string;
 }
 
@@ -69,6 +72,45 @@ export interface DaemonEndpoint {
   readonly socketPath?: string;
   /** True only when the bytes never leave this machine (loopback or IPC). */
   readonly local: boolean;
+  /**
+   * True for the #13415 `ownerEndpoint` private IPC channel: the daemon
+   * pre-admits owner sockets, so no `local-credential` is read and no hello
+   * `auth` is sent. Absent (falsy) on the legacy loopback/IPC listen track.
+   */
+  readonly isOwnerIpc?: boolean;
+}
+
+/**
+ * Validates the optional `ownerEndpoint` a #13415 daemon records in `paseo.pid`.
+ *
+ * Only genuine local IPC is accepted: a Windows named pipe (`\\.\pipe\…` or
+ * `pipe://…`) or an absolute Unix socket path (`/…` or `unix:///…`). Remote UNC
+ * hosts, directory traversal, relative socket paths, TCP/relay/SSH targets and
+ * malformed values all return `null` so the caller falls back to the legacy
+ * listen track — a non-local endpoint is never dialed.
+ */
+export function resolveOwnerEndpoint(raw: string): DaemonEndpoint | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let target: ReturnType<typeof parseHostTarget>;
+  try {
+    target = parseHostTarget(trimmed);
+  } catch {
+    return null;
+  }
+  if (target.kind !== "socket" || !target.socketPath || target.offer) return null;
+  const socketPath = target.socketPath;
+  if (target.url === "ws://localhost/ws") {
+    // Windows named pipe: strip the optional \\.\pipe\ prefix, then refuse an
+    // empty name, traversal, slashes and UNC-like shapes.
+    const prefix = "\\\\.\\pipe\\";
+    const name = socketPath.startsWith(prefix) ? socketPath.slice(prefix.length) : socketPath;
+    if (!name || name.includes("/") || name.includes("..") || name.startsWith("\\")) return null;
+  } else {
+    // Unix domain socket: an absolute POSIX path without traversal segments.
+    if (!socketPath.startsWith("/") || socketPath.split("/").includes("..")) return null;
+  }
+  return { url: "ws://localhost/ws", socketPath, local: true, isOwnerIpc: true };
 }
 
 /**
@@ -158,24 +200,33 @@ export function formatRemovalError(
 async function readDaemonPid(paseoHome: string): Promise<DaemonPidInfo> {
   const pidPath = join(paseoHome, "paseo.pid");
   const raw = await readFile(pidPath, "utf8");
-  const parsed = JSON.parse(raw) as Partial<DaemonPidInfo>;
-  if (!parsed || typeof parsed.listen !== "string" || !parsed.listen.trim()) {
+  const parsed = JSON.parse(raw) as Partial<DaemonPidInfo> | null;
+  const listen = typeof parsed?.listen === "string" && parsed.listen.trim() ? parsed.listen : undefined;
+  const ownerEndpoint =
+    typeof parsed?.ownerEndpoint === "string" && parsed.ownerEndpoint.trim() ? parsed.ownerEndpoint : undefined;
+  if (!listen && !ownerEndpoint) {
     throw new Error("未检测到运行中的 Paseo daemon 监听地址（paseo.pid 缺失或无效）");
   }
   return {
-    listen: parsed.listen,
-    ...(typeof parsed.serverId === "string" ? { serverId: parsed.serverId } : {}),
+    ...(listen ? { listen } : {}),
+    ...(ownerEndpoint ? { ownerEndpoint } : {}),
+    ...(typeof parsed?.serverId === "string" ? { serverId: parsed.serverId } : {}),
   };
 }
 
-async function readLocalCredential(paseoHome: string): Promise<string> {
-  const credPath = join(paseoHome, "local-credential");
-  const raw = await readFile(credPath, "utf8");
-  const token = parseLocalCredential(raw);
-  if (!token) {
-    throw new Error("本机 Paseo local-credential 凭据格式无效");
+/**
+ * Reads the legacy local credential, tolerating every failure mode: daemons
+ * with #13415 no longer write `local-credential` (and an old daemon's stop()
+ * deletes it), so a missing file (ENOENT), empty content or a malformed token
+ * returns `null` — never an exception — and the hello simply omits `auth`.
+ */
+async function readLocalCredential(paseoHome: string): Promise<string | null> {
+  try {
+    const raw = await readFile(join(paseoHome, "local-credential"), "utf8");
+    return parseLocalCredential(raw);
+  } catch {
+    return null;
   }
-  return token;
 }
 
 /** The subset of the WebSocket API shared by `globalThis.WebSocket` and `ws`. */
@@ -193,15 +244,20 @@ const SOCKET_OPEN = 1;
 /**
  * Dials the executor host's daemon.
  *
- * Plain TCP uses the runtime's built-in WebSocket; IPC needs the `ws` package,
- * which is the same transport Paseo's own client uses for `unix://` and
- * `pipe://` listen addresses. Only a local endpoint ever reaches this point:
- * the caller refuses non-loopback addresses before reading the credential.
+ * Plain TCP uses the runtime's built-in WebSocket; IPC needs the `ws` package.
+ * Every IPC dial (Unix socket, Windows named pipe, legacy listen or #13415
+ * ownerEndpoint) uses the upstream 21b2705 shape: a fixed `ws://localhost/ws`
+ * URL with `createConnection: () => net.connect(socketPath)`, which is stable
+ * on Windows named pipes where the `ws+unix:` URL form is not. Only a local
+ * endpoint ever reaches this point: the caller refuses non-local addresses
+ * before reading any credential.
  */
 function openDaemonSocket(endpoint: DaemonEndpoint): DaemonSocket {
   if (endpoint.socketPath) {
-    return new NodeWebSocket(endpoint.url, undefined, {
-      socketPath: endpoint.socketPath,
+    const socketPath = endpoint.socketPath;
+    return new NodeWebSocket("ws://localhost/ws", undefined, {
+      createConnection: () => netConnect(socketPath),
+      maxPayload: 100 * 1024 * 1024,
     }) as unknown as DaemonSocket;
   }
   if (typeof globalThis.WebSocket !== "function") {
@@ -434,28 +490,79 @@ export async function removeProjectOnHost({
 
   try {
     const pidInfo = await localDaemon(() => readDaemonPid(home));
-    const endpoint = await localDaemon(() => resolveDaemonEndpoint(pidInfo.listen));
-    // Paseo rejects a local credential on a non-loopback TCP connection, so
-    // stop here instead of opening a socket whose hello can only be refused.
-    if (!endpoint.local) {
-      throw new RemovalError(
-        "RWS_LOCAL_DAEMON_UNAVAILABLE",
-        describeNonLoopbackEndpoint(endpoint, targetProjectId),
-      );
+    // #13415 dual-track resolution: a valid local `ownerEndpoint` (private IPC,
+    // owner pre-admission) wins; the legacy `listen` stays available as a
+    // one-shot fallback for a stale ownerEndpoint and as the only track for
+    // pre-#13415 daemons. Non-local values are never dialed on either track.
+    const ownerEndpoint = pidInfo.ownerEndpoint ? resolveOwnerEndpoint(pidInfo.ownerEndpoint) : null;
+    let fallbackEndpoint: DaemonEndpoint | null = null;
+    if (pidInfo.listen) {
+      try {
+        fallbackEndpoint = resolveDaemonEndpoint(pidInfo.listen);
+      } catch {
+        fallbackEndpoint = null;
+      }
     }
-    const credToken = await localDaemon(() => readLocalCredential(home));
-    token = credToken;
+    let endpoint: DaemonEndpoint;
+    if (ownerEndpoint) {
+      endpoint = ownerEndpoint;
+    } else {
+      endpoint = await localDaemon(() => resolveDaemonEndpoint(pidInfo.listen ?? ""));
+      // Paseo rejects a local credential on a non-loopback TCP connection, so
+      // stop here instead of opening a socket whose hello can only be refused.
+      if (!endpoint.local) {
+        throw new RemovalError(
+          "RWS_LOCAL_DAEMON_UNAVAILABLE",
+          describeNonLoopbackEndpoint(endpoint, targetProjectId),
+        );
+      }
+    }
+    const staleFallback = ownerEndpoint && fallbackEndpoint?.local ? fallbackEndpoint : null;
 
-    ws = await localDaemon(() => openDaemonSocket(endpoint));
-    const reader = createMessageReader(ws, timeoutMs);
-    await reader.waitForOpen();
+    // Opens the transport and waits for the socket only. A failure here
+    // (ENOENT / ECONNREFUSED / connect timeout) means the endpoint is
+    // transport-unreachable; a stale ownerEndpoint may then fall back ONCE to
+    // the trusted local listen. Handshake failures below never fall back:
+    // there the daemon itself answered.
+    const openSocket = async (target: DaemonEndpoint) => {
+      const socket = await localDaemon(() => openDaemonSocket(target));
+      const socketReader = createMessageReader(socket, timeoutMs);
+      try {
+        await socketReader.waitForOpen();
+      } catch (error) {
+        try {
+          socket.close();
+        } catch {
+          // The failed socket may already be gone.
+        }
+        throw error;
+      }
+      return { socket, reader: socketReader };
+    };
+    let connection: Awaited<ReturnType<typeof openSocket>>;
+    try {
+      connection = await openSocket(endpoint);
+    } catch (error) {
+      if (!staleFallback) throw error;
+      endpoint = staleFallback;
+      connection = await openSocket(endpoint);
+    }
+    ws = connection.socket;
+    const reader = connection.reader;
+
+    // Owner IPC is pre-admitted: never read `local-credential` and never send
+    // `auth`. On the legacy track a missing/invalid credential file is
+    // tolerated (new daemons no longer write it): connect without auth.
+    if (!endpoint.isOwnerIpc) {
+      token = (await localDaemon(() => readLocalCredential(home))) ?? "";
+    }
 
     sendJson(ws, {
       type: "hello",
       clientId: `rws_${randomUUID().replace(/-/g, "")}`,
       clientType: "cli",
       protocolVersion: 1,
-      auth: { kind: "localCredential", token },
+      ...(token ? { auth: { kind: "localCredential", token } } : {}),
       capabilities: {},
     });
 
