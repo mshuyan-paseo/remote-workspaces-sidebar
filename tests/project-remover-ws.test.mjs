@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { formatProjectRemovalError, shouldFailoverToNextCandidate } from "../client/project-removal.ts";
-import { removeProjectOnHost } from "../server/project-remover.ts";
+import { DEFAULT_REMOVE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, removeProjectOnHost } from "../server/project-remover.ts";
 import {
   REMOVAL_ERROR_CODES,
   RemovalError,
@@ -398,4 +398,139 @@ test("a socket that closes during the local handshake is a local daemon failure"
     assert.equal(codeOf(error), "RWS_LOCAL_DAEMON_UNAVAILABLE", "nothing was sent yet, so another executor may try");
     return true;
   });
+});
+
+// --- A2-RWS-3: separated default timeouts ------------------------------------
+// Handshake/routing keep DEFAULT_TIMEOUT_MS (15 s); only the project.remove
+// response wait gets DEFAULT_REMOVE_TIMEOUT_MS (45 s). An explicit timeoutMs
+// overrides BOTH phases. Mock timers prove the boundaries without real waits;
+// every scenario also asserts the request is never resent.
+
+const flush = async (turns = 8) => {
+  for (let i = 0; i < turns; i += 1) await new Promise((resolve) => setImmediate(resolve));
+};
+
+/**
+ * Under mock timers the production flow still does REAL async I/O (paseo.pid /
+ * credential reads), which only progresses when the loop is driven. Alternate
+ * setImmediate turns with tick(0) — firing due timers (the delay-0 socket open)
+ * WITHOUT advancing the mock clock, so the 15 s / 45 s budgets under test can
+ * never elapse while driving, regardless of how many turns the I/O needs.
+ */
+async function driveUntil(t, predicate, maxSteps = 2000) {
+  for (let i = 0; i < maxSteps; i += 1) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(0);
+  }
+  return predicate();
+}
+
+const localRemoveSent = () =>
+  FakeDaemonSocket.instance?.sent.some((envelope) => envelope.message?.type === "project.remove.request") ?? false;
+
+/** Starts a removal with mock timers and settles the outcome without unhandled rejections. */
+function mockRemoval(t, options) {
+  const { home, serverId } = setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let outcome = null;
+  const promise = removeProjectOnHost({ serverId, projectId: "proj_1", paseoHome: home, ...options }).then(
+    (value) => { outcome = { value }; },
+    (error) => { outcome = { error }; },
+  );
+  return { home, serverId, promise, outcome: () => outcome };
+}
+
+const countLocalRemoveRequests = () =>
+  FakeDaemonSocket.instance.sent.filter((envelope) => envelope.message?.type === "project.remove.request").length;
+
+const countRoutedRemoveRequests = () =>
+  (FakeDaemonSocket.instance?.sent ?? []).filter((envelope) => {
+    if (envelope.message?.type !== "hosts.route.frame.request") return false;
+    return JSON.parse(envelope.message.data).message?.type === "project.remove.request";
+  }).length;
+
+test("A2-RWS-3: default constants stay 15 s handshake / 45 s remove-response", () => {
+  assert.equal(DEFAULT_TIMEOUT_MS, 15_000);
+  assert.equal(DEFAULT_REMOVE_TIMEOUT_MS, 45_000);
+});
+
+test("A2-RWS-3: a local remove response may arrive after the 15 s handshake budget", async (t) => {
+  const { promise, outcome } = mockRemoval(t, {});
+  // setup() inside mockRemoval resets the send hook, so script the daemon AFTER it.
+  scriptDaemon({ serverId: "srv_local", remove: () => undefined });
+  assert.ok(await driveUntil(t, localRemoveSent), "the remove request must reach the wire");
+  t.mock.timers.tick(DEFAULT_TIMEOUT_MS); // the old single default would have timed out here
+  await flush();
+  assert.equal(outcome(), null, "the remove-response wait must outlive the handshake budget");
+  const socket = FakeDaemonSocket.instance;
+  const removeRequest = socket.sent.find((envelope) => envelope.message?.type === "project.remove.request");
+  socket.push(session("project.remove.response", { requestId: removeRequest.message.requestId, accepted: true, removedWorkspaceIds: ["ws_late"] }));
+  await promise;
+  assert.deepEqual(outcome().value, { removedWorkspaceIds: ["ws_late"] });
+  assert.equal(countLocalRemoveRequests(), 1, "the request is never resent");
+});
+
+test("A2-RWS-3: the default local remove-response wait ends at 45 s as an unknown outcome", async (t) => {
+  const { promise, outcome } = mockRemoval(t, {});
+  scriptDaemon({ serverId: "srv_local", remove: () => undefined });
+  assert.ok(await driveUntil(t, localRemoveSent));
+  t.mock.timers.tick(DEFAULT_TIMEOUT_MS);
+  await flush();
+  assert.equal(outcome(), null);
+  t.mock.timers.tick(DEFAULT_REMOVE_TIMEOUT_MS - DEFAULT_TIMEOUT_MS);
+  await flush();
+  await promise;
+  assert.ok(outcome().error);
+  assert.equal(codeOf(outcome().error), "RWS_RESPONSE_TIMEOUT");
+  assert.equal(shouldFailoverToNextCandidate(outcome().error, true), false, "unknown outcome: never resend");
+  assert.equal(countLocalRemoveRequests(), 1);
+});
+
+test("A2-RWS-3: the local handshake still fails fast at the 15 s default", async (t) => {
+  const { promise, outcome } = mockRemoval(t, {});
+  scriptDaemon({ serverId: "srv_local", hello: () => undefined });
+  assert.ok(await driveUntil(t, () => FakeDaemonSocket.instance?.sent.some((envelope) => envelope.type === "hello") ?? false));
+  t.mock.timers.tick(DEFAULT_TIMEOUT_MS);
+  await flush();
+  await promise;
+  assert.ok(outcome().error);
+  assert.equal(codeOf(outcome().error), "RWS_LOCAL_DAEMON_UNAVAILABLE");
+  assert.match(outcome().error.message, /握手超时/);
+  assert.equal(countLocalRemoveRequests(), 0, "nothing is sent before the handshake completes");
+});
+
+test("A2-RWS-3: an explicit timeoutMs still overrides the remove-response wait", async (t) => {
+  const { promise, outcome } = mockRemoval(t, { timeoutMs: 5000 });
+  scriptDaemon({ serverId: "srv_local", remove: () => undefined });
+  assert.ok(await driveUntil(t, localRemoveSent));
+  t.mock.timers.tick(5000);
+  await flush();
+  await promise;
+  assert.ok(outcome().error);
+  assert.equal(codeOf(outcome().error), "RWS_RESPONSE_TIMEOUT");
+  assert.equal(countLocalRemoveRequests(), 1);
+});
+
+test("A2-RWS-3: a routed remove response gets the 45 s default while route phases stay at 15 s", async (t) => {
+  const { promise, outcome } = mockRemoval(t, { serverId: "srv_target" });
+  scriptDaemon({
+    serverId: "srv_local",
+    ...routed,
+    inner: (frame) => {
+      if (frame.type === "hello") return serverInfo("srv_target");
+      return undefined; // silent remove response inside the route
+    },
+  });
+  assert.ok(await driveUntil(t, () => countRoutedRemoveRequests() >= 1), "the routed remove request must reach the wire");
+  t.mock.timers.tick(DEFAULT_TIMEOUT_MS); // route open + inner handshake already answered; wait survives
+  await flush();
+  assert.equal(outcome(), null, "the routed remove-response wait must outlive the route/handshake budget");
+  t.mock.timers.tick(DEFAULT_REMOVE_TIMEOUT_MS - DEFAULT_TIMEOUT_MS);
+  await flush();
+  await promise;
+  assert.ok(outcome().error);
+  assert.equal(codeOf(outcome().error), "RWS_RESPONSE_TIMEOUT");
+  assert.equal(shouldFailoverToNextCandidate(outcome().error, false), false, "unknown outcome: never resend through another executor");
+  assert.equal(countRoutedRemoveRequests(), 1);
 });

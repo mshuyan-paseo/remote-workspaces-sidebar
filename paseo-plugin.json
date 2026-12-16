@@ -2,7 +2,7 @@
   "id": "remote-workspaces-sidebar",
   "name": "Workspace Host Tree",
   "requirements": {
-    "paseo": ">=0.21.2"
+    "paseo": ">=0.21.4"
   },
   "build": [
     [

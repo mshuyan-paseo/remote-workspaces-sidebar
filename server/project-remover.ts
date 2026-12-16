@@ -13,7 +13,18 @@ import {
   toRemovalError,
 } from "../shared/removal-errors.ts";
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+/**
+ * A2-RWS-3: handshake, route-open and inner-handshake budget. These phases are
+ * pure transport/routing and must fail fast so another executor can be tried.
+ */
+export const DEFAULT_TIMEOUT_MS = 15_000;
+/**
+ * A2-RWS-3: budget for waiting on the `project.remove.response` ONLY. Removing a
+ * project archives its workspaces on the target and can legitimately outlast a
+ * handshake. Once the request is sent, a timeout still reports the outcome as
+ * unknown (`RWS_RESPONSE_TIMEOUT`) and the request is NEVER resent.
+ */
+export const DEFAULT_REMOVE_TIMEOUT_MS = 45_000;
 const LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 interface DaemonPidInfo {
@@ -393,6 +404,7 @@ function createMessageReader(ws: DaemonSocket, timeoutMs: number) {
     predicate: (msg: EnvelopeMessage) => boolean,
     timeoutLabel: string,
     timeoutCode: RemovalErrorCode,
+    waitTimeoutMs: number = timeoutMs,
   ) =>
     new Promise<EnvelopeMessage>((resolveMsg, rejectMsg) => {
       for (let index = 0; index < queue.length; index += 1) {
@@ -414,7 +426,7 @@ function createMessageReader(ws: DaemonSocket, timeoutMs: number) {
         const idx = waiters.indexOf(entry);
         if (idx !== -1) waiters.splice(idx, 1);
         rejectMsg(new RemovalError(timeoutCode, timeoutLabel));
-      }, timeoutMs);
+      }, waitTimeoutMs);
       const entry = {
         predicate,
         resolve: (msg: EnvelopeMessage) => {
@@ -469,13 +481,19 @@ async function localDaemon<T>(step: () => Promise<T> | T): Promise<T> {
  * executor may be tried. Once the removal request has been sent, a lost
  * connection or route means the outcome is unknown: it is reported as
  * `RWS_RESPONSE_TIMEOUT` so the request is never silently repeated.
+ *
+ * A2-RWS-3 timeouts: handshake/routing default to `DEFAULT_TIMEOUT_MS` (15 s);
+ * only the `project.remove.response` wait defaults to `DEFAULT_REMOVE_TIMEOUT_MS`
+ * (45 s). An explicit `options.timeoutMs` overrides BOTH phases.
  */
 export async function removeProjectOnHost({
   serverId,
   projectId,
   paseoHome,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+  timeoutMs,
 }: RemoveProjectOptions): Promise<{ removedWorkspaceIds: string[] }> {
+  const handshakeTimeoutMs = timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const removeTimeoutMs = timeoutMs ?? DEFAULT_REMOVE_TIMEOUT_MS;
   const targetServerId = serverId.trim();
   const targetProjectId = projectId.trim();
   if (!targetServerId || !targetProjectId) {
@@ -526,7 +544,7 @@ export async function removeProjectOnHost({
     // there the daemon itself answered.
     const openSocket = async (target: DaemonEndpoint) => {
       const socket = await localDaemon(() => openDaemonSocket(target));
-      const socketReader = createMessageReader(socket, timeoutMs);
+      const socketReader = createMessageReader(socket, handshakeTimeoutMs);
       try {
         await socketReader.waitForOpen();
       } catch (error) {
@@ -601,6 +619,7 @@ export async function removeProjectOnHost({
           (msg.message?.type === "project.remove.response" || msg.message?.type === "error"),
         "等待本机移除项目响应超时",
         "RWS_RESPONSE_TIMEOUT",
+        removeTimeoutMs,
       );
 
       const payload = response.message?.payload;
@@ -675,6 +694,7 @@ export async function removeProjectOnHost({
       predicate: (inner: EnvelopeMessage) => boolean,
       timeoutLabel: string,
       timeoutCode: RemovalErrorCode,
+      waitTimeoutMs?: number,
     ): Promise<EnvelopeMessage> => {
       while (true) {
         const frame = await reader.nextMatching((msg) => {
@@ -693,7 +713,7 @@ export async function removeProjectOnHost({
             extractPayloadString(m.payload, "subscriptionId") === routeId &&
             typeof m.payload?.data === "string"
           );
-        }, timeoutLabel, timeoutCode);
+        }, timeoutLabel, timeoutCode, waitTimeoutMs);
 
         if (frame.message?.type === "hosts.route.closed") {
           throw new RemovalError(
@@ -746,6 +766,7 @@ export async function removeProjectOnHost({
         (inner.message?.type === "project.remove.response" || inner.message?.type === "error"),
       `等待目标主机 ${targetServerId} 移除项目响应超时`,
       "RWS_RESPONSE_TIMEOUT",
+      removeTimeoutMs,
     );
 
     const removePayload = removeResp.message?.payload;

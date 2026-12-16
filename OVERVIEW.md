@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.21.2`；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.21.4`。
+- 最低 Paseo 版本：`>=0.21.4`；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.21.5`。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
@@ -57,6 +57,8 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 2. 否则按 `serverId` 排序尝试其他在线主机的执行器，由它通过 Paseo 的 `hosts.route` 转发到目标主机。
 3. 已知离线 / 连接中 / 出错的主机不会被联系；没有在线执行器时给出明确提示。
 4. 仅在目标主机在线且失败看起来是暂时性（传输断开、某个执行器主机仍在重连）时做有限次重试；业务拒绝与「请求已发出但响应未知」不会重试，避免重复发送。
+
+移除的超时预算分两段（A2-RWS-3）：握手、路由建立与隧道内握手默认 15 秒（`DEFAULT_TIMEOUT_MS`），只有等待 `project.remove.response` 的阶段默认 45 秒（`DEFAULT_REMOVE_TIMEOUT_MS`，移除要归档目标主机上的工作区，可能明显慢于握手）；调用方显式传入 `timeoutMs` 时同时覆盖两段。请求发出后超时仍按「结果未知」报告（`RWS_RESPONSE_TIMEOUT`），绝不重发。
 
 服务端 `removeProjectOnHost` 的每个失败都以 `RemovalError` 抛出，消息以稳定的机器可读代码开头，客户端只按代码决定是否换路（文案可以随时调整）：
 
