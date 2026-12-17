@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.21.4`；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.21.5`。
+- 最低 Paseo 版本：`>=0.21.5`（舰队统一底线）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.21.5`。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
@@ -72,7 +72,7 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 
 插件 SDK 自身的 RPC 层错误（如 `Transport not connected`、`Plugin has stopped`）不带代码，仍按其稳定的英文文案识别。v0.7.2 起不再保留按中文文案匹配的回退：其他不带代码的服务端消息（例如尚未升级的旧版服务端返回的文案）一律视为未知失败，保守处理——不换下一个执行器，也不重发，用户看到的是原始错误。
 
-服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid`，按 #13415 双轨解析连接地址：优先采用合法本地 `ownerEndpoint`（daemon 私有 IPC，owner 预准入，不读取 `local-credential`、hello 不携带 `auth`）；无 `ownerEndpoint` 时回退 `paseo.pid.listen`（仅环回 TCP 或本地 IPC），此时容错读取 `local-credential`——文件缺失（新 daemon 不再写该文件）、为空或格式非法一律按无凭据连接，绝不抛 `ENOENT`。若 `ownerEndpoint` 陈旧（管道/socket 已不存在）且存在本地回退 `listen`，连接失败时自动回退一次。目标主机不是本机时先建立 `hosts.route` 再在隧道内握手（本机凭据不会进入隧道）。地址由 Paseo 的 `parseHostTarget` 解析：通配地址（`0.0.0.0` / `[::]`）映射到对应的环回地址（`127.0.0.1` / `[::1]`）；Unix Socket 与 Windows 命名管道统一按上游 21b2705 形状拨号（`new WebSocket("ws://localhost/ws", { createConnection: () => net.connect(socketPath) })`）。远端 IP / 域名 / 远程 UNC / 目录穿越注入一律拒绝：监听为非环回 LAN / Tailscale 地址时会在读取或发送凭据之前明确报错并提示改用环回监听或 `paseo project delete`，不再静默发送注定被拒绝的凭据。
+服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid`，按 #13415 双轨解析连接地址：优先采用合法本地 `ownerEndpoint`（daemon 私有 IPC，owner 预准入，不读取 `local-credential`、hello 不携带 `auth`）；无 `ownerEndpoint` 时回退 `paseo.pid.listen`（仅环回 TCP 或本地 IPC），此时容错读取 `local-credential`——文件缺失、为空或格式非法一律按无凭据连接，绝不抛 `ENOENT`。经 0.21.5 宿主源码核实：daemon 启动仍无条件写 `local-credential`，且 `paseo.pid` 不携带 `ownerEndpoint`——因此 legacy listen 轨是当前实际生效的主路径，owner 轨为前向兼容保留（休眠分支），并非 0.21.5 的主路径。若 `ownerEndpoint` 陈旧（管道/socket 已不存在）且存在本地回退 `listen`，连接失败时自动回退一次。目标主机不是本机时先建立 `hosts.route` 再在隧道内握手（本机凭据不会进入隧道）。地址由 Paseo 的 `parseHostTarget` 解析：通配地址（`0.0.0.0` / `[::]`）映射到对应的环回地址（`127.0.0.1` / `[::1]`）；Unix Socket 与 Windows 命名管道统一按上游 21b2705 形状拨号（`new WebSocket("ws://localhost/ws", { createConnection: () => net.connect(socketPath) })`）。远端 IP / 域名 / 远程 UNC / 目录穿越注入一律拒绝：监听为非环回 LAN / Tailscale 地址时会在读取或发送凭据之前明确报错并提示改用环回监听或 `paseo project delete`，不再静默发送注定被拒绝的凭据。
 
 每个宿主实例的本机 `serverId` 通过 `client.paseo.hosts.list()` 获取。获取失败或返回为空时，会以递增间隔（1s、2s、5s）做有限次重试；之后每次执行器被调用而身份仍未知时，再触发一轮同样的有限重试。拿到 `serverId` 之前，该执行器仍以未知身份作为最后手段参与。
 
@@ -138,10 +138,16 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ## v0.9.4 变化
 
-- 适配上游 #13415 私有 IPC（`ownerEndpoint`）：「移除项目」优先拨 `paseo.pid.ownerEndpoint` 本地命名管道 / Unix socket（owner 预准入，无需 `local-credential`，hello 不带 `auth`）；新 daemon 不再写 `local-credential` 文件后功能不再失效。
+- 适配上游 #13415 私有 IPC（`ownerEndpoint`）：「移除项目」优先拨 `paseo.pid.ownerEndpoint` 本地命名管道 / Unix socket（owner 预准入，无需 `local-credential`，hello 不带 `auth`）。（本条当时「新 daemon 不再写 `local-credential`」的表述对 0.21.5 不成立，已在下文「dev 变化」纠偏：0.21.5 仍无条件写该文件，legacy 为现生效主路径、owner 轨为前向兼容保留。）
 - 旧 daemon 回退容错：无 `ownerEndpoint` 时回退 `listen` 环回/本地 IPC，`local-credential` 缺失、为空或非法一律按无凭据连接，彻底消除 `ENOENT` 抛错。
 - 陈旧 `ownerEndpoint`（daemon 重启换管道名等）连接失败时自动回退一次本地 `listen`；每次移除都新鲜读取 `paseo.pid`，重启后的新随机管道名即时生效。
 - IPC 拨号统一为上游 21b2705 形状：`new WebSocket("ws://localhost/ws", { createConnection: () => net.connect(socketPath), maxPayload })`，Windows 命名管道实测稳定。
 - 安全边界不放松：`ownerEndpoint` 仅接受合法本地 IPC（Windows 命名管道 / 绝对 Unix socket 路径），远程 UNC、目录穿越、相对路径与非 IPC 目标一律拒绝；非环回监听仍在拨号前明确报错。
 - 新增真实 OS 级本地 IPC 集成测试（`tests/project-remover-ipc.test.mjs`）：真实 `http` + `ws WebSocketServer` 监听 Windows 命名管道 / Unix socket，覆盖无凭据 owner 握手、无 `ownerEndpoint` 无凭据不抛 `ENOENT`、陈旧端点回退、重启换新管道重读与远端/注入拒绝。
 - 修正 `client/tree-model.ts` 过时的 0.21.3 SDK 注释为 0.21.4。
+
+## dev 变化（Impl-3 文档纠偏 + 底线对齐）
+
+- 纠偏 v0.9.4 起「新 daemon 不再写 `local-credential`」的过时表述：经 0.21.5 宿主源码核实（bootstrap 无条件 `writeLocalCredential`、`paseo.pid` 无 `ownerEndpoint` 字段），0.21.5 仍无条件写 `local-credential`；legacy listen + local-credential 才是当前实际生效的主路径，owner IPC 轨为前向兼容保留（休眠分支），文档不再将其描述为 0.21.5 主路径。凭据读取的缺失容错保持不变。
+- 版本底线统一提高到 `>=0.21.5`（舰队统一底线；此前为跨端底线 min(PC 0.21.5, 移动端 0.21.4)）。
+- 私有项目移除执行器、跨主机执行器池与手写 WS 协议层零改动（用户未选 F1，执行器为 #13413 上游缺口下的唯一合法解）；非环回拒拨与 UNC 拒绝等安全边界不变。
