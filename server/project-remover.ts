@@ -3,7 +3,6 @@ import { readFile } from "node:fs/promises";
 import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { isLocalHostTarget, parseHostTarget } from "@getpaseo/protocol/host-target";
 import { WebSocket as NodeWebSocket } from "ws";
 import {
   RemovalError,
@@ -12,6 +11,13 @@ import {
   stripRemovalCode,
   toRemovalError,
 } from "../shared/removal-errors.ts";
+import {
+  isLocalListenTarget,
+  parseLocalListenTarget,
+  readLocalCredentialText,
+  resolvePaseoHome as sharedResolvePaseoHome,
+  splitListenCandidates,
+} from "./local-daemon-connection.ts";
 
 /**
  * A2-RWS-3: handshake, route-open and inner-handshake budget. These phases are
@@ -50,15 +56,9 @@ interface EnvelopeMessage {
   reason?: unknown;
 }
 
-/** Expands `~` and resolves the active Paseo home directory. */
+/** Expands `~` and resolves the active Paseo home directory (shared module). */
 export function resolvePaseoHome(env: Record<string, string | undefined> = process.env): string {
-  const configured = env.PASEO_HOME?.trim();
-  if (!configured) return join(homedir(), ".paseo");
-  if (configured === "~") return homedir();
-  if (configured.startsWith("~/") || configured.startsWith("~\\")) {
-    return resolve(join(homedir(), configured.slice(2)));
-  }
-  return resolve(configured);
+  return sharedResolvePaseoHome(env);
 }
 
 /** Validates a local-credential token so malformed values fail cleanly. */
@@ -103,13 +103,8 @@ export interface DaemonEndpoint {
 export function resolveOwnerEndpoint(raw: string): DaemonEndpoint | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  let target: ReturnType<typeof parseHostTarget>;
-  try {
-    target = parseHostTarget(trimmed);
-  } catch {
-    return null;
-  }
-  if (target.kind !== "socket" || !target.socketPath || target.offer) return null;
+  const target = parseLocalListenTarget(trimmed);
+  if (!target || target.kind !== "socket" || !target.socketPath || !target.local) return null;
   const socketPath = target.socketPath;
   if (target.url === "ws://localhost/ws") {
     // Windows named pipe: strip the optional \\.\pipe\ prefix, then refuse an
@@ -149,9 +144,9 @@ export function resolveDaemonEndpoint(listen: string): DaemonEndpoint {
     throw new Error("本机 Paseo daemon 监听地址为空");
   }
 
-  const target = parseHostTarget(trimmed);
-  if (target.kind !== "socket") {
-    throw new Error(`不支持的 daemon 监听目标：${target.description}`);
+  const target = parseLocalListenTarget(trimmed);
+  if (!target || target.kind !== "socket") {
+    throw new Error(`不支持的 daemon 监听目标：${trimmed}`);
   }
   if (target.socketPath) {
     return { url: target.url, socketPath: target.socketPath, local: true };
@@ -166,8 +161,31 @@ export function resolveDaemonEndpoint(listen: string): DaemonEndpoint {
   const url = parsed.toString();
   return {
     url,
-    local: isLocalHostTarget({ ...target, url }),
+    local: isLocalListenTarget(url),
   };
+}
+
+/**
+ * Multi-listen aware resolution (dispatch 27): Paseo records comma-separated
+ * listen addresses (e.g. cage "127.0.0.1:6767,127.0.0.1:6768"). Split through the
+ * shared module and pick the first LOCAL candidate; when none is local, return
+ * the first parsed endpoint so the caller can describe the non-local refusal.
+ */
+function resolveListenEndpoint(listen: string): DaemonEndpoint {
+  const candidates = splitListenCandidates(listen);
+  if (candidates.length === 0) return resolveDaemonEndpoint(listen);
+  let first: DaemonEndpoint | null = null;
+  for (const candidate of candidates) {
+    let endpoint: DaemonEndpoint;
+    try {
+      endpoint = resolveDaemonEndpoint(candidate);
+    } catch {
+      continue;
+    }
+    if (!first) first = endpoint;
+    if (endpoint.local) return endpoint;
+  }
+  return first ?? resolveDaemonEndpoint(listen);
 }
 
 /**
@@ -232,12 +250,10 @@ async function readDaemonPid(paseoHome: string): Promise<DaemonPidInfo> {
  * returns `null` — never an exception — and the hello simply omits `auth`.
  */
 async function readLocalCredential(paseoHome: string): Promise<string | null> {
-  try {
-    const raw = await readFile(join(paseoHome, "local-credential"), "utf8");
-    return parseLocalCredential(raw);
-  } catch {
-    return null;
-  }
+  // The guarded read lives in the shared module's single credential function;
+  // this adapter only validates the 43-char token shape.
+  const raw = readLocalCredentialText(paseoHome, "local-credential");
+  return raw === null ? null : parseLocalCredential(raw);
 }
 
 /** The subset of the WebSocket API shared by `globalThis.WebSocket` and `ws`. */
@@ -516,7 +532,7 @@ export async function removeProjectOnHost({
     let fallbackEndpoint: DaemonEndpoint | null = null;
     if (pidInfo.listen) {
       try {
-        fallbackEndpoint = resolveDaemonEndpoint(pidInfo.listen);
+        fallbackEndpoint = resolveListenEndpoint(pidInfo.listen);
       } catch {
         fallbackEndpoint = null;
       }
@@ -525,7 +541,7 @@ export async function removeProjectOnHost({
     if (ownerEndpoint) {
       endpoint = ownerEndpoint;
     } else {
-      endpoint = await localDaemon(() => resolveDaemonEndpoint(pidInfo.listen ?? ""));
+      endpoint = await localDaemon(() => resolveListenEndpoint(pidInfo.listen ?? ""));
       // Paseo rejects a local credential on a non-loopback TCP connection, so
       // stop here instead of opening a socket whose hello can only be refused.
       if (!endpoint.local) {
