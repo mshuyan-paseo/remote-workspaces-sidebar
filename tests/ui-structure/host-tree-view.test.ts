@@ -615,3 +615,135 @@ test("ui-structure: a background workspace whose only agents are background help
   assert.ok(textNodes(visible, "后台工作区").length >= 1);
   await unmountStructure(visible);
 });
+
+// ---------------------------------------------------------------------------
+// 0.22.0 safer-archive: host warnings block the archive; force is a second,
+// explicit confirmation. Pre-0.22.0 hosts (no warnings field) keep the old flow.
+// ---------------------------------------------------------------------------
+
+async function openArchivePanel(renderer: ReactTestRenderer, workspaceName: string) {
+  const trigger = renderer.root.findAllByProps({ accessibilityLabel: `工作区操作 ${workspaceName}` })[0]!;
+  await act(async () => {
+    trigger.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  const archive = renderer.root.findAllByProps({ accessibilityLabel: "归档工作区" })[0]!;
+  await act(async () => {
+    archive.props.onPress();
+  });
+}
+
+test("ui-structure: a host-blocked archive shows the warnings and forces only after an explicit second confirm", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const workspace = makeWorkspace(project, "运行工作区", "running");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [workspace];
+  harness.clientState.agents = [makeAgent(workspace, "agent-1", { status: "running" })];
+
+  const calls: Array<{ workspaceId: string; options?: { force?: boolean } }> = [];
+  harness.workspaceArchiveImpl = async (workspaceId, options) => {
+    calls.push({ workspaceId, options });
+    if (!options?.force) {
+      return {
+        requestId: "r-blocked",
+        workspaceId,
+        archivedAt: null,
+        error: "1 agent is still running and will be stopped. (+2 more warnings)",
+        warnings: [
+          { code: "agents.running", params: { count: 1 }, message: "1 agent is still running and will be stopped." },
+          { code: "directory.not_empty", params: { entries: 3 }, message: "This workspace's folder contains 3 items that will be permanently deleted." },
+          { message: "进化会话正在运行", plugin: { id: "agent-evolver", name: "Agent Evolver" } },
+        ],
+      };
+    }
+    return { requestId: "r-forced", workspaceId, archivedAt: "2026-12-19T00:00:00Z", error: null };
+  };
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  await openArchivePanel(renderer, "运行工作区");
+
+  // Before the first attempt the local live-agent hint is shown.
+  assert.ok(textNodes(renderer, "将同时停止 1 个正在运行/等待中的代理。").length >= 1);
+  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "确认归档" })[0]!;
+  await act(async () => {
+    confirm.props.onPress();
+  });
+
+  // Blocked: the first attempt carried no force, and the popover stays open with
+  // the host's warnings rendered verbatim (plugin warnings name their plugin).
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.options, undefined);
+  assert.ok(textNodes(renderer, "主机阻止了本次归档：").length >= 1);
+  assert.ok(textNodes(renderer, "1 agent is still running and will be stopped.").length >= 1);
+  assert.ok(textNodes(renderer, "This workspace's folder contains 3 items that will be permanently deleted.").length >= 1);
+  assert.ok(textNodes(renderer, "Agent Evolver：进化会话正在运行").length >= 1);
+  assert.ok(textNodes(renderer, "强制归档将跳过这些检查").length >= 1);
+  // The local hint yields to the authoritative host warnings.
+  assert.equal(textNodes(renderer, "将同时停止 1 个正在运行/等待中的代理。").length, 0);
+  // Nothing was archived and no success toast fired.
+  assert.equal(harness.toastCalls.filter((t) => t.kind === "show" && t.message === "已归档工作区").length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "确认归档" }).length, 0);
+
+  // The explicit second press forces the archive and closes the popover.
+  const force = renderer.root.findAllByProps({ accessibilityLabel: "强制归档" })[0]!;
+  await act(async () => {
+    force.props.onPress();
+  });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1]!.options, { force: true });
+  assert.ok(harness.toastCalls.some((t) => t.kind === "show" && t.message === "已归档工作区"));
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制归档" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "取消" }).length, 0);
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: an archive error without warnings still toasts and keeps the normal confirm", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const workspace = makeWorkspace(project, "消失工作区", "done");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [workspace];
+  harness.workspaceArchiveImpl = async (workspaceId) => ({
+    requestId: "r-err",
+    workspaceId,
+    archivedAt: null,
+    error: "Workspace not found: ws-gone",
+  });
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  await openArchivePanel(renderer, "消失工作区");
+  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "确认归档" })[0]!;
+  await act(async () => {
+    confirm.props.onPress();
+  });
+  assert.ok(harness.toastCalls.some((t) => t.kind === "error" && t.message === "Workspace not found: ws-gone"));
+  assert.equal(textNodes(renderer, "主机阻止了本次归档：").length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制归档" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "确认归档" }).length, 1);
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: a host without archive warnings archives on the first confirm (pre-0.22.0 behavior)", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const workspace = makeWorkspace(project, "空闲工作区", "done");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [workspace];
+  // Default mock: immediate success without a warnings field (0.21.6-style response).
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  await openArchivePanel(renderer, "空闲工作区");
+  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "确认归档" })[0]!;
+  await act(async () => {
+    confirm.props.onPress();
+  });
+  const archiveCalls = harness.paseoCalls.filter((c) => c.method === "workspaces.ref.archive");
+  assert.equal(archiveCalls.length, 1);
+  assert.equal(archiveCalls[0]!.args[0], undefined);
+  assert.ok(harness.toastCalls.some((t) => t.kind === "show" && t.message === "已归档工作区"));
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "取消" }).length, 0);
+  await unmountStructure(renderer);
+});

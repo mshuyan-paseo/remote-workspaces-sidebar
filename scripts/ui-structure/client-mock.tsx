@@ -432,7 +432,11 @@ function makeDefaultPaseoApi(): any {
       setPinned: async (pinned: boolean) => { rec("workspaces.ref.setPinned", [pinned]); return { pinnedAt: pinned ? new Date().toISOString() : null }; },
       setLabel: async (name: string, options: any) => { rec("workspaces.ref.setLabel", [name, options]); return { labels: [] }; },
       setBaseBranch: async (options: any) => { rec("workspaces.ref.setBaseBranch", [options]); return { baseRef: null }; },
-      archive: async () => { rec("workspaces.ref.archive", []); return { requestId: "ui-structure-mock", workspaceId: id, archivedAt: new Date().toISOString(), error: null }; },
+      archive: async (options?: any) => {
+        rec("workspaces.ref.archive", [options]);
+        if (harness.workspaceArchiveImpl) return harness.workspaceArchiveImpl(id, options);
+        return { requestId: "ui-structure-mock", workspaceId: id, archivedAt: new Date().toISOString(), error: null };
+      },
       subscribe: (_handler: any) => { rec("workspaces.ref.subscribe", []); return noopUnsub(); },
     };
   };
@@ -497,7 +501,7 @@ function makeDefaultPaseoApi(): any {
       ref: workspaceHandle,
       open: async (input: any) => { rec("workspaces.open", [input]); notSimulated("workspaces.open"); },
       create: async (options: any) => { rec("workspaces.create", [options]); notSimulated("workspaces.create"); },
-      archive: async (workspace: any) => { rec("workspaces.archive", [workspace]); return workspaceHandle(workspace).archive(); },
+      archive: async (workspace: any, options?: any) => { rec("workspaces.archive", [workspace, options]); return workspaceHandle(workspace).archive(options); },
       subscribe: (_handler: any) => { rec("workspaces.subscribe", []); return noopUnsub(); },
     },
     projects: {

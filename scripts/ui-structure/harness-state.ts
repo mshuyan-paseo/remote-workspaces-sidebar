@@ -53,6 +53,14 @@ export interface HarnessState {
   paseoListResults: Record<string, any>; // 'agents'|'workspaces'|'projects'|'terminals' → full list result
   paseoCalls: Array<{ method: string; args: any[] }>;
   hostDirectory: any | null; // hosts.list() result override
+
+  // --- workspace archive (0.22.0 safer-archive) ---
+  // Injectable workspaces.ref(...).archive(options) behavior: return the full
+  // PaseoWorkspaceArchiveResult (archivedAt/error/warnings). null = default mock
+  // (immediate success, no warnings), matching pre-0.22.0 hosts.
+  workspaceArchiveImpl:
+    | ((workspaceId: string, options?: { force?: boolean; requestId?: string }) => Promise<any>)
+    | null;
 }
 
 export const harness: HarnessState = {
@@ -92,6 +100,7 @@ export const harness: HarnessState = {
   paseoListResults: {},
   paseoCalls: [],
   hostDirectory: null,
+  workspaceArchiveImpl: null,
 };
 
 export function resetHarness() {
@@ -125,6 +134,7 @@ export function resetHarness() {
   harness.paseoListResults = {};
   harness.paseoCalls = [];
   harness.hostDirectory = null;
+  harness.workspaceArchiveImpl = null;
 }
 
 export const toastApi = {

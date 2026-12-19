@@ -1,3 +1,4 @@
+import type { PaseoArchiveWarning } from "@getpaseo/client";
 import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   type PluginHostSummary,
@@ -1014,6 +1015,11 @@ function WorkspacePopoverMenu({
     groupBy: (agent) => agent.workspace.key,
   });
   const [busy, setBusy] = useState(false);
+  // 0.22.0 safer-archive: the host may block an archive with warnings (running
+  // agents, directory contents about to be deleted, plugin checks). A blocked
+  // attempt changes nothing; the warnings stay visible in the popover until the
+  // user explicitly forces a second attempt. Older hosts never send warnings.
+  const [archiveWarnings, setArchiveWarnings] = useState<PaseoArchiveWarning[] | null>(null);
 
   if (!workspace) return null;
 
@@ -1042,14 +1048,44 @@ function WorkspacePopoverMenu({
     }
   };
 
+  // Two-step archive confirmation: the first attempt lets the host run its safety
+  // checks; when blocked, the popover stays open with the host's warnings and the
+  // confirm button becomes an explicit force retry (`force` skips the checks).
+  // Hosts without the warnings capability archive directly on the first attempt.
+  const runArchive = async (force: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const result = await paseo.workspaces
+        .ref(action.ref)
+        .archive(force ? { force: true } : undefined);
+      if (result.archivedAt) {
+        toast.show("已归档工作区", { variant: "success" });
+        onClose();
+        return;
+      }
+      if (result.warnings && result.warnings.length > 0) {
+        setArchiveWarnings(result.warnings);
+        return;
+      }
+      throw new Error(result.error ?? "主机未确认工作区归档");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const width = action.kind === "rename" ? 244 : action.kind === "archive" ? 232 : 184;
   const estimatedHeight =
     action.kind === "rename"
       ? 128
       : action.kind === "archive"
-        ? activeAgentWarning
-          ? 150
-          : 124
+        ? archiveWarnings
+          ? 190 + archiveWarnings.length * 15
+          : activeAgentWarning
+            ? 150
+            : 124
         : workspace.branch
           ? 186
           : 150;
@@ -1204,12 +1240,39 @@ function WorkspacePopoverMenu({
           <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
             归档后从侧边栏隐藏，不删除磁盘文件夹。
           </Text>
-          {activeAgentWarning && (
+          {activeAgentWarning && !archiveWarnings && (
             <Text
               style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}
             >
               {activeAgentWarning}
             </Text>
+          )}
+          {archiveWarnings && (
+            <View style={{ gap: 4 }}>
+              <Text
+                style={{
+                  fontSize: fs(11),
+                  lineHeight: fs(15),
+                  fontWeight: "600",
+                  color: theme.colors.statusWarning,
+                }}
+              >
+                主机阻止了本次归档：
+              </Text>
+              {archiveWarnings.map((warning, index) => (
+                <Text
+                  key={`${warning.code ?? "warning"}-${index}`}
+                  style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}
+                >
+                  {warning.plugin ? `${warning.plugin.name}：${warning.message}` : warning.message}
+                </Text>
+              ))}
+              <Text
+                style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}
+              >
+                强制归档将跳过这些检查，警告中提到的后果仍会发生。
+              </Text>
+            </View>
           )}
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
             <AnchorCompactButton
@@ -1221,19 +1284,12 @@ function WorkspacePopoverMenu({
               onPress={onClose}
             />
             <AnchorCompactButton
-              label={busy ? "归档中..." : "确认归档"}
+              label={busy ? "归档中..." : archiveWarnings ? "强制归档" : "确认归档"}
               borderColor={theme.colors.statusDanger}
               backgroundColor={theme.colors.statusDanger}
               textColor={theme.colors.accentForeground}
               disabled={busy}
-              onPress={() =>
-                void runAction(async () => {
-                  const result = await paseo.workspaces.ref(action.ref).archive();
-                  if (result.error) throw new Error(result.error);
-                  if (!result.archivedAt) throw new Error("主机未确认工作区归档");
-                  toast.show("已归档工作区", { variant: "success" });
-                })
-              }
+              onPress={() => void runArchive(Boolean(archiveWarnings))}
             />
           </View>
         </View>

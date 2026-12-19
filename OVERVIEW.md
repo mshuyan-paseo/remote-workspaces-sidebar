@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.21.5`（舰队统一底线）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.21.5`。
+- 最低 Paseo 版本：`>=0.21.5`（舰队统一底线）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.0`。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
@@ -151,6 +151,10 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 - 纠偏 v0.9.4 起「新 daemon 不再写 `local-credential`」的过时表述：经 0.21.5 宿主源码核实（bootstrap 无条件 `writeLocalCredential`、`paseo.pid` 无 `ownerEndpoint` 字段），0.21.5 仍无条件写 `local-credential`；legacy listen + local-credential 才是当前实际生效的主路径，owner IPC 轨为前向兼容保留（休眠分支），文档不再将其描述为 0.21.5 主路径。凭据读取的缺失容错保持不变。
 - 版本底线统一提高到 `>=0.21.5`（舰队统一底线；此前为跨端底线 min(PC 0.21.5, 移动端 0.21.4)）。
 - 私有项目移除执行器、跨主机执行器池与手写 WS 协议层零改动（用户未选 F1，执行器为 #13413 上游缺口下的唯一合法解）；非环回拒拨与 UNC 拒绝等安全边界不变。
+- 适配 Paseo 0.22.0（派单 34-S1）：SDK 三包 `@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` pin 升到 `0.22.0`（含 lock）；`requirements.paseo` 保持 `>=0.21.5`。
+- 工作区归档接入 0.22.0 safer-archive：首次「确认归档」由宿主跑安全检查（运行中代理、即将删除的目录内容、插件 `workspace.archive.before` 警告）；被阻止时不做任何变更，弹窗保留并逐条展示宿主返回的 `warnings`（插件警告冠插件名），按钮变为「强制归档」，二次明确确认后才以 `archive({ force: true })` 跳过检查重试。未声明警告能力的旧宿主（0.21.6）首次确认即归档，行为不变；无警告的错误仍按原 toast 提示。
+- 本地「将同时停止 N 个正在运行/等待中的代理」预检保留为确认前的即时提示（覆盖旧宿主与宿主内置检查不计的 waiting 代理）；宿主警告到达后让位隐藏。官方 `inspectWorkspaceArchive` 仅在低层 `DaemonClient` 上，插件公开面（`PaseoApi` / `PluginPaseoApi`）未暴露，故权威警告取自 `archive()` 响应而非自制预检替代。
+- 测试 harness 新增 `workspaceArchiveImpl` 注入归档结果，mock `archive(options)` 记录并透传 options；新增 3 个 ui-structure 用例（阻止→警告→强制、无警告错误、旧宿主直接成功）。
 
 ## 版本说明
 
