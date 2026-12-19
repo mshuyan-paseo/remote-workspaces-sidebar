@@ -156,6 +156,15 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ## 版本说明
 
+### Unreleased
+
+- Dispatch 65-E (C1/C2/C6): synced check-docs / check-log-sanitize gates and the precise check-requirements skip-detection; configured paseoGates.sanitizers; added the missing v0.10.1 version note below (C1 drift fix).
+
+### v0.10.1（2026-12-20）— 项目移除未知结果不重发（G3，派单 51-C）+ 门禁同步
+
+- 派单 51-C G3：项目移除「未知结果不重发」统一客户端与服务端契约（传输中断且请求可能已发出时保守不换路重发，提示核对）。
+- 派单 53 门禁同步：check-requirements 门禁、精确 ASAR pickle 读取、脱敏 local-daemon-connection。
+
 ### v0.10.0（2026-12-19）— 适配 Paseo 0.22.0 safer-archive + 托管安装门禁（R13，派单 34-S1/36-S1）
 
 - SDK 三包 `@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` pin 升到 `0.22.0`（含 lock）；`requirements.paseo` 保持 `>=0.21.5`（舰队统一底线，未提高）。
