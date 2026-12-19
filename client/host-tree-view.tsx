@@ -1,4 +1,9 @@
-import type { PaseoArchiveWarning } from "@getpaseo/client";
+// WorkspaceArchiveWarning is the protocol contract behind PaseoWorkspaceArchiveResult.warnings
+// (@getpaseo/client re-exports it as PaseoArchiveWarning). Import it from protocol, not client:
+// the host compiler exempts type-only @getpaseo/protocol/* imports from local resolution, while
+// @getpaseo/client is a devDependency absent from managed installs (npm ci --omit=dev) and a
+// type-only import of it hard-fails the host compile (dispatch 34-S1 addendum managed simulation).
+import type { WorkspaceArchiveWarning } from "@getpaseo/protocol/messages";
 import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   type PluginHostSummary,
@@ -1019,7 +1024,7 @@ function WorkspacePopoverMenu({
   // agents, directory contents about to be deleted, plugin checks). A blocked
   // attempt changes nothing; the warnings stay visible in the popover until the
   // user explicitly forces a second attempt. Older hosts never send warnings.
-  const [archiveWarnings, setArchiveWarnings] = useState<PaseoArchiveWarning[] | null>(null);
+  const [archiveWarnings, setArchiveWarnings] = useState<WorkspaceArchiveWarning[] | null>(null);
 
   if (!workspace) return null;
 
