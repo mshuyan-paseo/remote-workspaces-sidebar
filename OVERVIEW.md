@@ -151,3 +151,12 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 - 纠偏 v0.9.4 起「新 daemon 不再写 `local-credential`」的过时表述：经 0.21.5 宿主源码核实（bootstrap 无条件 `writeLocalCredential`、`paseo.pid` 无 `ownerEndpoint` 字段），0.21.5 仍无条件写 `local-credential`；legacy listen + local-credential 才是当前实际生效的主路径，owner IPC 轨为前向兼容保留（休眠分支），文档不再将其描述为 0.21.5 主路径。凭据读取的缺失容错保持不变。
 - 版本底线统一提高到 `>=0.21.5`（舰队统一底线；此前为跨端底线 min(PC 0.21.5, 移动端 0.21.4)）。
 - 私有项目移除执行器、跨主机执行器池与手写 WS 协议层零改动（用户未选 F1，执行器为 #13413 上游缺口下的唯一合法解）；非环回拒拨与 UNC 拒绝等安全边界不变。
+
+## 版本说明
+
+### v0.9.7（2026-12-19）— 共享本机守护进程连接模块 + 项目移除多监听解析（R10，派单 27A/29A）
+
+- 接入舰队共享 `server/local-daemon-connection.ts`（sync-gates 同步，5 仓逐字节一致，仅依赖 node: 内置模块）。`server/project-remover.ts` 的 `resolvePaseoHome`/`resolveOwnerEndpoint`/`resolveDaemonEndpoint`/`readLocalCredential` 委托该模块（保留精确规范化 URL 与通配映射、owner IPC 校验与安全边界）。
+- 项目移除的本机 daemon 解析支持多监听地址：新增 `resolveListenEndpoint`，对 `paseo.pid.listen` 逗号拆分（如 cage `127.0.0.1:6767,127.0.0.1:6768`）取首个本地候选，修复此前只认单个地址的限制；非本地候选仍拒拨。
+- 文字更正：`client/tree-model.ts` 将 projectless（projectId:null）表述改为「0.21.6 之后的版本（截至 0.21.6 尚未包含）」，防御代码 workspaceProjectRef 保留。
+- 新增 `tests/local-daemon-connection.test.mjs` 回归（多监听/null 就绪/非回环/owner 优先/规范化/owner 拒绝）。既有测试与门禁保留。升 patch：缺陷修复+内部重构；`requirements.paseo` 保持 `>=0.21.5`，SDK pin 不变。
