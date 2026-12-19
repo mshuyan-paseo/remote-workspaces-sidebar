@@ -1,0 +1,84 @@
+# Workspace Host Tree — 原始需求档案
+
+- 插件 ID：`remote-workspaces-sidebar`
+- 最后更新：`2026-12-20`
+- 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
+
+## 需求条目
+
+### REQ-01：多主机项目与工作区汇总到一个侧边栏视图
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` 功能表与架构段。
+- 原始需求：用户能在一个侧边栏里按主机或按状态查看多台主机上的项目与工作区，支持跨主机搜索、排序、置顶、重命名、复制路径/分支、归档与项目移除；后台工作区默认隐藏但其下有未归档活跃会话时强制显示；空主机与离线主机仍保留分组。
+- 验收场景与真实宿主契约：
+  1. 真实宿主 `useWorkspaces`/`useProjects`/`useHosts`/`useAgents` 官方订阅投影分组；树模型纯函数按主机分组保留空/离线主机，过滤后台与归档中工作区。
+  2. 等待状态直接依托宿主原生 `waiting` 指示器与 `waitingOn` 计数，插件不自行推导或覆写状态。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/tree-model.test.mjs` :: `groups projects and workspaces by host, keeping empty and offline hosts`
+  - `tests/tree-model.test.mjs` :: `filters out background and archiving workspaces`
+  - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: waiting workspace renders a static Clock glyph`
+
+### REQ-02：偏好保存串行化、冲突合并与搁浅补存
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` 偏好保存段。
+- 原始需求：视图/排序/折叠/文字大小偏好以 device 作用域保存；快速连续修改不丢失（乐观本地文档+单一在途保存+合并下一批）；保存被拒先在较新文档上重放一次，再拒则回退宿主文档并提示冲突；设置短暂不可用期间搁浅的变更在恢复 ready 后自动补存。
+- 验收场景与真实宿主契约：
+  1. 真实 `useSettings().save(values, revision)` 整文档对 revision 写入只回 true/false；控制器同一时刻仅一个在途保存，后续修改合并进下一批并用上次保存后宿主发布的 revision。
+  2. 折叠键剪枝仅在主机目录加载完成后进行，项目键只在归属主机在线且项目列表已到达（ref 或权威空应答）后裁剪；离线/加载中的主机键全保留。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/preference-sync.test.mjs` :: `quick successive changes are merged and each save uses the latest revision`
+  - `tests/preference-sync-recovery.test.mjs` :: `stranded queue is flushed automatically when settings recover`
+  - `tests/project-list-readiness.test.mjs` :: `online host with an empty store probes once and confirms on an empty answer`
+
+### REQ-03：项目移除多执行器故障转移（连接前失败）
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` 移除执行路径段；G3-03 修订见 dispatch 51-C。
+- 原始需求：移除项目只删 Paseo 项目记录并归档其工作区，不动磁盘文件。每个主机插件实例注册绑定自身 daemon 的执行器；目标主机在线时优先由其直接执行，否则按 serverId 排序由其他在线主机经 hosts.route 转发；已知离线/连接中/出错主机不被联系；连接前失败（执行器不可用、本机 daemon 不可达、中继路由不可用）故障转移到下一在线执行器。
+- 验收场景与真实宿主契约：
+  1. 真实 `shouldFailoverToNextCandidate` 对 RWS_LOCAL_DAEMON_UNAVAILABLE 总是换路、RWS_ROUTE_UNAVAILABLE 仅中继换路、执行器不可用英文文本换路；目标主机离线不重试。
+  2. 仅目标在线且某执行器主机仍 connecting 时有限次重试；空池且全离线快速失败。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/project-removal.test.mjs` :: `shouldFailoverToNextCandidate fails over on pre-connection executor and local daemon errors`
+  - `tests/project-removal.test.mjs` :: `executeProjectRemoval fails over on executor-unavailable and coded local daemon errors`
+  - `tests/project-removal.test.mjs` :: `executeProjectRemoval never retries when the target host is offline`
+
+### REQ-04：项目移除未知结果不重发
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20 `paseo-island/dispatch-51c-agy-rws-fix.md` §二.1 G3-03；依据 `artifacts/goal-zero/r1-audit-G3.md` G3-03）。
+- 原始需求：移除请求可能已发出并生效后的中断一律按结果未知保守处理——不自动换另一执行器重发可能已生效的不可逆移除，向用户清晰提示刷新核对项目状态。服务端请求发出后连接/路由中断报 RWS_RESPONSE_TIMEOUT；客户端 SDK 传输中断（Transport not connected / DAEMON_CONNECTION_LOST）同样不换路、不退避重试，与连接前失败正常故障转移明确区分。
+- 验收场景与真实宿主契约：
+  1. 真实 `shouldFailoverToNextCandidate` 对传输断开（含 DAEMON_CONNECTION_LOST 与嵌套 cause）返回 false；`executeProjectRemoval` 立即抛出、不调用下一执行器、不 sleep 重试；`formatProjectRemovalError` 输出「结果未知，未自动重发，请刷新核对项目状态」。
+  2. 服务端 project-remover requestSent 后中断报 RWS_RESPONSE_TIMEOUT（最终态）；连接前失败（执行器/daemon/路由不可用）仍正常故障转移。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/project-removal.test.mjs` :: `G3-03: shouldFailoverToNextCandidate never resends on a transport disconnect`
+  - `tests/project-removal.test.mjs` :: `G3-03: executeProjectRemoval does not fail over to a relay on a transport drop`
+  - `tests/project-removal.test.mjs` :: `G3-03: formatProjectRemovalError reports an unknown outcome on a transport drop`
+  - `tests/project-remover-ws.test.mjs` :: `uncoded server prose never fails over; transport drops are unknown`
+
+### REQ-05：0.22.0 安全归档警告与强归档二次确认
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` v0.10.0 段、`CHANGELOG` 归档警告/强制功能。
+- 原始需求：归档工作区时宿主可能以警告阻止（如有运行中代理）；首次确认让宿主跑安全检查，被阻止时弹层保留并显示宿主警告，确认按钮变为显式「强制归档」二次确认（force 跳过检查）；无警告错误仍 toast 并保留普通确认；旧宿主（无 warnings 字段）首次确认直接归档。
+- 验收场景与真实宿主契约：
+  1. 真实 0.22.0 `paseo.workspaces.ref().archive()` 响应携带 warnings；插件归档警告钩子经宿主 workspace-archive-check 聚合进归档结果；force 第二次确认才跳过检查。
+  2. 旧宿主响应无 warnings 字段时首次确认直接成功（向后兼容，requirements.paseo 保持 >=0.21.5）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: a host-blocked archive shows the warnings and forces only after an explicit second confirm`
+  - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: an archive error without warnings still toasts and keeps the normal confirm`
+  - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: a host without archive warnings archives on the first confirm`
+
+## 非目标与显式取舍
+
+- 只使用公开插件 API，不依赖 Paseo 内部状态、React Fiber 或 DOM 结构（客户端跨 RN/Web）。
+- 移除项目不动磁盘文件，只删 Paseo 项目记录并归档工作区。
+- 不依赖低层 DaemonClient 的 inspectWorkspaceArchive（公开 PaseoWorkspaceApi 未暴露）；归档警告取自公开 archive() 响应。
+- 传输中断按未知结果保守停手（G3-03），牺牲自动重试便利换取不重复发送可能已生效的不可逆移除。
+
+## 需求变更记录
+
+- `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-03 未知结果不重发，客户端传输断开不再故障转移/重试）；REQ-03 修订为仅连接前失败故障转移、重试仅由 connecting 主机驱动；REQ-01/02/05 为历史需求忠实还原（待用户核对）；G3-07 同步 tree-model 注释至 0.22.0 SDK 事实并移除冗余 cast。对应提交：dispatch 51-C dev 修复（G3-03/07）。

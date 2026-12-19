@@ -153,7 +153,7 @@ test("a code wins over route-flavoured wording", () => {
   assert.equal(shouldFailoverToNextCandidate(error, false), false);
 });
 
-test("uncoded messages from this plugin's server never fail over; SDK transport errors still do", () => {
+test("uncoded server prose never fails over; transport drops are unknown; pre-connection executor failures fail over", () => {
   // Since v0.7.2 the LEGACY_* Chinese text fallbacks are removed: an uncoded
   // message (e.g. from a downgraded pre-0.7.1 server) is an unknown failure —
   // no failover, no resend, which is the conservative direction.
@@ -163,14 +163,16 @@ test("uncoded messages from this plugin's server never fail over; SDK transport 
   assert.equal(shouldFailoverToNextCandidate(new Error("等待目标主机 srv_x 移除项目响应超时"), false), false);
   assert.equal(shouldFailoverToNextCandidate(new Error("本机拒绝移除该项目"), true), false);
   assert.equal(shouldFailoverToNextCandidate(new Error("something else"), true), false);
-  // The SDK's own transport failures keep failing over.
-  assert.equal(shouldFailoverToNextCandidate(new Error("Transport not connected"), true), true);
-  assert.equal(shouldFailoverToNextCandidate(new Error("Transport not connected"), false), true);
-  assert.equal(shouldFailoverToNextCandidate(new Error("Plugin has stopped"), false), true);
-  assert.equal(shouldFailoverToNextCandidate(new Error("Paseo host is disconnected: srv_x"), false), true);
+  // G3-03: a transport disconnect means the request may already have been sent and applied —
+  // an unknown outcome, never failover-resend an irreversible removal.
+  assert.equal(shouldFailoverToNextCandidate(new Error("Transport not connected"), true), false);
+  assert.equal(shouldFailoverToNextCandidate(new Error("Transport not connected"), false), false);
   const lost = new Error("connection lost");
   lost.code = "DAEMON_CONNECTION_LOST";
-  assert.equal(shouldFailoverToNextCandidate(lost, true), true);
+  assert.equal(shouldFailoverToNextCandidate(lost, true), false);
+  // Pre-connection executor-unavailable signals (the handler never ran, nothing was sent) fail over.
+  assert.equal(shouldFailoverToNextCandidate(new Error("Plugin has stopped"), false), true);
+  assert.equal(shouldFailoverToNextCandidate(new Error("Paseo host is disconnected: srv_x"), false), true);
 });
 
 test("RemovalError messages carry the code and helpers round-trip it", () => {

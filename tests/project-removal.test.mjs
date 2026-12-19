@@ -225,9 +225,8 @@ test("selectRemovalCandidates falls back to the caller's invoke only when the po
 // Failover decision
 // ---------------------------------------------------------------------------
 
-test("shouldFailoverToNextCandidate fails over on transport, executor and local daemon errors", () => {
+test("shouldFailoverToNextCandidate fails over on pre-connection executor and local daemon errors", () => {
   const failovers = [
-    transportError(),
     new Error("Unknown plugin RPC remote-workspaces-sidebar.remove-project"),
     new Error("Plugin has stopped"),
     new Error("Paseo host is disconnected"),
@@ -237,11 +236,23 @@ test("shouldFailoverToNextCandidate fails over on transport, executor and local 
     new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "本机 Paseo daemon local-credential 凭据格式无效"),
     new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "未检测到运行中的 Paseo daemon 监听地址（paseo.pid 缺失或无效）"),
     new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "Paseo daemon 连接已关闭"),
-    withCauseHops(transportError(), 2),
   ];
   for (const error of failovers) {
     assert.equal(shouldFailoverToNextCandidate(error, true), true, String(error));
     assert.equal(shouldFailoverToNextCandidate(error, false), true, String(error));
+  }
+});
+
+test("G3-03: shouldFailoverToNextCandidate never resends on a transport disconnect (unknown outcome)", () => {
+  const unknown = [
+    transportError(),
+    { code: "DAEMON_CONNECTION_LOST" },
+    withCauseHops(transportError(), 2),
+    new Error("等待目标主机 srv_x 移除项目响应超时", { cause: transportError() }),
+  ];
+  for (const error of unknown) {
+    assert.equal(shouldFailoverToNextCandidate(error, true), false, String(error));
+    assert.equal(shouldFailoverToNextCandidate(error, false), false, String(error));
   }
 });
 
@@ -301,6 +312,9 @@ test("shouldFailoverToNextCandidate never fails over on business rejections or p
     new Error("等待目标主机 srv_x 移除项目响应超时"),
     new Error("等待本机移除项目响应超时"),
     new Error("something else went wrong"),
+    // G3-03: a transport disconnect is an unknown outcome (request may have been applied), final.
+    transportError(),
+    { code: "DAEMON_CONNECTION_LOST" },
   ];
   for (const error of final) {
     assert.equal(shouldFailoverToNextCandidate(error, true), false, String(error));
@@ -311,10 +325,9 @@ test("shouldFailoverToNextCandidate never fails over on business rejections or p
   assert.equal(shouldFailoverToNextCandidate(wrapped, false), false);
   const codedWrap = new Error("RPC failed", { cause: new RemovalError("RWS_RESPONSE_TIMEOUT", "…") });
   assert.equal(shouldFailoverToNextCandidate(codedWrap, false), false);
-  // Without a code there is no timeout signal left; the retained SDK transport
-  // rule sees the transport cause and fails over (v0.7.2 contract).
+  // G3-03: an uncoded transport cause is an unknown outcome and never fails over, even under prose.
   const uncodedWithTransportCause = new Error("等待目标主机 srv_x 移除项目响应超时", { cause: transportError() });
-  assert.equal(shouldFailoverToNextCandidate(uncodedWithTransportCause, false), true);
+  assert.equal(shouldFailoverToNextCandidate(uncodedWithTransportCause, false), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -350,21 +363,21 @@ test("executeProjectRemoval uses the online target host directly", async () => {
   assert.equal(hooks.attempts.length, 1);
 });
 
-test("executeProjectRemoval fails over from the target to an online relay on transport errors", async () => {
+test("G3-03: executeProjectRemoval does not fail over to a relay on a transport drop (unknown outcome)", async () => {
   const company = makeExecutor(COMPANY, "company");
   company.failWith(transportError);
   const laptop = makeExecutor(LAPTOP, "laptop");
   const home = makeExecutor(HOME, "home");
   const hooks = trackingHooks();
-  const result = await executeProjectRemoval(
-    baseOptions([home, company, laptop], [HOME, COMPANY, LAPTOP], { ...hooks }),
+  await assert.rejects(
+    executeProjectRemoval(baseOptions([home, company, laptop], [HOME, COMPANY, LAPTOP], { ...hooks })),
+    (error) => isTransportDisconnectedError(error),
   );
-  assert.deepEqual(result, { removedWorkspaceIds: ["laptop"] });
   assert.equal(company.calls.length, 1);
-  assert.equal(laptop.calls.length, 1);
-  assert.deepEqual(laptop.calls[0], { serverId: COMPANY.serverId, projectId: "proj_1" });
+  assert.equal(laptop.calls.length, 0, "a potentially-applied removal must not be resent via another executor");
   assert.equal(home.calls.length, 0);
-  assert.deepEqual(hooks.sleeps, [], "a successful failover needs no retry wait");
+  assert.deepEqual(hooks.sleeps, []);
+  assert.deepEqual(hooks.retries, []);
 });
 
 test("executeProjectRemoval fails over on executor-unavailable and coded local daemon errors", async () => {
@@ -507,26 +520,26 @@ test("executeProjectRemoval fast-fails when every pool host is offline", async (
   assert.equal(home.calls.length + laptop.calls.length, 0);
 });
 
-test("executeProjectRemoval retries a round of transport failures and re-reads the pool", async () => {
-  const home = makeExecutor(HOME, "home");
+test("executeProjectRemoval retries a round of pre-connection failures and re-reads the pool", async () => {
   const company = makeExecutor(COMPANY, "company");
   const laptop = makeExecutor(LAPTOP, "laptop");
   let round = 0;
   company.behaveWith(async () => {
-    if (round++ === 0) throw transportError();
+    if (round++ === 0) throw new Error("Plugin has stopped");
     return { removedWorkspaceIds: ["late"] };
   });
-  laptop.failWith(() => transportError("Transport not connected"));
-  const hooks = trackingHooks();
+  // G3-03: a reconnecting pool host (not a transport drop) authorizes the bounded retry round.
+  let hosts = [COMPANY, { ...LAPTOP, status: "connecting" }];
+  const hooks = trackingHooks(async () => { hosts = [COMPANY, LAPTOP]; });
   const result = await executeProjectRemoval(
-    baseOptions([home, company, laptop], [HOME, COMPANY, LAPTOP], { ...hooks }),
+    baseOptions([company, laptop], hosts, { ...hooks, getHosts: () => hosts }),
   );
   assert.deepEqual(result, { removedWorkspaceIds: ["late"] });
   assert.deepEqual(hooks.sleeps, [1000]);
   assert.deepEqual(hooks.retries, [[1, 2]]);
   assert.equal(hooks.attempts.length, 2, "onAttempting runs once per round");
-  assert.equal(laptop.calls.length, 1);
-  assert.equal(home.calls.length, 0);
+  assert.equal(company.calls.length, 2);
+  assert.equal(laptop.calls.length, 0, "the connecting host is not contacted until it is online");
 });
 
 test("executeProjectRemoval retries while a pool host is connecting even without a transport error", async () => {
@@ -608,17 +621,22 @@ test("executeProjectRemoval honours getHosts over the static hostOnline flag", a
 test("executeProjectRemoval exhausts retries and throws the last error", async () => {
   const company = makeExecutor(COMPANY, "company");
   const laptop = makeExecutor(LAPTOP, "laptop");
+  const reconnecting = makeExecutor({ serverId: "srv_reconnecting", label: "重连中", status: "connecting" }, "reconnecting");
   let count = 0;
-  const fail = () => transportError(`Transport not connected (attempt ${++count})`);
+  const fail = () => new Error(`Plugin has stopped (attempt ${++count})`);
   company.failWith(fail);
   laptop.failWith(fail);
+  // G3-03: a pool host that stays "connecting" authorizes bounded retries; pre-connection failures
+  // fail over across candidates. A transport drop would instead be final (no retry).
+  const hosts = [COMPANY, LAPTOP, { serverId: "srv_reconnecting", label: "重连中", status: "connecting" }];
   const hooks = trackingHooks();
   await assert.rejects(
-    executeProjectRemoval(baseOptions([company, laptop], [COMPANY, LAPTOP], { ...hooks })),
+    executeProjectRemoval(baseOptions([company, laptop, reconnecting], hosts, { ...hooks })),
     /attempt 6\)$/,
   );
   assert.equal(company.calls.length, 3);
   assert.equal(laptop.calls.length, 3);
+  assert.equal(reconnecting.calls.length, 0, "a connecting host is never contacted");
   assert.deepEqual(hooks.sleeps, [1000, 2000]);
   assert.deepEqual(hooks.retries, [
     [1, 2],
@@ -653,11 +671,6 @@ test("executeProjectRemoval stops before the next candidate when cancelled", asy
 
 test("executeProjectRemoval uses the bound fallback invoke when the pool is empty", async () => {
   const fallback = makeExecutor("fallback");
-  let round = 0;
-  fallback.behaveWith(async () => {
-    if (round++ === 0) throw transportError();
-    return { removedWorkspaceIds: ["fallback"] };
-  });
   const hooks = trackingHooks();
   const result = await executeProjectRemoval(
     baseOptions([], [COMPANY], {
@@ -667,10 +680,28 @@ test("executeProjectRemoval uses the bound fallback invoke when the pool is empt
     }),
   );
   assert.deepEqual(result, { removedWorkspaceIds: ["fallback"] });
-  assert.equal(fallback.calls.length, 2);
-  assert.deepEqual(hooks.sleeps, [1000]);
-  assert.deepEqual(hooks.retries, [[1, 2]]);
-  assert.equal(hooks.attempts.length, 2);
+  assert.equal(fallback.calls.length, 1);
+  assert.deepEqual(hooks.sleeps, []);
+  assert.deepEqual(hooks.retries, []);
+});
+
+test("G3-03: a transport drop on the bound fallback is an unknown outcome — no retry, no resend", async () => {
+  const fallback = makeExecutor("fallback");
+  fallback.failWith(() => transportError());
+  const hooks = trackingHooks();
+  await assert.rejects(
+    executeProjectRemoval(
+      baseOptions([], [COMPANY], {
+        ...hooks,
+        getPoolEntries: () => [],
+        fallbackInvoke: fallback.invoke,
+      }),
+    ),
+    (error) => isTransportDisconnectedError(error),
+  );
+  assert.equal(fallback.calls.length, 1, "a potentially-applied removal is never resent");
+  assert.deepEqual(hooks.sleeps, []);
+  assert.deepEqual(hooks.retries, []);
 });
 
 test("executeProjectRemoval with an empty pool still honours cancellation", async () => {
@@ -695,14 +726,21 @@ test("executeProjectRemoval with an empty pool still honours cancellation", asyn
 
 test("executeProjectRemoval really waits when no sleep is injected", async () => {
   const company = makeExecutor(COMPANY, "company");
+  const laptop = makeExecutor(LAPTOP, "laptop");
   let round = 0;
   company.behaveWith(async () => {
-    if (round++ === 0) throw transportError();
+    if (round++ === 0) throw new Error("Plugin has stopped");
     return { removedWorkspaceIds: ["ok"] };
   });
+  // G3-03: a reconnecting pool host authorizes the retry; no sleep is injected so the real one waits.
+  let hosts = [COMPANY, { ...LAPTOP, status: "connecting" }];
   const started = Date.now();
   await executeProjectRemoval(
-    baseOptions([company], [COMPANY], { retryDelaysMs: [20] }),
+    baseOptions([company, laptop], hosts, {
+      getHosts: () => hosts,
+      retryDelaysMs: [20],
+      onRetrying: () => { hosts = [COMPANY, LAPTOP]; },
+    }),
   );
   assert.ok(Date.now() - started >= 15, "the default sleep should have waited");
 });
@@ -748,10 +786,10 @@ test("formatProjectRemovalError gives the generic hint when no plugin host label
   );
 });
 
-test("formatProjectRemovalError explains a transport drop on online plugin hosts", () => {
+test("G3-03: formatProjectRemovalError reports an unknown outcome on a transport drop (no auto-resend)", () => {
   assert.equal(
     formatProjectRemovalError(transportError(), { hostOnline: true, hosts: formatHosts }),
-    "与在线侧边栏插件宿主的连接暂时中断，已自动重试仍未恢复，请稍候重试，或点击下方复制 CLI 命令在目标主机执行。",
+    "移除请求可能已发出但连接中断，结果未知，未自动重发。请刷新核对项目状态后再决定是否重试，或点击下方复制 CLI 命令在目标主机执行。",
   );
 });
 

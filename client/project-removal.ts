@@ -190,10 +190,15 @@ const EXECUTOR_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
  * by its code alone: a broken local daemon always fails over, an unavailable
  * route only when the failing candidate was a forwarding relay, and a target
  * rejection or a post-send timeout is final because another path cannot help
- * or the request may already have been applied. Uncoded errors fall back to
- * the SDK's transport messages only; bare prose from a downgraded pre-0.7.1
- * server is an unknown failure and never fails over (the LEGACY_* text
- * fallbacks were removed in v0.7.2 once every host ran v0.7.1 or later).
+ * or the request may already have been applied.
+ *
+ * G3-03: a transport disconnect (`isTransportDisconnectedError`) is treated as
+ * "the request may already have been sent and applied" — an UNKNOWN outcome.
+ * It never fails over to another executor (resending an irreversible removal
+ * that may have taken effect could double-apply it); the caller surfaces a
+ * "refresh and verify" hint instead. Only pre-connection executor-unavailable
+ * signals (the handler never ran, so nothing was sent) fail over. Bare prose
+ * from a downgraded pre-0.7.1 server is an unknown failure and never fails over.
  */
 export function shouldFailoverToNextCandidate(error: unknown, isDirectTarget: boolean): boolean {
   const code = removalErrorCodeOf(error);
@@ -207,7 +212,6 @@ export function shouldFailoverToNextCandidate(error: unknown, isDirectTarget: bo
         return false;
     }
   }
-  if (isTransportDisconnectedError(error)) return true;
   if (anyMessageMatches(error, EXECUTOR_UNAVAILABLE_PATTERNS)) return true;
   return false;
 }
@@ -265,15 +269,16 @@ export async function executeProjectRemoval(
 
     let allowRetry: boolean;
     if (candidates.length > 0) {
-      let sawTransportDisconnect = false;
       options.onAttempting?.();
       for (const candidate of candidates) {
         try {
           return await candidate.invoke(input);
         } catch (error) {
+          // G3-03: a transport disconnect is an unknown outcome (request may have been applied) and
+          // is rethrown immediately — never failover-resend, never retry. Only pre-connection
+          // executor-unavailable / coded route failures fail over to the next candidate.
           if (!shouldFailoverToNextCandidate(error, candidate.isDirectTarget)) throw error;
           lastError = error;
-          if (isTransportDisconnectedError(error)) sawTransportDisconnect = true;
           if (isCancelled()) throw lastError;
         }
       }
@@ -281,7 +286,7 @@ export async function executeProjectRemoval(
       const hasConnectingPoolHost = poolEntries.some(
         (entry) => statusOf(hosts, entry.serverId) === "connecting",
       );
-      allowRetry = sawTransportDisconnect || hasConnectingPoolHost;
+      allowRetry = hasConnectingPoolHost;
     } else {
       // Pool is non-empty but none of its known hosts is online right now.
       const seen = new Set<string>();
@@ -347,7 +352,9 @@ export function formatProjectRemovalError(
   }
 
   if (isTransportDisconnectedError(error)) {
-    return "与在线侧边栏插件宿主的连接暂时中断，已自动重试仍未恢复，请稍候重试，或点击下方复制 CLI 命令在目标主机执行。";
+    // G3-03: the request may already have been sent and applied before the transport dropped.
+    // The outcome is unknown and nothing is resent automatically — ask the user to refresh and verify.
+    return "移除请求可能已发出但连接中断，结果未知，未自动重发。请刷新核对项目状态后再决定是否重试，或点击下方复制 CLI 命令在目标主机执行。";
   }
 
   // Server failures reach the user without transport wrapping or codes.

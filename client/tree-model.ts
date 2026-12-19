@@ -20,16 +20,16 @@ export const PROJECTLESS_GROUP_LABEL = "独立工作区";
 
 /**
  * The workspace's project ref, or `null` for a projectless workspace. Paseo
- * versions after 0.21.6 (not yet included as of 0.21.6) deliver `project: null`
- * (and null `projectId` / `projectDisplayName` / `projectRootPath`) for
- * workspaces created without a project; the pinned 0.21.6 SDK still types
- * `project` as non-null, so the nullable read goes through this single widening
- * helper instead of scattered casts.
+ * delivers `project: null` (and null `projectId` / `projectDisplayName` /
+ * `projectRootPath`) for workspaces created without a project. The pinned 0.22.0
+ * SDK already types `project` as `ProjectRef | null`, so the former widening cast
+ * is gone; this helper is retained as the single named accessor for the
+ * projectless read so callers never scatter nullable handling.
  */
 export function workspaceProjectRef(
   ws: Pick<PluginWorkspaceSnapshot, "project">,
 ): ProjectRef | null {
-  return (ws.project as ProjectRef | null) ?? null;
+  return ws.project ?? null;
 }
 
 const ACTIVE_PRIORITY: Record<WorkspaceIndicator, number> = {
