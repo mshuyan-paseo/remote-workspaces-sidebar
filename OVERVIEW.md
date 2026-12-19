@@ -151,12 +151,18 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 - 纠偏 v0.9.4 起「新 daemon 不再写 `local-credential`」的过时表述：经 0.21.5 宿主源码核实（bootstrap 无条件 `writeLocalCredential`、`paseo.pid` 无 `ownerEndpoint` 字段），0.21.5 仍无条件写 `local-credential`；legacy listen + local-credential 才是当前实际生效的主路径，owner IPC 轨为前向兼容保留（休眠分支），文档不再将其描述为 0.21.5 主路径。凭据读取的缺失容错保持不变。
 - 版本底线统一提高到 `>=0.21.5`（舰队统一底线；此前为跨端底线 min(PC 0.21.5, 移动端 0.21.4)）。
 - 私有项目移除执行器、跨主机执行器池与手写 WS 协议层零改动（用户未选 F1，执行器为 #13413 上游缺口下的唯一合法解）；非环回拒拨与 UNC 拒绝等安全边界不变。
-- 适配 Paseo 0.22.0（派单 34-S1）：SDK 三包 `@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` pin 升到 `0.22.0`（含 lock）；`requirements.paseo` 保持 `>=0.21.5`。
-- 工作区归档接入 0.22.0 safer-archive：首次「确认归档」由宿主跑安全检查（运行中代理、即将删除的目录内容、插件 `workspace.archive.before` 警告）；被阻止时不做任何变更，弹窗保留并逐条展示宿主返回的 `warnings`（插件警告冠插件名），按钮变为「强制归档」，二次明确确认后才以 `archive({ force: true })` 跳过检查重试。未声明警告能力的旧宿主（0.21.6）首次确认即归档，行为不变；无警告的错误仍按原 toast 提示。
-- 本地「将同时停止 N 个正在运行/等待中的代理」预检保留为确认前的即时提示（覆盖旧宿主与宿主内置检查不计的 waiting 代理）；宿主警告到达后让位隐藏。官方 `inspectWorkspaceArchive` 仅在低层 `DaemonClient` 上，插件公开面（`PaseoApi` / `PluginPaseoApi`）未暴露，故权威警告取自 `archive()` 响应而非自制预检替代。
-- 测试 harness 新增 `workspaceArchiveImpl` 注入归档结果，mock `archive(options)` 记录并透传 options；新增 3 个 ui-structure 用例（阻止→警告→强制、无警告错误、旧宿主直接成功）。
 
 ## 版本说明
+
+### v0.10.0（2026-12-19）— 适配 Paseo 0.22.0 safer-archive + 托管安装门禁（R13，派单 34-S1/36-S1）
+
+- SDK 三包 `@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` pin 升到 `0.22.0`（含 lock）；`requirements.paseo` 保持 `>=0.21.5`（舰队统一底线，未提高）。
+- 工作区归档接入 0.22.0 safer-archive：首次「确认归档」由宿主跑安全检查（运行中代理、即将删除的目录内容、插件 `workspace.archive.before` 警告）；被阻止时不做任何变更，弹窗保留并逐条展示宿主返回的 `warnings`（插件警告冠插件名），按钮变为「强制归档」，二次明确确认后才以 `archive({ force: true })` 跳过检查重试。未声明警告能力的旧宿主（0.21.6）首次确认即归档，行为不变；无警告的错误仍按原 toast 提示。
+- 本地「将同时停止 N 个正在运行/等待中的代理」预检保留为确认前的即时提示（覆盖旧宿主与宿主内置检查不计的 waiting 代理）；宿主警告到达后让位隐藏。官方 `inspectWorkspaceArchive` 仅在低层 `DaemonClient` 上，插件公开面（`PaseoApi` / `PluginPaseoApi`）未暴露，故权威警告取自 `archive()` 响应。
+- 托管安装兼容：归档警告类型改从 `@getpaseo/protocol/messages` 导入 `WorkspaceArchiveWarning`（type-only）。宿主编译器对 type-only 的 `@getpaseo/protocol/*` 导入豁免本地解析；而 `@getpaseo/client` 是 devDep、`npm ci --omit=dev` 不装且不在外部化豁免名单，type-only 导入它会在托管编译硬失败。**本仓未引入 zod-aot 运行时依赖**：源码无 protocol/client 运行时导入，编译不触及 protocol 0.22.0 的 `ws-outbound.aot.d.ts → zod-aot` 声明链；托管模拟实测 zod-aot 未安装下编译 PASS、bundle 0 处 zod-aot（舰队 zod-aot pin 仅适用于运行时拖入该链的仓库）。
+- 同步舰队托管安装门禁 `scripts/check-host-compile.mjs --managed-install`（派单 36，sync-gates 同步）：复制插件树 → `npm ci --omit=dev` → 真实宿主编译器编译，捕获 dev 树隐藏的类型依赖。
+- 测试 harness 新增 `workspaceArchiveImpl` 注入归档结果，mock `archive(options)` 记录并透传 options；新增 3 个 ui-structure 用例（阻止→警告→强制、无警告错误、旧宿主直接成功）。
+- 升 **minor**：归档警告/强制功能用到 0.22.0 才有的 `archive({force})` 与 `result.warnings` API（派单 36 步骤 3「用到 0.22.0 才有 API → minor」），非纯兼容修复；`requirements.paseo` 未提高，旧宿主优雅降级。
 
 ### v0.9.7（2026-12-19）— 共享本机守护进程连接模块 + 项目移除多监听解析（R10，派单 27A/29A）
 
