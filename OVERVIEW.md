@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.21.5`（舰队统一底线）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.0`。
+- 最低 Paseo 版本：`>=0.21.5`（舰队统一底线）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.1`。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
@@ -159,6 +159,7 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 ### Unreleased
 
 - Dispatch 65-E (C1/C2/C6): synced check-docs / check-log-sanitize gates and the precise check-requirements skip-detection; configured paseoGates.sanitizers; added the missing v0.10.1 version note below (C1 drift fix).
+- 派单 76-C：SDK 对齐 Paseo `0.22.1`（`@getpaseo/protocol` 运行时依赖与 `@getpaseo/plugin` / `@getpaseo/client` devDependency 三包 `0.22.0` → `0.22.1`，lock 同步，未引入 `zod-aot`），运行时零改动；`@getpaseo/protocol/messages` 规范导入路径保持不变；清单要求保持 `>=0.21.5`。真实 `0.22.1` 宿主只读核验：21/21 锚点 PASS；protocol 0.22.1 运行时依赖仅 `semver`/`zod`，`ws-outbound.aot` 产物不再导入 `zod-aot`；SDK `client/contracts.d.ts` 与 `server/lifecycle.d.ts` 与 `0.22.0` 字节级一致；safer-archive 警告/强制归档契约复核未变。
 
 ### v0.10.1（2026-12-20）— 项目移除未知结果不重发（G3，派单 51-C）+ 门禁同步
 

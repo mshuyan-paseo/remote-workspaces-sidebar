@@ -10,12 +10,12 @@
     "test:ui-structure": "node --experimental-strip-types --import ./scripts/ui-structure/node-test-adapter.mjs --test tests/ui-structure/*.test.ts"
   },
   "dependencies": {
-    "@getpaseo/protocol": "0.22.0",
+    "@getpaseo/protocol": "0.22.1",
     "ws": "8.23.2"
   },
   "devDependencies": {
-    "@getpaseo/client": "0.22.0",
-    "@getpaseo/plugin": "0.22.0",
+    "@getpaseo/client": "0.22.1",
+    "@getpaseo/plugin": "0.22.1",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.3.1",
