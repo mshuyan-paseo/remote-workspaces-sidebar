@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-20`
+- 最后更新：`2026-12-20`（派单 82-A：L2 根治 + REQ-01/REQ-05 补齐真实 UI E2E 绑定）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -13,11 +13,16 @@
 - 验收场景与真实宿主契约：
   1. 真实宿主 `useWorkspaces`/`useProjects`/`useHosts`/`useAgents` 官方订阅投影分组；树模型纯函数按主机分组保留空/离线主机，过滤后台与归档中工作区。
   2. 等待状态直接依托宿主原生 `waiting` 指示器与 `waitingOn` 计数，插件不自行推导或覆写状态。
+  3. 真实无头浏览器侧边栏视图：多主机分组/空主机保留/搜索过滤/排序切换/置顶/折叠展开/复制路径全真实点击可达；偏好连续快速点击合并为单在途保存且 revision 递进（派单 82-A G8）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/tree-model.test.mjs` :: `groups projects and workspaces by host, keeping empty and offline hosts`
   - `tests/tree-model.test.mjs` :: `filters out background and archiving workspaces`
   - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: waiting workspace renders a static Clock glyph`
+  - `tests/browser/ui.test.mjs` :: `I1: 多主机分组保留空主机与离线主机`
+  - `tests/browser/ui.test.mjs` :: `I1: 搜索过滤真实输入与清空`
+  - `tests/browser/ui.test.mjs` :: `I1: 折叠展开与全部折叠真实点击`
+  - `tests/browser/ui.test.mjs` :: `I5: 偏好连续快速点击合并保存`
 
 ### REQ-02：偏好保存串行化、冲突合并与搁浅补存
 - 状态：`active`
@@ -66,11 +71,16 @@
 - 验收场景与真实宿主契约：
   1. 真实 0.22.0/0.22.1 `paseo.workspaces.ref().archive()` 响应携带 warnings（0.22.1 SDK `PaseoArchiveWarning[]` 与宿主 workspace-archive-check 复核未变）；插件归档警告钩子经宿主 workspace-archive-check 聚合进归档结果；force 第二次确认才跳过检查。
   2. 旧宿主响应无 warnings 字段时首次确认直接成功（向后兼容，requirements.paseo 保持 >=0.21.5）。
+  3. 贴边菜单有界：AnchorMenu 最大高度 `max(120, windowHeight-2*margin)`，内容区 ScrollView 可滚动、底部确认按钮行 flexShrink:0 固定；400px 矮窗 + xxlarge 字号 + ≥4 条宿主警告（及移除失败长诊断）下「强制归档/确认移除」完整在窗内真实可点击，警告文本可滚动触达；定位计算不把顶部挤出屏外（派单 82-A L2 根治）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: a host-blocked archive shows the warnings and forces only after an explicit second confirm`
   - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: an archive error without warnings still toasts and keeps the normal confirm`
   - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: a host without archive warnings archives on the first confirm`
+  - `tests/browser/ui.test.mjs` :: `I2: 归档两步确认`
+  - `tests/browser/ui.test.mjs` :: `I3/L2: 400px 矮窗 xxlarge ≥4 条警告`
+  - `tests/browser/ui.test.mjs` :: `I3/L2: 移除失败长诊断 + CLI 复制行`
+  - `tests/anchor-menu.test.mjs` :: `computePopoverPosition keeps the top on-screen when the estimate exceeds the window`
 
 ## 非目标与显式取舍
 
@@ -81,5 +91,6 @@
 
 ## 需求变更记录
 
+- `2026-12-20`（派单 82-A）：L2 根治——AnchorMenu 增加有界最大高度 `max(120, windowHeight-2*margin)` 与内容区 ScrollView（flexGrow:0/flexShrink:1），重命名/归档/移除确认的按钮行移入 flexShrink:0 固定 footer 槽，永不被裁出窗口；anchor-position 定位高度同步 clamp，超高估计不再退化顶部 clamp。新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（tests/browser，仅 devDependencies 引入 playwright-core + react-dom，系统 Edge 无头回退）：REQ-01 补齐侧边栏全交互与偏好合并保存绑定（验收场景 3），REQ-05 补齐矮窗大字号多警告 L2 回归与定位退化分支绑定（验收场景 3）；verify:ui 串入 npm test。对应提交：dispatch 82-A dev 修复（L2 + G8）。
 - `2026-12-20`：派单 76-C（四机升级 Paseo 0.22.1 后 SDK 对齐，仅推 dev 不发版）：`@getpaseo/protocol` 运行时依赖与 `@getpaseo/plugin` / `@getpaseo/client` devDependency 三包 0.22.0 → 0.22.1，lock 同步（未引入 zod-aot；protocol 0.22.1 的 zod-aot 仅为其上游 devDependency，`ws-outbound.aot.d.ts` 已不含 zod-aot 导入）；`@getpaseo/protocol/messages` 规范导入路径保持不变；OVERVIEW 头部 SDK 基线同步 0.22.1，Unreleased 追加 76-C 条目；REQ-05 现时态口径加注 0.22.1 复核（历史版本条目原文保留）。真实 0.22.1 宿主只读核验：21/21 锚点 PASS；SDK client/contracts.d.ts 与 server/lifecycle.d.ts 与 0.22.0 字节级一致；归档警告类型导出与 archive(options) 契约在位。运行时零改动，测试绑定不变。
 - `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-03 未知结果不重发，客户端传输断开不再故障转移/重试）；REQ-03 修订为仅连接前失败故障转移、重试仅由 connecting 主机驱动；REQ-01/02/05 为历史需求忠实还原（待用户核对）；G3-07 同步 tree-model 注释至 0.22.0 SDK 事实并移除冗余 cast。对应提交：dispatch 51-C dev 修复（G3-03/07）。

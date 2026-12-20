@@ -26,8 +26,8 @@ Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个�
 ```
 index.client.tsx                注册侧边栏、设置页、移除执行器；解析本机 serverId
 client/host-tree-view.tsx       侧边栏视图与贴边菜单（React Native 跨端组件）
-client/anchor-menu.tsx          基于锚点矩形定位的弹出菜单
-client/anchor-position.ts       菜单定位计算
+client/anchor-menu.tsx          基于锚点矩形定位的弹出菜单（有界高度 + 内容滚动 + 固定底部操作行）
+client/anchor-position.ts       菜单定位计算（高度按视口 clamp，顶部永不挤出屏外）
 client/tree-model.ts            分组、搜索、排序与状态聚合（纯函数）
 client/text-scale.ts            文字缩放上下文
 client/settings-screen.tsx      设置页
@@ -158,6 +158,7 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ### Unreleased
 
+- 派单 82-A（L2 根治 + G8）：贴边菜单 `AnchorMenu` 增加有界最大高度 `max(120, windowHeight - 2*margin)`，内容区改为可滚动 `ScrollView`（flexGrow:0 / flexShrink:1），重命名/归档/移除确认的底部按钮行移入 flexShrink:0 固定 footer 槽——矮窗口（如 400px）+ 大字号（xxlarge）+ 多条宿主归档警告或移除失败长诊断时，「强制归档 / 确认移除」永不裁出窗外，警告文本可滚动触达；`anchor-position` 定位高度同步 clamp，超高估计不再把顶部挤出屏外。新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（`tests/browser`，仅 devDependencies 引入 `playwright-core` + `react-dom`，系统 Edge 无头回退）：多主机分组/空主机保留/搜索/排序/置顶/折叠/复制路径、归档两步确认（无 force→警告→force）、400px+xxlarge+≥4 警告 L2 回归（先红后绿）、移除失败长诊断同型、偏好快速连打单在途合并保存；`verify:ui` 串入 `npm test` 并 5 连跑 0 失败。运行时依赖零改动；真实 0.22.1 宿主编译与 `--managed-install` PASS。移动抽屉手势/Android 返回键关闭为真机专属项（M4），待用户确认。
 - Dispatch 65-E (C1/C2/C6): synced check-docs / check-log-sanitize gates and the precise check-requirements skip-detection; configured paseoGates.sanitizers; added the missing v0.10.1 version note below (C1 drift fix).
 - 派单 76-C：SDK 对齐 Paseo `0.22.1`（`@getpaseo/protocol` 运行时依赖与 `@getpaseo/plugin` / `@getpaseo/client` devDependency 三包 `0.22.0` → `0.22.1`，lock 同步，未引入 `zod-aot`），运行时零改动；`@getpaseo/protocol/messages` 规范导入路径保持不变；清单要求保持 `>=0.21.5`。真实 `0.22.1` 宿主只读核验：21/21 锚点 PASS；protocol 0.22.1 运行时依赖仅 `semver`/`zod`，`ws-outbound.aot` 产物不再导入 `zod-aot`；SDK `client/contracts.d.ts` 与 `server/lifecycle.d.ts` 与 `0.22.0` 字节级一致；safer-archive 警告/强制归档契约复核未变。
 

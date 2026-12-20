@@ -1095,6 +1095,65 @@ function WorkspacePopoverMenu({
           ? 186
           : 150;
 
+  // Fixed bottom action rows (L2, dispatch 82-A): rendered in AnchorMenu's
+  // flexShrink:0 footer slot so warnings / big text / short viewports can never
+  // push the confirm action out of bounds. Padding mirrors the original
+  // in-content placement (content padding 6 + gap 8).
+  const footerRowStyle = {
+    flexDirection: "row" as const,
+    justifyContent: "flex-end" as const,
+    gap: 6,
+    paddingHorizontal: 6,
+    paddingBottom: 6,
+    paddingTop: 8,
+  };
+  const renameFooter = (
+    <View style={footerRowStyle}>
+      <AnchorCompactButton
+        label="取消"
+        borderColor={theme.colors.border}
+        backgroundColor="transparent"
+        textColor={theme.colors.foreground}
+        disabled={busy}
+        onPress={onClose}
+      />
+      <AnchorCompactButton
+        label={busy ? "保存中..." : "保存"}
+        borderColor={theme.colors.accent}
+        backgroundColor={theme.colors.accent}
+        textColor={theme.colors.accentForeground}
+        disabled={busy}
+        onPress={() =>
+          void runAction(async () => {
+            const next = action.kind === "rename" ? action.draft.trim() : "";
+            await paseo.workspaces.ref(action.ref).setTitle(next || null);
+            toast.show("名称已更新", { variant: "success" });
+          })
+        }
+      />
+    </View>
+  );
+  const archiveFooter = (
+    <View style={footerRowStyle}>
+      <AnchorCompactButton
+        label="取消"
+        borderColor={theme.colors.border}
+        backgroundColor="transparent"
+        textColor={theme.colors.foreground}
+        disabled={busy}
+        onPress={onClose}
+      />
+      <AnchorCompactButton
+        label={busy ? "归档中..." : archiveWarnings ? "强制归档" : "确认归档"}
+        borderColor={theme.colors.statusDanger}
+        backgroundColor={theme.colors.statusDanger}
+        textColor={theme.colors.accentForeground}
+        disabled={busy}
+        onPress={() => void runArchive(Boolean(archiveWarnings))}
+      />
+    </View>
+  );
+
   return (
     <AnchorMenu
       anchor={action.anchor}
@@ -1103,6 +1162,7 @@ function WorkspacePopoverMenu({
       busy={busy}
       theme={theme}
       onClose={onClose}
+      footer={action.kind === "rename" ? renameFooter : action.kind === "archive" ? archiveFooter : undefined}
     >
       {action.kind === "menu" && (
         <View>
@@ -1207,30 +1267,6 @@ function WorkspacePopoverMenu({
               backgroundColor: theme.colors.surface1,
             }}
           />
-          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
-            <AnchorCompactButton
-              label="取消"
-              borderColor={theme.colors.border}
-              backgroundColor="transparent"
-              textColor={theme.colors.foreground}
-              disabled={busy}
-              onPress={onClose}
-            />
-            <AnchorCompactButton
-              label={busy ? "保存中..." : "保存"}
-              borderColor={theme.colors.accent}
-              backgroundColor={theme.colors.accent}
-              textColor={theme.colors.accentForeground}
-              disabled={busy}
-              onPress={() =>
-                void runAction(async () => {
-                  const next = action.draft.trim();
-                  await paseo.workspaces.ref(action.ref).setTitle(next || null);
-                  toast.show("名称已更新", { variant: "success" });
-                })
-              }
-            />
-          </View>
         </View>
       )}
 
@@ -1279,24 +1315,6 @@ function WorkspacePopoverMenu({
               </Text>
             </View>
           )}
-          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
-            <AnchorCompactButton
-              label="取消"
-              borderColor={theme.colors.border}
-              backgroundColor="transparent"
-              textColor={theme.colors.foreground}
-              disabled={busy}
-              onPress={onClose}
-            />
-            <AnchorCompactButton
-              label={busy ? "归档中..." : archiveWarnings ? "强制归档" : "确认归档"}
-              borderColor={theme.colors.statusDanger}
-              backgroundColor={theme.colors.statusDanger}
-              textColor={theme.colors.accentForeground}
-              disabled={busy}
-              onPress={() => void runArchive(Boolean(archiveWarnings))}
-            />
-          </View>
         </View>
       )}
     </AnchorMenu>
@@ -1377,6 +1395,39 @@ function ProjectPopoverMenu({
       ? (action.errorMessage ? 268 : 140) + (activeAgentWarning ? 24 : 0)
       : 84;
   const cliDeleteCommand = `paseo project delete ${action.ref.id}`;
+
+  // Fixed bottom action row (L2, dispatch 82-A): the long failure diagnostic
+  // and the CLI copy row scroll above it; the confirm/retry action stays
+  // reachable inside the window at any text size / viewport height.
+  const removeFooter = (
+    <View
+      style={{
+        flexDirection: "row",
+        justifyContent: "flex-end",
+        gap: 6,
+        paddingHorizontal: 6,
+        paddingBottom: 6,
+        paddingTop: 8,
+      }}
+    >
+      <AnchorCompactButton
+        label="取消"
+        borderColor={theme.colors.border}
+        backgroundColor="transparent"
+        textColor={theme.colors.foreground}
+        disabled={busy}
+        onPress={onClose}
+      />
+      <AnchorCompactButton
+        label={busy ? (retrying ? "重连中..." : "移除中...") : "确认移除"}
+        borderColor={theme.colors.statusDanger}
+        backgroundColor={theme.colors.statusDanger}
+        textColor={theme.colors.accentForeground}
+        disabled={busy}
+        onPress={() => void handleConfirmRemove()}
+      />
+    </View>
+  );
 
   const handleCopyPath = async () => {
     if (busy) return;
@@ -1462,6 +1513,7 @@ function ProjectPopoverMenu({
       busy={busy}
       theme={theme}
       onClose={onClose}
+      footer={action.kind === "remove" ? removeFooter : undefined}
     >
       {action.kind === "menu" && (
         <View>
@@ -1532,24 +1584,6 @@ function ProjectPopoverMenu({
               />
             </View>
           )}
-          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
-            <AnchorCompactButton
-              label="取消"
-              borderColor={theme.colors.border}
-              backgroundColor="transparent"
-              textColor={theme.colors.foreground}
-              disabled={busy}
-              onPress={onClose}
-            />
-            <AnchorCompactButton
-              label={busy ? (retrying ? "重连中..." : "移除中...") : "确认移除"}
-              borderColor={theme.colors.statusDanger}
-              backgroundColor={theme.colors.statusDanger}
-              textColor={theme.colors.accentForeground}
-              disabled={busy}
-              onPress={() => void handleConfirmRemove()}
-            />
-          </View>
         </View>
       )}
     </AnchorMenu>

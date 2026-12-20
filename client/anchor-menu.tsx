@@ -1,11 +1,14 @@
 import type { PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useEffect, useState } from "react";
-import { Modal, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
 import { useScaleSize } from "./text-scale.ts";
 
 export { type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
+
+/** Viewport margin kept in sync with computePopoverPosition's default. */
+const VIEWPORT_MARGIN = 8;
 
 export function AnchorMenu({
   anchor,
@@ -15,6 +18,7 @@ export function AnchorMenu({
   theme,
   onClose,
   children,
+  footer,
 }: {
   anchor: AnchorRect;
   width: number;
@@ -23,6 +27,13 @@ export function AnchorMenu({
   theme: PluginSidebarViewProps["theme"];
   onClose: () => void;
   children: ReactNode;
+  /**
+   * Fixed bottom action row (confirm/cancel). Rendered OUTSIDE the scrollable
+   * content with flexShrink:0 so it is never pushed out of the window, no
+   * matter how many host warnings or how large the text size (L2, dispatch
+   * 82-A). The scrollable children above carry the variable-length content.
+   */
+  footer?: ReactNode;
 }) {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
@@ -32,6 +43,10 @@ export function AnchorMenu({
   }, [anchor.x, anchor.y, width]);
 
   const effectiveWidth = Math.min(width, Math.max(160, windowWidth - 16));
+  // Bounded menu height: long warning lists / big text sizes / short windows
+  // must never grow the menu past the viewport. The content area scrolls and
+  // the footer row stays fixed, so the confirm action is always reachable.
+  const maxMenuHeight = Math.max(120, windowHeight - 2 * VIEWPORT_MARGIN);
   const position = computePopoverPosition({
     anchor,
     menuWidth: effectiveWidth,
@@ -70,6 +85,7 @@ export function AnchorMenu({
             left: position.left,
             top: position.top,
             width: effectiveWidth,
+            maxHeight: maxMenuHeight,
             borderRadius: 10,
             borderWidth: 1,
             borderColor: theme.colors.border,
@@ -83,7 +99,13 @@ export function AnchorMenu({
             elevation: 8,
           }}
         >
-          {children}
+          <ScrollView
+            style={{ flexGrow: 0, flexShrink: 1 }}
+            keyboardShouldPersistTaps="handled"
+          >
+            {children}
+          </ScrollView>
+          {footer != null && <View style={{ flexShrink: 0 }}>{footer}</View>}
         </View>
       </View>
     </Modal>
