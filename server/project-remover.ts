@@ -24,6 +24,12 @@ import {
  * are pure transport/routing and must fail fast so another executor can be tried.
  * Tightened (dispatch 100-D) so connect/handshake + remove-response stays strictly
  * under the host's 30s invoke RPC cap: 5s + 22s = 27s <= 28s.
+ *
+ * RWS-F1 (dispatch 102-B): per-phase budgets alone are NOT enough — the real chain
+ * stacks several serial 5s phases (connect, stale-fallback connect, hello,
+ * route-open, inner hello) before the 22s remove wait, so the worst-case sum can
+ * exceed the host cap. Every phase is therefore ALSO clamped to the remaining time
+ * of the single overall deadline below (`DEFAULT_OVERALL_BUDGET_MS`).
  */
 export const DEFAULT_TIMEOUT_MS = 5_000;
 /**
@@ -38,6 +44,20 @@ export const DEFAULT_TIMEOUT_MS = 5_000;
  * first. 22s leaves headroom for the connect/handshake phases within 28s.
  */
 export const DEFAULT_REMOVE_TIMEOUT_MS = 22_000;
+/**
+ * RWS-F1 (dispatch 102-B): ONE absolute deadline for the WHOLE removeProjectOnHost
+ * call, shared by every async wait phase (connect, stale-fallback connect, hello,
+ * route-open, inner hello, remove response). The host rejects an invoke RPC at 30s
+ * with a bare "Plugin RPC timed out" and does NOT cancel the handler, so the total
+ * budget must stay strictly under 30s no matter how the phases stack: 27s < 30s.
+ * Each phase waits at most `min(phaseBudget, remaining)`; once the budget is
+ * exhausted the call throws the structured code of the phase it reached (pre-send
+ * RWS_LOCAL_DAEMON_UNAVAILABLE / RWS_ROUTE_UNAVAILABLE, post-send
+ * RWS_RESPONSE_TIMEOUT) so the structured error always beats the host cap.
+ * An explicit `options.timeoutMs` keeps its custom (test) behavior: it overrides
+ * BOTH phase budgets and serves as the overall budget of the call.
+ */
+export const DEFAULT_OVERALL_BUDGET_MS = 27_000;
 const LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 interface DaemonPidInfo {
@@ -377,7 +397,7 @@ function createMessageReader(ws: DaemonSocket, timeoutMs: number) {
     );
   });
 
-  const waitForOpen = () =>
+  const waitForOpen = (waitTimeoutMs: number = timeoutMs) =>
     new Promise<void>((resolveOpen, rejectOpen) => {
       if (ws.readyState === SOCKET_OPEN) {
         resolveOpen();
@@ -392,7 +412,7 @@ function createMessageReader(ws: DaemonSocket, timeoutMs: number) {
         rejectOpen(
           new RemovalError("RWS_LOCAL_DAEMON_UNAVAILABLE", "连接本机 Paseo daemon 超时"),
         );
-      }, timeoutMs);
+      }, waitTimeoutMs);
       const onOpen = () => {
         cleanup();
         resolveOpen();
@@ -510,6 +530,13 @@ async function localDaemon<T>(step: () => Promise<T> | T): Promise<T> {
  * `DEFAULT_REMOVE_TIMEOUT_MS` (22 s). Both stay strictly under the host's 30s
  * invoke RPC cap so the structured timeout wins. An explicit `options.timeoutMs`
  * overrides BOTH phases.
+ *
+ * RWS-F1 (dispatch 102-B): the whole call additionally shares ONE absolute
+ * deadline (`DEFAULT_OVERALL_BUDGET_MS`, 27 s < 30 s host cap). Every async wait
+ * phase is clamped to `min(phaseBudget, remaining)` and an exhausted budget throws
+ * the structured code of the phase it reached BEFORE the host's bare 30s timeout,
+ * no matter how connect/handshake/route phases stack. An explicit
+ * `options.timeoutMs` keeps its custom behavior and doubles as the overall budget.
  */
 export async function removeProjectOnHost({
   serverId,
@@ -519,6 +546,19 @@ export async function removeProjectOnHost({
 }: RemoveProjectOptions): Promise<{ removedWorkspaceIds: string[] }> {
   const handshakeTimeoutMs = timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const removeTimeoutMs = timeoutMs ?? DEFAULT_REMOVE_TIMEOUT_MS;
+  // RWS-F1: one absolute deadline for the entire call; every phase below shares it.
+  const overallDeadline = Date.now() + (timeoutMs ?? DEFAULT_OVERALL_BUDGET_MS);
+  const remainingMs = () => overallDeadline - Date.now();
+  /** Clamp a phase budget to the remaining overall time; an exhausted budget fails fast. */
+  const phaseBudget = (phaseMs: number, code: RemovalErrorCode, label: string): number => {
+    const remaining = remainingMs();
+    if (remaining <= 0) throw new RemovalError(code, label);
+    return Math.min(phaseMs, remaining);
+  };
+  /** Before a send: an exhausted budget is a pre-send failure of the owning channel. */
+  const ensureBudgetBeforeSend = (code: RemovalErrorCode, label: string): void => {
+    if (remainingMs() <= 0) throw new RemovalError(code, label);
+  };
   const targetServerId = serverId.trim();
   const targetProjectId = projectId.trim();
   if (!targetServerId || !targetProjectId) {
@@ -571,7 +611,9 @@ export async function removeProjectOnHost({
       const socket = await localDaemon(() => openDaemonSocket(target));
       const socketReader = createMessageReader(socket, handshakeTimeoutMs);
       try {
-        await socketReader.waitForOpen();
+        await socketReader.waitForOpen(
+          phaseBudget(handshakeTimeoutMs, "RWS_LOCAL_DAEMON_UNAVAILABLE", "连接本机 Paseo daemon 超时"),
+        );
       } catch (error) {
         try {
           socket.close();
@@ -601,6 +643,7 @@ export async function removeProjectOnHost({
     }
 
     // RWS-3: a synchronous send failure is a pre-connection local-daemon failure.
+    ensureBudgetBeforeSend("RWS_LOCAL_DAEMON_UNAVAILABLE", "整次移除预算已用尽，握手请求未发出");
     await localDaemon(() =>
       sendJson(ws!, {
         type: "hello",
@@ -616,6 +659,7 @@ export async function removeProjectOnHost({
       (msg) => isHelloRejection(msg) || isServerInfoSession(msg),
       "等待本机 Paseo daemon 握手超时",
       "RWS_LOCAL_DAEMON_UNAVAILABLE",
+      phaseBudget(handshakeTimeoutMs, "RWS_LOCAL_DAEMON_UNAVAILABLE", "等待本机 Paseo daemon 握手超时"),
     );
     if (isHelloRejection(outerHandshake)) {
       const reason = typeof outerHandshake.reason === "string" ? outerHandshake.reason : "auth_rejected";
@@ -632,6 +676,7 @@ export async function removeProjectOnHost({
       const requestId = randomUUID();
       // RWS-3: wrap the send so a synchronous socket failure becomes a coded
       // pre-connection failure, and only mark requestSent after the send succeeds.
+      ensureBudgetBeforeSend("RWS_LOCAL_DAEMON_UNAVAILABLE", "整次移除预算已用尽，移除请求未发出");
       await localDaemon(() =>
         sendJson(ws!, {
           type: "session",
@@ -651,7 +696,7 @@ export async function removeProjectOnHost({
           (msg.message?.type === "project.remove.response" || msg.message?.type === "error"),
         "等待本机移除项目响应超时",
         "RWS_RESPONSE_TIMEOUT",
-        removeTimeoutMs,
+        phaseBudget(removeTimeoutMs, "RWS_RESPONSE_TIMEOUT", "等待本机移除项目响应超时"),
       );
 
       const payload = response.message?.payload;
@@ -673,6 +718,7 @@ export async function removeProjectOnHost({
 
     const openReqId = randomUUID();
     const scopeId = randomUUID();
+    ensureBudgetBeforeSend("RWS_LOCAL_DAEMON_UNAVAILABLE", "整次移除预算已用尽，路由请求未发出");
     await localDaemon(() =>
       sendJson(ws!, {
         type: "session",
@@ -692,6 +738,7 @@ export async function removeProjectOnHost({
         (msg.message?.type === "hosts.route.open.response" || msg.message?.type === "error"),
       `连接目标主机 ${targetServerId} 超时`,
       "RWS_ROUTE_UNAVAILABLE",
+      phaseBudget(handshakeTimeoutMs, "RWS_ROUTE_UNAVAILABLE", `连接目标主机 ${targetServerId} 超时`),
     );
 
     const openPayload = openResp.message?.payload;
@@ -736,7 +783,8 @@ export async function removeProjectOnHost({
       // RWS-2: one absolute deadline for the whole wait. Irrelevant route frames
       // must NOT reset the budget (the former per-frame nextMatching timer let a
       // chatty route keep the handler alive indefinitely).
-      const deadline = Date.now() + (waitTimeoutMs ?? handshakeTimeoutMs);
+      // RWS-F1: the wait is ALSO clamped to the remaining overall call budget.
+      const deadline = Math.min(Date.now() + (waitTimeoutMs ?? handshakeTimeoutMs), overallDeadline);
       while (true) {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 0) throw new RemovalError(timeoutCode, timeoutLabel);
@@ -773,6 +821,7 @@ export async function removeProjectOnHost({
       }
     };
 
+    ensureBudgetBeforeSend("RWS_ROUTE_UNAVAILABLE", `整次移除预算已用尽，到目标主机 ${targetServerId} 的隧道握手未发出`);
     await sendInner({
       type: "hello",
       clientId: `rws_r_${randomUUID().replace(/-/g, "")}`,
@@ -794,6 +843,7 @@ export async function removeProjectOnHost({
     const removeReqId = randomUUID();
     // RWS-3: only mark requestSent after the send succeeds; a synchronous send
     // failure means the request never left and may fail over to another executor.
+    ensureBudgetBeforeSend("RWS_ROUTE_UNAVAILABLE", `整次移除预算已用尽，到目标主机 ${targetServerId} 的移除请求未发出`);
     await sendInner({
       type: "session",
       message: {

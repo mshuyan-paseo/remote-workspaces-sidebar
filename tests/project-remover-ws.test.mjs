@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { formatProjectRemovalError, shouldFailoverToNextCandidate } from "../client/project-removal.ts";
 import { DEFAULT_REMOVE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, removeProjectOnHost } from "../server/project-remover.ts";
+import * as removerModule from "../server/project-remover.ts";
 import {
   REMOVAL_ERROR_CODES,
   RemovalError,
@@ -645,4 +646,170 @@ test("RWS-3: a socket that throws while sending the routed remove request is a p
     assert.equal(shouldFailoverToNextCandidate(error, false), true, "the request never left: a relay may try the next executor");
     return true;
   });
+});
+
+// ---------------------------------------------------------------------------
+// RWS-F1 (dispatch 102-B): one absolute overall deadline for the WHOLE call.
+// The per-phase budgets (5s handshake / 22s remove) can stack across several
+// serial phases (connect, stale-fallback connect, hello, route-open, inner
+// hello, remove response) past the host's 30s invoke cap. These adversarial
+// regressions build the real worst timing — slow connect + slow handshake +
+// silent remove — and run RED on the pre-fix code (total > 27s / > 30s cap).
+// ---------------------------------------------------------------------------
+
+/**
+ * Drives the mock clock in fixed steps while letting real async I/O (paseo.pid /
+ * credential reads) progress on setImmediate turns. Returns once the outcome
+ * settles or the safety ceiling is reached.
+ */
+async function driveClock(t, settled, { step = 100, maxMs = 50_000 } = {}) {
+  for (let elapsed = 0; elapsed <= maxMs; elapsed += step) {
+    // Drain microtasks/real I/O FIRST so a deadline fired by the previous tick is
+    // observed at the exact mock time it fired (no extra step overshoot).
+    await new Promise((resolve) => setImmediate(resolve));
+    if (settled()) return true;
+    t.mock.timers.tick(step);
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  return settled();
+}
+
+/** Waits for the fake socket to exist WITHOUT advancing the mock clock. */
+async function waitForSocket() {
+  // Real paseo.pid I/O can be slow under full-suite load; turns are cheap and
+  // never advance the mock clock, so wait generously instead of abandoning the
+  // operation (an abandoned call would construct its socket late and pollute
+  // the static instance of the next test).
+  for (let i = 0; i < 5000 && !FakeDaemonSocket.instance; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(FakeDaemonSocket.instance, "the daemon socket must be constructed");
+  return FakeDaemonSocket.instance;
+}
+
+/**
+ * Neutralizes the fake socket's delay-0 auto-open so the test controls exactly
+ * when the transport connects on the mock clock (a genuinely slow connect).
+ */
+function scheduleSlowOpen(socket, atMs) {
+  socket.readyState = FakeDaemonSocket.CLOSING; // the auto-open callback skips non-CONNECTING sockets
+  setTimeout(() => {
+    socket.readyState = FakeDaemonSocket.OPEN;
+    socket.emit("open", {});
+  }, atMs);
+}
+
+test("RWS-F1: the single overall budget is 27s, strictly under the host 30s invoke cap", () => {
+  assert.equal(removerModule.DEFAULT_OVERALL_BUDGET_MS, 27_000, "the whole call shares one explicit overall budget");
+  assert.ok(removerModule.DEFAULT_OVERALL_BUDGET_MS < 30_000, "the overall budget must stay strictly under the host 30s cap");
+  assert.ok(DEFAULT_TIMEOUT_MS + DEFAULT_REMOVE_TIMEOUT_MS <= removerModule.DEFAULT_OVERALL_BUDGET_MS);
+});
+
+test("RWS-F1: slow connect + slow handshake + silent remove still time out within the single overall budget", async (t) => {
+  const { home, serverId } = setup(t);
+  // Mock Date as well so the production absolute overall deadline advances with
+  // the mock clock; every phase below stays INSIDE its old per-phase budget, so
+  // the pre-fix code proceeds and only the serial SUM exceeds the budget.
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  scriptDaemon({
+    serverId,
+    hello: (envelope, socket) => {
+      setTimeout(() => socket.push(serverInfo(serverId)), 4_900); // slow handshake, under the old 5s phase budget
+      return undefined;
+    },
+    remove: () => undefined, // the remove response never arrives
+  });
+  const start = Date.now();
+  let outcome = null;
+  const promise = removeProjectOnHost({ serverId, projectId: "proj_1", paseoHome: home }).then(
+    (value) => { outcome = { value }; },
+    (error) => { outcome = { error }; },
+  );
+  const socket = await waitForSocket();
+  scheduleSlowOpen(socket, 4_900); // slow connect, under the old 5s phase budget
+  assert.ok(await driveClock(t, () => outcome !== null), "the call must settle");
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed <= 27_000, `the whole call must fit the 27s overall budget (took ${elapsed}ms)`);
+  assert.ok(elapsed < 30_000, "the structured timeout must beat the host 30s invoke cap");
+  assert.ok(outcome.error);
+  assert.equal(codeOf(outcome.error), "RWS_RESPONSE_TIMEOUT");
+  assert.equal(shouldFailoverToNextCandidate(outcome.error, true), false, "unknown outcome: never resend");
+  assert.equal(socket.sent.filter((envelope) => envelope.message?.type === "project.remove.request").length, 1);
+  await promise;
+});
+
+test("RWS-F1: a slow routed chain (route-open + inner handshake) cannot push the remove wait past the overall budget", async (t) => {
+  const { home } = setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  scriptDaemon({
+    serverId: "srv_local",
+    routeOpen: (message, socket) => {
+      setTimeout(() => socket.push(session("hosts.route.open.response", { requestId: message.requestId, routeId: "route-1" })), 4_900);
+      return undefined;
+    },
+    inner: (frame, socket) => {
+      if (frame.type === "hello") {
+        setTimeout(() => socket.push(session("hosts.route.frame", {
+          subscriptionId: "route-1",
+          data: JSON.stringify(serverInfo("srv_target")),
+        })), 4_900);
+      }
+      return undefined; // the routed remove response never arrives
+    },
+  });
+  const start = Date.now();
+  let outcome = null;
+  const promise = removeProjectOnHost({ serverId: "srv_target", projectId: "proj_1", paseoHome: home }).then(
+    (value) => { outcome = { value }; },
+    (error) => { outcome = { error }; },
+  );
+  const socket = await waitForSocket();
+  assert.ok(await driveClock(t, () => outcome !== null), "the routed call must settle");
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed <= 27_000, `the whole routed call must fit the 27s overall budget (took ${elapsed}ms)`);
+  assert.ok(elapsed < 30_000, "the structured timeout must beat the host 30s invoke cap");
+  assert.ok(outcome.error);
+  assert.equal(codeOf(outcome.error), "RWS_RESPONSE_TIMEOUT");
+  assert.equal(shouldFailoverToNextCandidate(outcome.error, false), false, "unknown outcome: never resend through another executor");
+  assert.equal(
+    socket.sent.filter((envelope) => {
+      if (envelope.message?.type !== "hosts.route.frame.request") return false;
+      return JSON.parse(envelope.message.data).message?.type === "project.remove.request";
+    }).length,
+    1,
+  );
+  await promise;
+});
+
+test("RWS-F1: budget exhausted before the route-open send is a pre-send local failure that may fail over", async (t) => {
+  const { home } = setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  scriptDaemon({
+    serverId: "srv_local",
+    hello: (envelope, socket) => {
+      setTimeout(() => socket.push(serverInfo("srv_local")), 600); // consumes the rest of the explicit 1000ms budget
+      return undefined;
+    },
+    routeOpen: () => undefined,
+  });
+  const start = Date.now();
+  let outcome = null;
+  const promise = removeProjectOnHost({ serverId: "srv_target", projectId: "proj_1", paseoHome: home, timeoutMs: 1000 }).then(
+    (value) => { outcome = { value }; },
+    (error) => { outcome = { error }; },
+  );
+  const socket = await waitForSocket();
+  scheduleSlowOpen(socket, 400);
+  assert.ok(await driveClock(t, () => outcome !== null), "the call must settle");
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed <= 1000, `the explicit overall budget must bound the whole call (took ${elapsed}ms)`);
+  assert.ok(outcome.error);
+  assert.equal(codeOf(outcome.error), "RWS_LOCAL_DAEMON_UNAVAILABLE", "nothing was sent: a pre-send failure, not a route/response timeout");
+  assert.equal(shouldFailoverToNextCandidate(outcome.error, false), true, "the request never left: a relay may try the next executor");
+  assert.equal(
+    socket.sent.some((envelope) => envelope.message?.type === "hosts.route.open.request"),
+    false,
+    "no route-open request may be sent once the overall budget is exhausted",
+  );
+  await promise;
 });
