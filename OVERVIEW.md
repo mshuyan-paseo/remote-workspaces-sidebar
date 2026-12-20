@@ -156,7 +156,7 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ## 版本说明
 
-### Unreleased
+### v0.10.2（2026-12-20）
 
 - 派单 82-A（L2 根治 + G8）：贴边菜单 `AnchorMenu` 增加有界最大高度 `max(120, windowHeight - 2*margin)`，内容区改为可滚动 `ScrollView`（flexGrow:0 / flexShrink:1），重命名/归档/移除确认的底部按钮行移入 flexShrink:0 固定 footer 槽——矮窗口（如 400px）+ 大字号（xxlarge）+ 多条宿主归档警告或移除失败长诊断时，「强制归档 / 确认移除」永不裁出窗外，警告文本可滚动触达；`anchor-position` 定位高度同步 clamp，超高估计不再把顶部挤出屏外。新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（`tests/browser`，仅 devDependencies 引入 `playwright-core` + `react-dom`，系统 Edge 无头回退）：多主机分组/空主机保留/搜索/排序/置顶/折叠/复制路径、归档两步确认（无 force→警告→force）、400px+xxlarge+≥4 警告 L2 回归（先红后绿）、移除失败长诊断同型、偏好快速连打单在途合并保存；`verify:ui` 串入 `npm test` 并 5 连跑 0 失败。运行时依赖零改动；真实 0.22.1 宿主编译与 `--managed-install` PASS。移动抽屉手势/Android 返回键关闭为真机专属项（M4），待用户确认。
 - Dispatch 65-E (C1/C2/C6): synced check-docs / check-log-sanitize gates and the precise check-requirements skip-detection; configured paseoGates.sanitizers; added the missing v0.10.1 version note below (C1 drift fix).
