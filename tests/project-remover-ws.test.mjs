@@ -109,7 +109,10 @@ function setup(t, { pid = { listen: "127.0.0.1:6767", serverId: "srv_local" }, c
     globalThis.WebSocket = original;
     rmSync(home, { recursive: true, force: true });
   });
-  return { serverId: "srv_local", home, run: (options) => removeProjectOnHost({ paseoHome: home, timeoutMs: 40, ...options }) };
+  // Real-clock budget for the happy/rejection/close paths: generous enough that
+  // parallel-suite disk I/O can never fake a pre-send timeout (aligned with
+  // project-remover-ipc.test.mjs). Timeout semantics are proven on mock clocks.
+  return { serverId: "srv_local", home, run: (options) => removeProjectOnHost({ paseoHome: home, timeoutMs: 8_000, ...options }) };
 }
 
 const codeOf = (error) => error.code ?? removalCodeFromMessage(error.message);
@@ -242,13 +245,19 @@ test("an unaccepted local response is a final target rejection", async (t) => {
 });
 
 test("a silent local daemon after the request is a response timeout, never a failover", async (t) => {
-  const { run, serverId } = setup(t);
-  scriptDaemon({ serverId, remove: () => undefined });
-  await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
-    assert.equal(codeOf(error), "RWS_RESPONSE_TIMEOUT");
-    assert.equal(shouldFailoverToNextCandidate(error, true), false, "the request may already have been applied");
-    return true;
-  });
+  // Deterministic mock clock (mockRemoval mocks setTimeout AND Date): the silent
+  // daemon produces RWS_RESPONSE_TIMEOUT without any real-clock wait or race.
+  const { promise, outcome } = mockRemoval(t, { timeoutMs: 5000 });
+  // setup() inside mockRemoval resets the send hook, so script the daemon AFTER it.
+  scriptDaemon({ serverId: "srv_local", remove: () => undefined });
+  assert.ok(await driveUntil(t, localRemoveSent), "the remove request must reach the wire");
+  t.mock.timers.tick(5000);
+  await flush();
+  await promise;
+  assert.ok(outcome().error);
+  assert.equal(codeOf(outcome().error), "RWS_RESPONSE_TIMEOUT");
+  assert.equal(shouldFailoverToNextCandidate(outcome().error, true), false, "the request may already have been applied");
+  assert.equal(countLocalRemoveRequests(), 1, "the request is never resent");
 });
 
 test("a missing daemon pid file is a local daemon failure that may fail over", async (t) => {
@@ -343,9 +352,22 @@ test("a route that cannot be opened is a relay-only failure", async (t) => {
 });
 
 test("an inner handshake that never answers is a route failure", async (t) => {
-  const { run, serverId } = setup(t);
-  scriptDaemon({ serverId, ...routed, inner: () => undefined });
-  await assert.rejects(run({ serverId: "srv_target", projectId: "proj_1" }), (error) => codeOf(error) === "RWS_ROUTE_UNAVAILABLE");
+  const { home } = setup(t);
+  // Mock Date as well as setTimeout so the absolute deadlines advance with the
+  // mock clock; the silent inner hello fails deterministically at the 5 s budget.
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let outcome = null;
+  const promise = removeProjectOnHost({ serverId: "srv_target", projectId: "proj_1", paseoHome: home, timeoutMs: 5000 }).then(
+    (value) => { outcome = { value }; },
+    (error) => { outcome = { error }; },
+  );
+  scriptDaemon({ serverId: "srv_local", ...routed, inner: () => undefined });
+  assert.ok(await driveUntil(t, innerHelloSent), "the inner hello must reach the wire");
+  t.mock.timers.tick(5000);
+  await flush();
+  await promise;
+  assert.ok(outcome.error);
+  assert.equal(codeOf(outcome.error), "RWS_ROUTE_UNAVAILABLE");
 });
 
 test("a rejection from the remote target is final", async (t) => {
@@ -436,7 +458,9 @@ const localRemoveSent = () =>
 /** Starts a removal with mock timers and settles the outcome without unhandled rejections. */
 function mockRemoval(t, options) {
   const { home, serverId } = setup(t);
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Mock Date alongside setTimeout so Date.now()-based absolute deadlines
+  // (RWS-F1 overall budget, RWS-2 wait deadline) advance with the mock clock.
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   let outcome = null;
   const promise = removeProjectOnHost({ serverId, projectId: "proj_1", paseoHome: home, ...options }).then(
     (value) => { outcome = { value }; },
@@ -453,6 +477,12 @@ const countRoutedRemoveRequests = () =>
     if (envelope.message?.type !== "hosts.route.frame.request") return false;
     return JSON.parse(envelope.message.data).message?.type === "project.remove.request";
   }).length;
+
+const innerHelloSent = () =>
+  (FakeDaemonSocket.instance?.sent ?? []).some((envelope) => {
+    if (envelope.message?.type !== "hosts.route.frame.request") return false;
+    return JSON.parse(envelope.message.data).type === "hello";
+  });
 
 test("A2-RWS-3 / RWS-1: default constants stay 5 s handshake / 22 s remove-response (under the host 30s cap)", () => {
   assert.equal(DEFAULT_TIMEOUT_MS, 5_000);
