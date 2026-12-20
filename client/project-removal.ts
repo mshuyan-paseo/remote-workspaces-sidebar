@@ -184,6 +184,14 @@ const EXECUTOR_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
+ * RWS-1 (dispatch 100-D): the host's 30s invoke RPC cap rejects a slow removal with
+ * this bare text (it carries no removal code). The host does NOT cancel the invoke
+ * handler, so the removal may still complete in the background — an unknown outcome.
+ * It must never fail over / resend, and the user gets the REQ-04 refresh-and-verify hint.
+ */
+const HOST_RPC_TIMEOUT_PATTERN = /plugin\s+rpc\s+timed\s+out/i;
+
+/**
  * Decides whether to try the next executor after `error`.
  *
  * A coded failure (`[RWS_*]`, see `shared/removal-errors.ts`) is classified
@@ -212,6 +220,8 @@ export function shouldFailoverToNextCandidate(error: unknown, isDirectTarget: bo
         return false;
     }
   }
+  // RWS-1: a host RPC timeout is an unknown outcome — never fail over / resend.
+  if (anyMessageMatches(error, [HOST_RPC_TIMEOUT_PATTERN])) return false;
   if (anyMessageMatches(error, EXECUTOR_UNAVAILABLE_PATTERNS)) return true;
   return false;
 }
@@ -355,6 +365,13 @@ export function formatProjectRemovalError(
     // G3-03: the request may already have been sent and applied before the transport dropped.
     // The outcome is unknown and nothing is resent automatically — ask the user to refresh and verify.
     return "移除请求可能已发出但连接中断，结果未知，未自动重发。请刷新核对项目状态后再决定是否重试，或点击下方复制 CLI 命令在目标主机执行。";
+  }
+
+  // RWS-1: a bare host "Plugin RPC timed out" means the removal may still be running
+  // in the background (the host does not cancel invoke handlers). Treat it as an
+  // unknown outcome (REQ-04): never resend, ask the user to refresh and verify.
+  if (anyMessageMatches(error, [HOST_RPC_TIMEOUT_PATTERN])) {
+    return "移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态。";
   }
 
   // Server failures reach the user without transport wrapping or codes.

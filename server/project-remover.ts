@@ -20,17 +20,24 @@ import {
 } from "./local-daemon-connection.ts";
 
 /**
- * A2-RWS-3: handshake, route-open and inner-handshake budget. These phases are
- * pure transport/routing and must fail fast so another executor can be tried.
+ * A2-RWS-3 / RWS-1: handshake, route-open and inner-handshake budget. These phases
+ * are pure transport/routing and must fail fast so another executor can be tried.
+ * Tightened (dispatch 100-D) so connect/handshake + remove-response stays strictly
+ * under the host's 30s invoke RPC cap: 5s + 22s = 27s <= 28s.
  */
-export const DEFAULT_TIMEOUT_MS = 15_000;
+export const DEFAULT_TIMEOUT_MS = 5_000;
 /**
- * A2-RWS-3: budget for waiting on the `project.remove.response` ONLY. Removing a
- * project archives its workspaces on the target and can legitimately outlast a
- * handshake. Once the request is sent, a timeout still reports the outcome as
- * unknown (`RWS_RESPONSE_TIMEOUT`) and the request is NEVER resent.
+ * A2-RWS-3 / RWS-1: budget for waiting on the `project.remove.response` ONLY.
+ * Removing a project archives its workspaces on the target and can legitimately
+ * outlast a handshake. Once the request is sent, a timeout still reports the
+ * outcome as unknown (`RWS_RESPONSE_TIMEOUT`) and the request is NEVER resent.
+ *
+ * RWS-1 (dispatch 100-D): the host rejects an invoke RPC at 30s with a bare
+ * "Plugin RPC timed out" and does NOT cancel the handler, so this budget must stay
+ * strictly under 30s for the structured RWS_RESPONSE_TIMEOUT to reach the client
+ * first. 22s leaves headroom for the connect/handshake phases within 28s.
  */
-export const DEFAULT_REMOVE_TIMEOUT_MS = 45_000;
+export const DEFAULT_REMOVE_TIMEOUT_MS = 22_000;
 const LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 interface DaemonPidInfo {
@@ -498,9 +505,11 @@ async function localDaemon<T>(step: () => Promise<T> | T): Promise<T> {
  * connection or route means the outcome is unknown: it is reported as
  * `RWS_RESPONSE_TIMEOUT` so the request is never silently repeated.
  *
- * A2-RWS-3 timeouts: handshake/routing default to `DEFAULT_TIMEOUT_MS` (15 s);
- * only the `project.remove.response` wait defaults to `DEFAULT_REMOVE_TIMEOUT_MS`
- * (45 s). An explicit `options.timeoutMs` overrides BOTH phases.
+ * A2-RWS-3 / RWS-1 timeouts: handshake/routing default to `DEFAULT_TIMEOUT_MS`
+ * (5 s); only the `project.remove.response` wait defaults to
+ * `DEFAULT_REMOVE_TIMEOUT_MS` (22 s). Both stay strictly under the host's 30s
+ * invoke RPC cap so the structured timeout wins. An explicit `options.timeoutMs`
+ * overrides BOTH phases.
  */
 export async function removeProjectOnHost({
   serverId,
@@ -591,14 +600,17 @@ export async function removeProjectOnHost({
       token = (await localDaemon(() => readLocalCredential(home))) ?? "";
     }
 
-    sendJson(ws, {
-      type: "hello",
-      clientId: `rws_${randomUUID().replace(/-/g, "")}`,
-      clientType: "cli",
-      protocolVersion: 1,
-      ...(token ? { auth: { kind: "localCredential", token } } : {}),
-      capabilities: {},
-    });
+    // RWS-3: a synchronous send failure is a pre-connection local-daemon failure.
+    await localDaemon(() =>
+      sendJson(ws!, {
+        type: "hello",
+        clientId: `rws_${randomUUID().replace(/-/g, "")}`,
+        clientType: "cli",
+        protocolVersion: 1,
+        ...(token ? { auth: { kind: "localCredential", token } } : {}),
+        capabilities: {},
+      }),
+    );
 
     const outerHandshake = await reader.nextMatching(
       (msg) => isHelloRejection(msg) || isServerInfoSession(msg),
@@ -618,15 +630,19 @@ export async function removeProjectOnHost({
 
     if (targetServerId === localServerId) {
       const requestId = randomUUID();
+      // RWS-3: wrap the send so a synchronous socket failure becomes a coded
+      // pre-connection failure, and only mark requestSent after the send succeeds.
+      await localDaemon(() =>
+        sendJson(ws!, {
+          type: "session",
+          message: {
+            type: "project.remove.request",
+            requestId,
+            projectId: targetProjectId,
+          },
+        }),
+      );
       requestSent = true;
-      sendJson(ws, {
-        type: "session",
-        message: {
-          type: "project.remove.request",
-          requestId,
-          projectId: targetProjectId,
-        },
-      });
 
       const response = await reader.nextMatching(
         (msg) =>
@@ -657,15 +673,17 @@ export async function removeProjectOnHost({
 
     const openReqId = randomUUID();
     const scopeId = randomUUID();
-    sendJson(ws, {
-      type: "session",
-      message: {
-        type: "hosts.route.open.request",
-        requestId: openReqId,
-        serverId: targetServerId,
-        scopeId,
-      },
-    });
+    await localDaemon(() =>
+      sendJson(ws!, {
+        type: "session",
+        message: {
+          type: "hosts.route.open.request",
+          requestId: openReqId,
+          serverId: targetServerId,
+          scopeId,
+        },
+      }),
+    );
 
     const openResp = await reader.nextMatching(
       (msg) =>
@@ -694,17 +712,20 @@ export async function removeProjectOnHost({
     }
     openedRouteId = routeId;
 
-    const sendInner = (payload: unknown) => {
-      sendJson(ws!, {
-        type: "session",
-        message: {
-          type: "hosts.route.frame.request",
-          routeId,
-          data: JSON.stringify(payload),
-          binary: false,
-        },
-      });
-    };
+    // RWS-3: route frames go out over the same local socket; a synchronous send
+    // failure is a pre-connection local-daemon failure (the request never left).
+    const sendInner = (payload: unknown) =>
+      localDaemon(() =>
+        sendJson(ws!, {
+          type: "session",
+          message: {
+            type: "hosts.route.frame.request",
+            routeId,
+            data: JSON.stringify(payload),
+            binary: false,
+          },
+        }),
+      );
 
     const waitInner = async (
       predicate: (inner: EnvelopeMessage) => boolean,
@@ -712,7 +733,13 @@ export async function removeProjectOnHost({
       timeoutCode: RemovalErrorCode,
       waitTimeoutMs?: number,
     ): Promise<EnvelopeMessage> => {
+      // RWS-2: one absolute deadline for the whole wait. Irrelevant route frames
+      // must NOT reset the budget (the former per-frame nextMatching timer let a
+      // chatty route keep the handler alive indefinitely).
+      const deadline = Date.now() + (waitTimeoutMs ?? handshakeTimeoutMs);
       while (true) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw new RemovalError(timeoutCode, timeoutLabel);
         const frame = await reader.nextMatching((msg) => {
           if (msg.type !== "session") return false;
           const m = msg.message;
@@ -729,7 +756,7 @@ export async function removeProjectOnHost({
             extractPayloadString(m.payload, "subscriptionId") === routeId &&
             typeof m.payload?.data === "string"
           );
-        }, timeoutLabel, timeoutCode, waitTimeoutMs);
+        }, timeoutLabel, timeoutCode, remainingMs);
 
         if (frame.message?.type === "hosts.route.closed") {
           throw new RemovalError(
@@ -746,7 +773,7 @@ export async function removeProjectOnHost({
       }
     };
 
-    sendInner({
+    await sendInner({
       type: "hello",
       clientId: `rws_r_${randomUUID().replace(/-/g, "")}`,
       clientType: "cli",
@@ -765,8 +792,9 @@ export async function removeProjectOnHost({
     }
 
     const removeReqId = randomUUID();
-    requestSent = true;
-    sendInner({
+    // RWS-3: only mark requestSent after the send succeeds; a synchronous send
+    // failure means the request never left and may fail over to another executor.
+    await sendInner({
       type: "session",
       message: {
         type: "project.remove.request",
@@ -774,6 +802,7 @@ export async function removeProjectOnHost({
         projectId: targetProjectId,
       },
     });
+    requestSent = true;
 
     const removeResp = await waitInner(
       (inner) =>
@@ -816,7 +845,7 @@ export async function removeProjectOnHost({
   } finally {
     if (ws && ws.readyState === SOCKET_OPEN && openedRouteId) {
       try {
-        sendJson(ws, {
+        sendJson(ws!, {
           type: "session",
           message: { type: "hosts.route.close.request", routeId: openedRouteId },
         });

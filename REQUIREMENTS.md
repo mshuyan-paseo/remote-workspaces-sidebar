@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-20`（派单 82-A：L2 根治 + REQ-01/REQ-05 补齐真实 UI E2E 绑定）
+- 最后更新：`2026-12-20`（派单 100-D：RWS-1/2/3/4 移除超时/绝对 deadline/发送失败根治 + 底线 >=0.22.0）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -44,11 +44,14 @@
 - 验收场景与真实宿主契约：
   1. 真实 `shouldFailoverToNextCandidate` 对 RWS_LOCAL_DAEMON_UNAVAILABLE 总是换路、RWS_ROUTE_UNAVAILABLE 仅中继换路、执行器不可用英文文本换路；目标主机离线不重试。
   2. 仅目标在线且某执行器主机仍 connecting 时有限次重试；空池且全离线快速失败。
+  3. 握手后、发送请求瞬间 socket 同步抛错（请求确未发出）统一包码 RWS_LOCAL_DAEMON_UNAVAILABLE 并正常故障转移；`requestSent` 仅在发送成功后置位（RWS-3，派单 100-D）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/project-removal.test.mjs` :: `shouldFailoverToNextCandidate fails over on pre-connection executor and local daemon errors`
   - `tests/project-removal.test.mjs` :: `executeProjectRemoval fails over on executor-unavailable and coded local daemon errors`
   - `tests/project-removal.test.mjs` :: `executeProjectRemoval never retries when the target host is offline`
+  - `tests/project-remover-ws.test.mjs` :: `RWS-3: a socket that throws while sending the local remove request is a pre-send failure that fails over`
+  - `tests/project-remover-ws.test.mjs` :: `RWS-3: a socket that throws while sending the routed remove request is a pre-send failure that fails over`
 
 ### REQ-04：项目移除未知结果不重发
 - 状态：`active`
@@ -57,12 +60,17 @@
 - 验收场景与真实宿主契约：
   1. 真实 `shouldFailoverToNextCandidate` 对传输断开（含 DAEMON_CONNECTION_LOST 与嵌套 cause）返回 false；`executeProjectRemoval` 立即抛出、不调用下一执行器、不 sleep 重试；`formatProjectRemovalError` 输出「结果未知，未自动重发，请刷新核对项目状态」。
   2. 服务端 project-remover requestSent 后中断报 RWS_RESPONSE_TIMEOUT（最终态）；连接前失败（执行器/daemon/路由不可用）仍正常故障转移。
+  3. 服务端移除响应等待预算严格压在宿主 30s invoke RPC 帽以内（`DEFAULT_TIMEOUT_MS + DEFAULT_REMOVE_TIMEOUT_MS <= 28s`），慢移除时结构化 RWS_RESPONSE_TIMEOUT 先于宿主裸超时返回；极端情况下客户端仍收到裸 `Plugin RPC timed out` 时，`formatProjectRemovalError` 兜底映射为「移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态」且 `shouldFailoverToNextCandidate` 返回 false（RWS-1，派单 100-D）。
+  4. 路由移除等待采用单一绝对 deadline（`Date.now() + 预算`），等待期间持续到达的无关路由帧不延展超时预算，到点即报 RWS_RESPONSE_TIMEOUT（RWS-2，派单 100-D）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/project-removal.test.mjs` :: `G3-03: shouldFailoverToNextCandidate never resends on a transport disconnect`
   - `tests/project-removal.test.mjs` :: `G3-03: executeProjectRemoval does not fail over to a relay on a transport drop`
   - `tests/project-removal.test.mjs` :: `G3-03: formatProjectRemovalError reports an unknown outcome on a transport drop`
   - `tests/project-remover-ws.test.mjs` :: `uncoded server prose never fails over; transport drops are unknown`
+  - `tests/project-remover-ws.test.mjs` :: `RWS-1: the default remove-response budget returns a structured timeout before the host 30s RPC cap`
+  - `tests/project-remover-ws.test.mjs` :: `RWS-2: continuous irrelevant route frames never extend the absolute remove-response deadline`
+  - `tests/project-removal.test.mjs` :: `RWS-1: a bare host 'Plugin RPC timed out' maps to the REQ-04 unknown-outcome guidance and never resends`
 
 ### REQ-05：0.22.0 安全归档警告与强归档二次确认
 - 状态：`active`
@@ -70,7 +78,7 @@
 - 原始需求：归档工作区时宿主可能以警告阻止（如有运行中代理）；首次确认让宿主跑安全检查，被阻止时弹层保留并显示宿主警告，确认按钮变为显式「强制归档」二次确认（force 跳过检查）；无警告错误仍 toast 并保留普通确认；旧宿主（无 warnings 字段）首次确认直接归档。
 - 验收场景与真实宿主契约：
   1. 真实 0.22.0/0.22.1 `paseo.workspaces.ref().archive()` 响应携带 warnings（0.22.1 SDK `PaseoArchiveWarning[]` 与宿主 workspace-archive-check 复核未变）；插件归档警告钩子经宿主 workspace-archive-check 聚合进归档结果；force 第二次确认才跳过检查。
-  2. 旧宿主响应无 warnings 字段时首次确认直接成功（向后兼容，requirements.paseo 保持 >=0.21.5）。
+  2. 旧宿主响应无 warnings 字段时首次确认直接成功（防御性向后兼容；舰队底线已升至 requirements.paseo >=0.22.0）。
   3. 贴边菜单有界：AnchorMenu 最大高度 `max(120, windowHeight-2*margin)`，内容区 ScrollView 可滚动、底部确认按钮行 flexShrink:0 固定；400px 矮窗 + xxlarge 字号 + ≥4 条宿主警告（及移除失败长诊断）下「强制归档/确认移除」完整在窗内真实可点击，警告文本可滚动触达；定位计算不把顶部挤出屏外（派单 82-A L2 根治）。
 - 验证级别：`auto`
 - 自动化验证：
@@ -91,6 +99,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`（派单 100-D）：RWS-1/2/3/4 移除链路根治——超时预算收紧到宿主 30s invoke 帽内（`DEFAULT_TIMEOUT_MS` 15s→5s、`DEFAULT_REMOVE_TIMEOUT_MS` 45s→22s，和 ≤28s）使结构化 RWS_RESPONSE_TIMEOUT 先于宿主裸超时；客户端裸 `Plugin RPC timed out` 兜底映射 REQ-04 中文安全指引且不换路重发；路由等待改单一绝对 deadline（无关帧不重置预算）；本机/路由发送前 socket 同步抛错包码 RWS_LOCAL_DAEMON_UNAVAILABLE、`requestSent` 后置使发送失败正常故障转移；OVERVIEW 连接主路径纠偏 0.22.1（owner IPC 主路径、legacy listen 回退）。底线 `>=0.21.5`→`>=0.22.0`；同步母版门禁 G1-11/G1-12/G1-14。REQ-03/REQ-04 增补最坏时序对抗绑定（先红后绿：红基线 5 项→全绿）；A2-RWS-3 常量契约测试随新预算同步更新（契约变更，非削弱断言）。对应提交：dispatch 100-D dev 修复。
 - `2026-12-20`（派单 82-A）：L2 根治——AnchorMenu 增加有界最大高度 `max(120, windowHeight-2*margin)` 与内容区 ScrollView（flexGrow:0/flexShrink:1），重命名/归档/移除确认的按钮行移入 flexShrink:0 固定 footer 槽，永不被裁出窗口；anchor-position 定位高度同步 clamp，超高估计不再退化顶部 clamp。新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（tests/browser，仅 devDependencies 引入 playwright-core + react-dom，系统 Edge 无头回退）：REQ-01 补齐侧边栏全交互与偏好合并保存绑定（验收场景 3），REQ-05 补齐矮窗大字号多警告 L2 回归与定位退化分支绑定（验收场景 3）；verify:ui 串入 npm test。对应提交：dispatch 82-A dev 修复（L2 + G8）。
 - `2026-12-20`：派单 76-C（四机升级 Paseo 0.22.1 后 SDK 对齐，仅推 dev 不发版）：`@getpaseo/protocol` 运行时依赖与 `@getpaseo/plugin` / `@getpaseo/client` devDependency 三包 0.22.0 → 0.22.1，lock 同步（未引入 zod-aot；protocol 0.22.1 的 zod-aot 仅为其上游 devDependency，`ws-outbound.aot.d.ts` 已不含 zod-aot 导入）；`@getpaseo/protocol/messages` 规范导入路径保持不变；OVERVIEW 头部 SDK 基线同步 0.22.1，Unreleased 追加 76-C 条目；REQ-05 现时态口径加注 0.22.1 复核（历史版本条目原文保留）。真实 0.22.1 宿主只读核验：21/21 锚点 PASS；SDK client/contracts.d.ts 与 server/lifecycle.d.ts 与 0.22.0 字节级一致；归档警告类型导出与 archive(options) 契约在位。运行时零改动，测试绑定不变。
 - `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-03 未知结果不重发，客户端传输断开不再故障转移/重试）；REQ-03 修订为仅连接前失败故障转移、重试仅由 connecting 主机驱动；REQ-01/02/05 为历史需求忠实还原（待用户核对）；G3-07 同步 tree-model 注释至 0.22.0 SDK 事实并移除冗余 cast。对应提交：dispatch 51-C dev 修复（G3-03/07）。

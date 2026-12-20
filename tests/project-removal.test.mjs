@@ -876,3 +876,28 @@ test("formatProjectRemovalError never points at a host-switching settings UI", (
     assert.doesNotMatch(message, /切换到在线/, message);
   }
 });
+
+// ---------------------------------------------------------------------------
+// RWS-1 (dispatch 100-D): the host 30s RPC cap can still reject a slow removal
+// with a bare "Plugin RPC timed out" before the plugin's structured timeout.
+// That text must map to the REQ-04 unknown-outcome guidance and never resend.
+// ---------------------------------------------------------------------------
+
+test("RWS-1: a bare host 'Plugin RPC timed out' maps to the REQ-04 unknown-outcome guidance and never resends", () => {
+  const hostTimeout = new Error("Plugin RPC timed out: remote-workspaces-sidebar.remove-project");
+  assert.equal(shouldFailoverToNextCandidate(hostTimeout, true), false, "never resend a possibly-applied removal");
+  assert.equal(shouldFailoverToNextCandidate(hostTimeout, false), false);
+  assert.equal(
+    formatProjectRemovalError(hostTimeout, { hostOnline: true, hosts: formatHosts }),
+    "移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态。",
+  );
+  // The host may wrap the timeout in the daemon/client RPC error chain.
+  const wrapped = new Error(
+    "Request failed: Plugin RPC timed out: remote-workspaces-sidebar.remove-project requestType=plugin.rpc.invoke.request code=timeout",
+  );
+  assert.equal(
+    formatProjectRemovalError(wrapped, { hostOnline: true, hosts: formatHosts }),
+    "移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态。",
+  );
+  assert.equal(shouldFailoverToNextCandidate(wrapped, false), false);
+});
