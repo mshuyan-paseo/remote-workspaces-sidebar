@@ -156,7 +156,7 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ## 版本说明
 
-### Unreleased
+### v0.10.3（2026-12-20）
 
 - 派单 102-B（RWS-F1，仅推 dev 不发版）：整次项目移除调用建立单一绝对总截止时间（默认 `DEFAULT_OVERALL_BUDGET_MS` 27s，严格 < 30s 宿主 invoke 帽），根治多阶段串行等待（本机最坏 5+5+22=32s、路由最坏 4×5+22=42s、含 stale 回退更高）叠加超过宿主帽的残留缺口：每一个异步等待阶段收敛为 `min(阶段预算, 剩余时间)`，剩余 ≤0 按阶段归属抛结构化错误（发送前 LOCAL/ROUTE 可换路、发送后 RESPONSE_TIMEOUT 不重发）；显式 `timeoutMs` 保持自定义测试行为并兼作总预算。新增 4 项最坏时序对抗回归（慢连接+慢握手+静默移除、慢路由链、发送前预算耗尽归属、27s 常量契约），先红后绿（旧代码 31.8s/33.2s/2.0s 超预算红 → 修后总预算内结构化返回绿）；REQUIREMENTS REQ-03/REQ-04 同步增补与绑定。
 - 派单 100-D（RWS-1/2/3/4 + G1-14 + 底线 `>=0.22.0`，仅推 dev 不发版）：项目移除超时预算收紧到宿主 30s invoke RPC 帽以内（`DEFAULT_TIMEOUT_MS` 15s→5s、`DEFAULT_REMOVE_TIMEOUT_MS` 45s→22s，connect/handshake + remove ≤ 28s），让结构化 `RWS_RESPONSE_TIMEOUT` 先于宿主裸超时返回（RWS-1）；客户端对极端情况下仍收到的裸 `Plugin RPC timed out` 纵深兜底映射为 REQ-04 中文安全指引「移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态」，且 `shouldFailoverToNextCandidate` 对其返回 false 绝不重发（RWS-1）。路由移除等待改为单一绝对 deadline，持续无关路由帧不再延展超时预算（RWS-2）。本机/路由路径握手后发送瞬间 socket 同步抛错统一包码 `RWS_LOCAL_DAEMON_UNAVAILABLE`，`requestSent` 移到发送成功之后，发送失败即确未发出、正常触发 REQ-03 故障转移（RWS-3）。OVERVIEW 现时态连接主路径纠偏为 0.22.1 实况（owner IPC 命名管道主路径、legacy listen 回退，历史 v0.9.4 原文不动）（RWS-4）。宿主底线 `>=0.21.5`→`>=0.22.0`；同步共享母版门禁 G1-11（release 强制 `--managed-install`）/G1-12（log-sanitize 覆盖 stdout/stderr）/G1-14（local-daemon-connection 严格限长）。最坏时序对抗先红后绿回归：红基线 5 项（宿主帽竞态、无关帧重置、发送瞬间断连本机/路由、裸超时映射）→ 全绿。
