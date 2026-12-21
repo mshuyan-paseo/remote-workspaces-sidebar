@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-21`（派单 102-B：RWS-F1 整次移除调用单一绝对 deadline 27s < 30s 宿主帽）
+- 最后更新：`2026-12-21`（派单 120-C：G3-RWS-01 忠实单例 ResizeObserver 与 AnchorMenu 根治 + G3-RWS-02 SDK 0.22.2 + G3-RWS-03 可取消等待 + G3-RWS-04 openSocket 预算前校验 + G3-RWS-05 注释精简 + G1-MASTER-04 旧凭据/sockPath 清理）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -54,6 +54,9 @@
   - `tests/project-remover-ws.test.mjs` :: `RWS-3: a socket that throws while sending the local remove request is a pre-send failure that fails over`
   - `tests/project-remover-ws.test.mjs` :: `RWS-3: a socket that throws while sending the routed remove request is a pre-send failure that fails over`
   - `tests/project-remover-ws.test.mjs` :: `RWS-F1: budget exhausted before the route-open send is a pre-send local failure that may fail over`
+  - `tests/project-remover-ws.test.mjs` :: `G3-RWS-04: staleFallback does not open a new socket when the overall budget is already exhausted`
+  - `tests/server-id-resolver.test.mjs` :: `G3-RWS-03: cancel() clears the real defaultSleep timer immediately`
+  - `tests/project-removal.test.mjs` :: `G3-RWS-03: abort signal clears the real defaultSleep timer immediately`
 
 ### REQ-04：项目移除未知结果不重发
 - 状态：`active`
@@ -82,9 +85,9 @@
 - 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` v0.10.0 段、`CHANGELOG` 归档警告/强制功能。
 - 原始需求：归档工作区时宿主可能以警告阻止（如有运行中代理）；首次确认让宿主跑安全检查，被阻止时弹层保留并显示宿主警告，确认按钮变为显式「强制归档」二次确认（force 跳过检查）；无警告错误仍 toast 并保留普通确认；旧宿主（无 warnings 字段）首次确认直接归档。
 - 验收场景与真实宿主契约：
-  1. 真实 0.22.0/0.22.1 `paseo.workspaces.ref().archive()` 响应携带 warnings（0.22.1 SDK `PaseoArchiveWarning[]` 与宿主 workspace-archive-check 复核未变）；插件归档警告钩子经宿主 workspace-archive-check 聚合进归档结果；force 第二次确认才跳过检查。
-  2. 旧宿主响应无 warnings 字段时首次确认直接成功（防御性向后兼容；舰队底线已升至 requirements.paseo >=0.22.0）。
-  3. 贴边菜单有界：AnchorMenu 最大高度 `max(120, windowHeight-2*margin)`，内容区 ScrollView 可滚动、底部确认按钮行 flexShrink:0 固定；400px 矮窗 + xxlarge 字号 + ≥4 条宿主警告（及移除失败长诊断）下「强制归档/确认移除」完整在窗内真实可点击，警告文本可滚动触达；定位计算不把顶部挤出屏外（派单 82-A L2 根治）。
+  1. 真实 `>=0.22.0`（含 `0.22.2`）`paseo.workspaces.ref().archive()` 响应携带 warnings；插件归档警告钩子经宿主 workspace-archive-check 聚合进归档结果；force 第二次确认才跳过检查。
+  2. 旧宿主响应无 warnings 字段时首次确认直接成功（防御性向后兼容；舰队底线保持 `requirements.paseo >=0.22.0`）。
+  3. 贴边菜单有界且在真实 `0.22.2` 单例 `ResizeObserver` 下绝不隐形死锁：`AnchorMenu` 最大高度 `max(120, windowHeight-2*margin)`，内容区 `ScrollView` 可滚动、底部确认按钮行 `flexShrink:0` 固定；首次测得高度后保持 `opacity: 1` 可见，同尺寸锚点移动或模式切宽均平滑更新位置；400px 矮窗 + xxlarge 字号 + ≥4 条宿主警告（及移除失败长诊断）下「强制归档/确认移除」完整在窗内真实可点击且 `opacity === 1`（派单 82-A / 120-C G3-RWS-01）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: a host-blocked archive shows the warnings and forces only after an explicit second confirm`
@@ -94,6 +97,7 @@
   - `tests/browser/ui.test.mjs` :: `I3/L2: 400px 矮窗 xxlarge ≥4 条警告`
   - `tests/browser/ui.test.mjs` :: `I3/L2: 移除失败长诊断 + CLI 复制行`
   - `tests/anchor-menu.test.mjs` :: `computePopoverPosition keeps the top on-screen when the estimate exceeds the window`
+  - `tests/browser/ui.test.mjs` :: `G3-RWS-01: AnchorMenu stays visible (opacity=1) when anchor moves with unchanged size or width changes`
 
 ## 非目标与显式取舍
 
@@ -104,6 +108,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`（派单 120-C，基线 dev `c711174a` / v0.10.3，仅推 dev 不发版）：① G3-RWS-01 先修 `tests/browser/host.jsx` 的 `useOnLayout` 对齐真实 `0.22.2` 单例 `ResizeObserver` 并跑出 `opacity: 0` 红基线，再根治 `AnchorMenu` 移除清零 `measuredHeight` 的被动 `useEffect`（首次测高后保持可见，位置/尺寸平滑更新），`I2`/`I3` 同步校验 `opacity === 1`。② G3-RWS-02 SDK 三包（`@getpaseo/protocol`/`@getpaseo/client`/`@getpaseo/plugin`）精确升至 `0.22.2` 并同步 lockfile（`requirements.paseo` 保持 `>=0.22.0`）。③ G3-RWS-03 `createServerIdResolver` 与 `executeProjectRemoval` 的 `defaultSleep` 接入 `AbortSignal`，取消/卸载立即 `clearTimeout`。④ G3-RWS-04 `openSocket` 在 `openDaemonSocket(target)` 前先校验剩余预算，耗尽即快失败。⑤ G3-RWS-05 精简 `client/tree-model.ts` 过时 `0.22.0 SDK` 注释。⑥ G1-MASTER-04 同步母版彻底清理 `server/project-remover.ts` 与测试中的旧 `local-credential`/`parseLocalCredential`/`sockPath` 引用。先红后绿证据见 `artifacts/self-check-0222/fix-120-c/`（不入 Git）。
 - `2026-12-21`（派单 102-B）：RWS-F1 根治移除链路多阶段串行预算总和可超宿主 30s invoke 帽的残留缺口（101-F3 终审立项，非上轮引入）——`removeProjectOnHost` 入口建立整次调用单一绝对截止时间（默认 `DEFAULT_OVERALL_BUDGET_MS` 27s，严格 < 30s；显式 `timeoutMs` 保持自定义测试行为并兼作总预算），每一个异步等待阶段（connect、stale 回退 connect、握手、路由打开、隧道内握手、移除响应）收敛为 `min(阶段预算, 剩余时间)`，剩余 ≤0 时按阶段归属抛结构化错误（发送前 RWS_LOCAL_DAEMON_UNAVAILABLE / RWS_ROUTE_UNAVAILABLE 可换路，发送后 RWS_RESPONSE_TIMEOUT 不重发）。新增 4 项最坏时序对抗回归（慢连接+慢握手+静默移除、慢路由链、发送前预算耗尽归属、27s 常量契约；先红后绿：旧代码 31.8s/33.2s/2.0s 超预算红 → 修后 27s/1s 内结构化返回绿）。REQ-03 新增验收 4、REQ-04 验收 3 增补总 deadline 口径并补绑 4 条新测试。对应提交：dispatch 102-B dev 修复（仅推 dev 不发版）。
 - `2026-12-20`（派单 100-D）：RWS-1/2/3/4 移除链路根治——超时预算收紧到宿主 30s invoke 帽内（`DEFAULT_TIMEOUT_MS` 15s→5s、`DEFAULT_REMOVE_TIMEOUT_MS` 45s→22s，和 ≤28s）使结构化 RWS_RESPONSE_TIMEOUT 先于宿主裸超时；客户端裸 `Plugin RPC timed out` 兜底映射 REQ-04 中文安全指引且不换路重发；路由等待改单一绝对 deadline（无关帧不重置预算）；本机/路由发送前 socket 同步抛错包码 RWS_LOCAL_DAEMON_UNAVAILABLE、`requestSent` 后置使发送失败正常故障转移；OVERVIEW 连接主路径纠偏 0.22.1（owner IPC 主路径、legacy listen 回退）。底线 `>=0.21.5`→`>=0.22.0`；同步母版门禁 G1-11/G1-12/G1-14。REQ-03/REQ-04 增补最坏时序对抗绑定（先红后绿：红基线 5 项→全绿）；A2-RWS-3 常量契约测试随新预算同步更新（契约变更，非削弱断言）。对应提交：dispatch 100-D dev 修复。
 - `2026-12-20`（派单 82-A）：L2 根治——AnchorMenu 增加有界最大高度 `max(120, windowHeight-2*margin)` 与内容区 ScrollView（flexGrow:0/flexShrink:1），重命名/归档/移除确认的按钮行移入 flexShrink:0 固定 footer 槽，永不被裁出窗口；anchor-position 定位高度同步 clamp，超高估计不再退化顶部 clamp。新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（tests/browser，仅 devDependencies 引入 playwright-core + react-dom，系统 Edge 无头回退）：REQ-01 补齐侧边栏全交互与偏好合并保存绑定（验收场景 3），REQ-05 补齐矮窗大字号多警告 L2 回归与定位退化分支绑定（验收场景 3）；verify:ui 串入 npm test。对应提交：dispatch 82-A dev 修复（L2 + G8）。

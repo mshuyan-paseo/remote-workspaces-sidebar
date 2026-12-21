@@ -745,6 +745,47 @@ test("executeProjectRemoval really waits when no sleep is injected", async () =>
   assert.ok(Date.now() - started >= 15, "the default sleep should have waited");
 });
 
+test("G3-RWS-03: abort signal clears the real defaultSleep timer immediately", async () => {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const pending = new Set();
+  let cleared = 0;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = originalSetTimeout(fn, ms, ...args);
+    if (typeof ms === "number" && ms >= 1_000) pending.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (pending.delete(id)) cleared += 1;
+    return originalClearTimeout(id);
+  };
+  try {
+    const company = makeExecutor(COMPANY, "company");
+    const laptop = makeExecutor(LAPTOP, "laptop");
+    company.failWith(() => new Error("Plugin has stopped"));
+    const controller = new AbortController();
+    const hosts = [COMPANY, { ...LAPTOP, status: "connecting" }];
+    const started = Date.now();
+    await assert.rejects(
+      executeProjectRemoval(
+        baseOptions([company, laptop], hosts, {
+          retryDelaysMs: [1_200],
+          signal: controller.signal,
+          onRetrying: () => {
+            originalSetTimeout(() => controller.abort(), 15);
+          },
+        }),
+      ),
+    );
+    assert.ok(cleared >= 1, `abort must clear the pending defaultSleep timeout (cleared=${cleared})`);
+    assert.ok(Date.now() - started < 400, `abort must wake immediately, took ${Date.now() - started}ms`);
+  } finally {
+    for (const id of pending) originalClearTimeout(id);
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Error formatting
 // ---------------------------------------------------------------------------

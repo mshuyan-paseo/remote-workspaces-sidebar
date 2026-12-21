@@ -16,10 +16,10 @@ import { removeProjectOnHost, resolveOwnerEndpoint } from "../server/project-rem
  * code path (net.connect createConnection for IPC).
  *
  * Scenarios (IPC-CONTRACT.md §3):
- *   A — new daemon: ownerEndpoint only, NO local-credential file → real
+ *   A — ownerEndpoint only (or with stale local-credential on disk) → real
  *       handshake succeeds and the hello carries no auth/localCredential;
- *   B — no ownerEndpoint, no local-credential → loopback TCP connects without
- *       throwing ENOENT and without auth;
+ *   B — no ownerEndpoint (with or without stale local-credential) → loopback
+ *       TCP connects without throwing ENOENT and without auth;
  *   C — stale ownerEndpoint falls back once to the live loopback listen;
  *       a restarted daemon's NEW random pipe is picked up on the next call;
  *   D — remote IPs / non-local pipes / injected paths are refused or ignored.
@@ -128,11 +128,11 @@ test("B: legacy loopback listen without local-credential connects without ENOENT
   assert.equal(legacy.hellos[0].auth, undefined, "missing credential omits hello auth instead of throwing");
 });
 
-test("B: legacy listen with a valid credential still sends the localCredential hello", async (t) => {
+test("B: loopback listen ignores any legacy credential file and omits hello auth", async (t) => {
   const legacy = await startDaemon(t, { transport: "tcp" });
   const home = makeHome(t, { listen: legacy.endpoint, serverId: "srv_local" }, CREDENTIAL);
   await run(home);
-  assert.deepEqual(legacy.hellos[0].auth, { kind: "localCredential", token: CREDENTIAL });
+  assert.equal(legacy.hellos[0].auth, undefined);
 });
 
 test("B: legacy IPC listen (pipe/socket) without credential also connects auth-free", async (t) => {
@@ -157,12 +157,12 @@ test("C: stale ownerEndpoint falls back once to the live loopback listen", async
   assert.equal(legacy.hellos[0].auth, undefined);
 });
 
-test("C: stale ownerEndpoint fallback reads the legacy credential when present", async (t) => {
+test("C: stale ownerEndpoint fallback ignores any legacy credential file and omits hello auth", async (t) => {
   const legacy = await startDaemon(t, { transport: "tcp" });
   const stalePipe = isWindows ? `\\\\.\\pipe\\paseo-test-stale-${hex()}` : join(tmpdir(), `paseo-stale-${hex()}.sock`);
   const home = makeHome(t, { ownerEndpoint: stalePipe, listen: legacy.endpoint, serverId: "srv_local" }, CREDENTIAL);
   await run(home);
-  assert.deepEqual(legacy.hellos[0].auth, { kind: "localCredential", token: CREDENTIAL });
+  assert.equal(legacy.hellos[0].auth, undefined);
 });
 
 test("C: a restarted daemon's NEW random ownerEndpoint is re-read on the next removal", async (t) => {

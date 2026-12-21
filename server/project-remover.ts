@@ -14,7 +14,6 @@ import {
 import {
   isLocalListenTarget,
   parseLocalListenTarget,
-  readLocalCredentialText,
   resolvePaseoHome as sharedResolvePaseoHome,
   splitListenCandidates,
 } from "./local-daemon-connection.ts";
@@ -58,7 +57,6 @@ export const DEFAULT_REMOVE_TIMEOUT_MS = 22_000;
  * BOTH phase budgets and serves as the overall budget of the call.
  */
 export const DEFAULT_OVERALL_BUDGET_MS = 27_000;
-const LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 interface DaemonPidInfo {
   listen?: string;
@@ -88,20 +86,12 @@ export function resolvePaseoHome(env: Record<string, string | undefined> = proce
   return sharedResolvePaseoHome(env);
 }
 
-/** Validates a local-credential token so malformed values fail cleanly. */
-export function parseLocalCredential(raw: string): string | null {
-  const trimmed = raw.trim();
-  return LOCAL_CREDENTIAL_PATTERN.test(trimmed) ? trimmed : null;
-}
-
 /**
  * How this plugin reaches the executor host's own daemon.
  *
- * Paseo 0.21 (#12823) accepts `localCredential` only on a direct loopback
- * connection or a local IPC channel (Unix socket / Windows named pipe). A
- * daemon bound to a LAN or Tailscale address is reachable over TCP but its
- * local credential is rejected there, so `local` records whether Paseo would
- * accept this connection's credential at all.
+ * Paseo accepts direct loopback TCP or a local IPC channel (Unix socket /
+ * Windows named pipe). Non-loopback LAN or Tailscale addresses are refused
+ * before dialing so local daemon connections never leave this machine.
  */
 export interface DaemonEndpoint {
   /** WebSocket URL handed to the socket constructor. */
@@ -110,11 +100,7 @@ export interface DaemonEndpoint {
   readonly socketPath?: string;
   /** True only when the bytes never leave this machine (loopback or IPC). */
   readonly local: boolean;
-  /**
-   * True for the #13415 `ownerEndpoint` private IPC channel: the daemon
-   * pre-admits owner sockets, so no `local-credential` is read and no hello
-   * `auth` is sent. Absent (falsy) on the legacy loopback/IPC listen track.
-   */
+  /** True for the #13415 `ownerEndpoint` private IPC channel. */
   readonly isOwnerIpc?: boolean;
 }
 
@@ -216,9 +202,9 @@ function resolveListenEndpoint(listen: string): DaemonEndpoint {
 }
 
 /**
- * The reason a removal cannot run against a non-loopback daemon. Sending the
- * local credential there would be rejected by Paseo, so failing early with the
- * fix keeps the failure actionable instead of an opaque handshake refusal.
+ * The reason a removal cannot run against a non-loopback daemon. Local daemon
+ * connections never dial LAN/Tailscale addresses, so failing early with an
+ * actionable hint avoids hanging or leaking requests off-host.
  */
 export function describeNonLoopbackEndpoint(endpoint: DaemonEndpoint, projectId: string): string {
   let host = endpoint.url;
@@ -228,8 +214,8 @@ export function describeNonLoopbackEndpoint(endpoint: DaemonEndpoint, projectId:
     // Keep the raw target when the URL is unusual.
   }
   return (
-    `本机 Paseo daemon 监听在非环回地址 ${host}，Paseo 0.21 起只接受环回或本地 IPC 连接上的本地凭证，` +
-    `该地址无法安全认证。请把 daemon 监听改为环回（如 127.0.0.1）或本地 pipe/socket，` +
+    `本机 Paseo daemon 监听在非环回地址 ${host}，当前仅允许通过环回或本地 IPC 连接本机 daemon，` +
+    `请把 daemon 监听改为环回（如 127.0.0.1）或本地 pipe/socket，` +
     `或在该主机执行 paseo project delete ${projectId}。`
   );
 }
@@ -268,19 +254,6 @@ async function readDaemonPid(paseoHome: string): Promise<DaemonPidInfo> {
     ...(ownerEndpoint ? { ownerEndpoint } : {}),
     ...(typeof parsed?.serverId === "string" ? { serverId: parsed.serverId } : {}),
   };
-}
-
-/**
- * Reads the legacy local credential, tolerating every failure mode: daemons
- * with #13415 no longer write `local-credential` (and an old daemon's stop()
- * deletes it), so a missing file (ENOENT), empty content or a malformed token
- * returns `null` — never an exception — and the hello simply omits `auth`.
- */
-async function readLocalCredential(paseoHome: string): Promise<string | null> {
-  // The guarded read lives in the shared module's single credential function;
-  // this adapter only validates the 43-char token shape.
-  const raw = readLocalCredentialText(paseoHome, "local-credential");
-  return raw === null ? null : parseLocalCredential(raw);
 }
 
 /** The subset of the WebSocket API shared by `globalThis.WebSocket` and `ws`. */
@@ -566,7 +539,6 @@ export async function removeProjectOnHost({
   }
 
   const home = paseoHome ? resolvePaseoHome({ PASEO_HOME: paseoHome }) : resolvePaseoHome();
-  let token = "";
   let ws: DaemonSocket | null = null;
   let openedRouteId: string | null = null;
   let requestSent = false;
@@ -608,12 +580,17 @@ export async function removeProjectOnHost({
     // the trusted local listen. Handshake failures below never fall back:
     // there the daemon itself answered.
     const openSocket = async (target: DaemonEndpoint) => {
+      // G3-RWS-04: verify remaining budget BEFORE constructing a socket so an
+      // exhausted staleFallback fails fast without opening and immediately closing.
+      const connectBudgetMs = phaseBudget(
+        handshakeTimeoutMs,
+        "RWS_LOCAL_DAEMON_UNAVAILABLE",
+        "连接本机 Paseo daemon 超时",
+      );
       const socket = await localDaemon(() => openDaemonSocket(target));
       const socketReader = createMessageReader(socket, handshakeTimeoutMs);
       try {
-        await socketReader.waitForOpen(
-          phaseBudget(handshakeTimeoutMs, "RWS_LOCAL_DAEMON_UNAVAILABLE", "连接本机 Paseo daemon 超时"),
-        );
+        await socketReader.waitForOpen(connectBudgetMs);
       } catch (error) {
         try {
           socket.close();
@@ -635,13 +612,8 @@ export async function removeProjectOnHost({
     ws = connection.socket;
     const reader = connection.reader;
 
-    // Owner IPC is pre-admitted: never read `local-credential` and never send
-    // `auth`. On the legacy track a missing/invalid credential file is
-    // tolerated (new daemons no longer write it): connect without auth.
-    if (!endpoint.isOwnerIpc) {
-      token = (await localDaemon(() => readLocalCredential(home))) ?? "";
-    }
-
+    // Paseo >=0.22.0 daemons pre-admit owner IPC and no longer write local-credential;
+    // neither owner IPC nor loopback fallback reads or sends hello auth.
     // RWS-3: a synchronous send failure is a pre-connection local-daemon failure.
     ensureBudgetBeforeSend("RWS_LOCAL_DAEMON_UNAVAILABLE", "整次移除预算已用尽，握手请求未发出");
     await localDaemon(() =>
@@ -650,7 +622,6 @@ export async function removeProjectOnHost({
         clientId: `rws_${randomUUID().replace(/-/g, "")}`,
         clientType: "cli",
         protocolVersion: 1,
-        ...(token ? { auth: { kind: "localCredential", token } } : {}),
         capabilities: {},
       }),
     );
@@ -885,7 +856,7 @@ export async function removeProjectOnHost({
     // arrived: the target may or may not have removed the project.
     const outcomeUnknown =
       requestSent && (code === "RWS_LOCAL_DAEMON_UNAVAILABLE" || code === "RWS_ROUTE_UNAVAILABLE");
-    const formatted = formatRemovalError(error, targetServerId, token ? [token] : []);
+    const formatted = formatRemovalError(error, targetServerId);
     if (!code) throw new Error(formatted);
     if (!outcomeUnknown) throw new RemovalError(code, stripRemovalCode(formatted));
     throw new RemovalError(

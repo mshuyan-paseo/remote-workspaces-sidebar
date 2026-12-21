@@ -28,7 +28,7 @@ export interface ServerIdResolverOptions {
   onResolved: (serverId: string) => void;
   /** Delay before the Nth retry; one initial attempt plus one per entry. */
   retryDelaysMs?: readonly number[];
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface ServerIdResolver {
@@ -42,8 +42,19 @@ export interface ServerIdResolver {
   isResolved(): boolean;
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function normalizeServerId(value: string | null | undefined): string | null {
@@ -58,6 +69,7 @@ export function createServerIdResolver(options: ServerIdResolverOptions): Server
   let resolved = false;
   let cancelled = false;
   let running = false;
+  const controller = new AbortController();
 
   const run = async (): Promise<void> => {
     if (running || resolved || cancelled) return;
@@ -77,7 +89,7 @@ export function createServerIdResolver(options: ServerIdResolverOptions): Server
           return;
         }
         if (attempt >= retryDelaysMs.length) return;
-        await sleep(retryDelaysMs[attempt]!);
+        await sleep(retryDelaysMs[attempt]!, controller.signal);
         if (resolved || cancelled) return;
       }
     } finally {
@@ -94,6 +106,7 @@ export function createServerIdResolver(options: ServerIdResolverOptions): Server
     },
     cancel() {
       cancelled = true;
+      controller.abort();
     },
     isResolved() {
       return resolved;

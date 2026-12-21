@@ -5,7 +5,6 @@ import test from "node:test";
 import {
   describeNonLoopbackEndpoint,
   formatRemovalError,
-  parseLocalCredential,
   resolveDaemonEndpoint,
   resolvePaseoHome,
 } from "../server/project-remover.ts";
@@ -75,8 +74,7 @@ test("resolveDaemonEndpoint keeps loopback and named hosts local", () => {
 });
 
 test("resolveDaemonEndpoint marks a non-loopback listen as not local", () => {
-  // Paseo 0.21 rejects `localCredential` on a non-loopback address, so the
-  // caller must refuse before reading or sending the credential.
+  // Local daemon removal refuses non-loopback addresses before dialing.
   const endpoint = resolveDaemonEndpoint("192.168.1.20:6767");
   assert.deepEqual(endpoint, { url: "ws://192.168.1.20:6767/ws", local: false });
 
@@ -99,13 +97,6 @@ test("resolveDaemonEndpoint supports Unix sockets and Windows named pipes over I
   const pipeUri = resolveDaemonEndpoint("pipe://paseo-daemon");
   assert.equal(pipeUri.local, true);
   assert.equal(pipeUri.socketPath, "paseo-daemon");
-});
-
-test("parseLocalCredential validates 43-char URL-safe base64 token", () => {
-  const valid = "A".repeat(42) + "_";
-  assert.equal(parseLocalCredential(`  ${valid}\n`), valid);
-  assert.equal(parseLocalCredential("too-short"), null);
-  assert.equal(parseLocalCredential("invalid token with spaces 123456789012345678"), null);
 });
 
 test("formatRemovalError redacts credential tokens from error text", () => {

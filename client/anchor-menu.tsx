@@ -1,6 +1,6 @@
 import type { PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useState } from "react";
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
 import { useScaleSize } from "./text-scale.ts";
@@ -36,11 +36,12 @@ export function AnchorMenu({
   footer?: ReactNode;
 }) {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  // G3-RWS-01: keep the menu hidden ONLY until the very first ResizeObserver
+  // measurement arrives. Never reset measuredHeight to null on anchor/width
+  // changes via a passive effect — real react-native-web uses a singleton
+  // ResizeObserver that does not re-fire for same-size moves and may race
+  // passive effects on mode switches, locking opacity at 0 permanently.
   const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
-
-  useEffect(() => {
-    setMeasuredHeight(null);
-  }, [anchor.x, anchor.y, width]);
 
   const effectiveWidth = Math.min(width, Math.max(160, windowWidth - 16));
   // Bounded menu height: long warning lists / big text sizes / short windows
@@ -76,8 +77,8 @@ export function AnchorMenu({
         <View
           onLayout={(event) => {
             const nextHeight = Math.ceil(event.nativeEvent.layout.height);
-            if (nextHeight > 0 && nextHeight !== measuredHeight) {
-              setMeasuredHeight(nextHeight);
+            if (nextHeight > 0) {
+              setMeasuredHeight((prev) => (prev === nextHeight ? prev : nextHeight));
             }
           }}
           style={{

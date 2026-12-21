@@ -176,6 +176,7 @@ const menuGeometry = (page, buttonLabel) => page.evaluate((label) => {
   const scroll = menu.querySelector('[data-scrollview="true"]');
   return {
     menuTop: menuRect.top, menuBottom: menuRect.bottom, menuHeight: menuRect.height,
+    menuOpacity: Number(getComputedStyle(menu).opacity),
     buttonTop: buttonRect.top, buttonBottom: buttonRect.bottom, buttonHeight: buttonRect.height,
     hasScroll: Boolean(scroll),
     scrollHeight: scroll ? scroll.scrollHeight : 0,
@@ -315,6 +316,7 @@ test('I3/L2: 400px 矮窗 xxlarge ≥4 条警告——强制归档按钮完整�
 
   const geometry = await menuGeometry(page, '强制归档');
   assert.ok(geometry, 'force button and its anchored menu must exist');
+  assert.equal(geometry.menuOpacity, 1, `G3-RWS-01: force-archive menu must stay visible (got opacity=${geometry.menuOpacity})`);
   assert.ok(geometry.menuTop >= 8, `menu top must stay inside the window margin (got ${geometry.menuTop})`);
   assert.ok(geometry.buttonHeight > 0, 'force button must have pixel height');
   assert.ok(geometry.buttonTop >= 0 && geometry.buttonBottom <= 400,
@@ -369,6 +371,7 @@ test('I3/L2: 移除失败长诊断 + CLI 复制行——确认移除按钮在矮
 
   const geometry = await menuGeometry(page, '确认移除');
   assert.ok(geometry, 'confirm-remove button and its anchored menu must exist');
+  assert.equal(geometry.menuOpacity, 1, `G3-RWS-01: confirm-remove menu must stay visible (got opacity=${geometry.menuOpacity})`);
   assert.ok(geometry.menuTop >= 8, `menu top inside window margin (got ${geometry.menuTop})`);
   assert.ok(geometry.buttonTop >= 0 && geometry.buttonBottom <= 400,
     `L2: confirm-remove button must be fully inside the 400px window: ${JSON.stringify(geometry)}`);
@@ -410,6 +413,64 @@ test('I5: 偏好连续快速点击合并保存——单在途、revision 递进�
   assert.equal(state.finalValues.direction, 'asc');
   assert.equal(state.finalRevision, '3');
   await shot(page, 'i5-rapid-prefs.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+// ---------------------------------------------------------------------------
+// G3-RWS-01 — AnchorMenu vs faithful singleton ResizeObserver (0.22.2 contract)
+// ---------------------------------------------------------------------------
+test('G3-RWS-01: AnchorMenu stays visible (opacity=1) when anchor moves with unchanged size or width changes', { timeout: 60000 }, async () => {
+  const { page, errors } = await openPage({ width: 420, height: 640 });
+  const waitFrames = () => page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 60)))),
+  );
+  const readMenuState = () => page.evaluate(() => {
+    const body = document.querySelector('[data-testid="anchor-menu-body"]');
+    if (!body) return null;
+    let menu = body;
+    while (menu && menu.style.position !== 'absolute') menu = menu.parentElement;
+    if (!menu) return null;
+    const rect = menu.getBoundingClientRect();
+    return {
+      opacity: getComputedStyle(menu).opacity,
+      top: rect.top,
+      left: rect.left,
+      width: rect.width,
+      height: rect.height,
+    };
+  });
+
+  // 1. Initial mount measures height via singleton ResizeObserver and becomes visible.
+  await page.evaluate(() => {
+    window.fixture.mountAnchorMenu({ anchor: { x: 240, y: 100, width: 22, height: 22 }, width: 184, height: 140 });
+  });
+  await waitFrames();
+  const initial = await readMenuState();
+  assert.ok(initial, 'anchor menu must mount');
+  assert.equal(initial.opacity, '1', `initial menu must be visible: ${JSON.stringify(initial)}`);
+
+  // 2. Deadlock path A: anchor moves while menu width/height stay identical —
+  // singleton ResizeObserver will NOT fire again, yet menu must stay opacity:1 and reposition.
+  await page.evaluate(() => {
+    window.fixture.updateAnchorMenu({ anchor: { x: 240, y: 260, width: 22, height: 22 }, width: 184, height: 140 });
+  });
+  await waitFrames();
+  const moved = await readMenuState();
+  assert.ok(moved, 'anchor menu must stay mounted after move');
+  assert.equal(moved.opacity, '1', `moved same-size menu must not lock at opacity:0: ${JSON.stringify(moved)}`);
+  assert.ok(moved.top > initial.top + 100, `menu must reposition below new anchor (before=${initial.top}, after=${moved.top})`);
+
+  // 3. Deadlock path B: mode switch changes width (184 -> 232) while content stays active —
+  // passive useEffect must never overwrite measuredHeight back to null after ResizeObserver ran.
+  await page.evaluate(() => {
+    window.fixture.updateAnchorMenu({ anchor: { x: 240, y: 260, width: 22, height: 22 }, width: 232, height: 200, label: '切换后的确认内容' });
+  });
+  await waitFrames();
+  const switched = await readMenuState();
+  assert.ok(switched, 'anchor menu must stay mounted after mode switch');
+  assert.equal(switched.opacity, '1', `switched menu must not lock at opacity:0: ${JSON.stringify(switched)}`);
+
   assert.deepEqual(errors, []);
   await page.close();
 });

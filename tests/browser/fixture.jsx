@@ -8,6 +8,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from '../../index.client';
+import { AnchorMenu } from '../../client/anchor-menu';
 import { controls, SidebarViewFrame, theme } from 'browser-test-host';
 
 const record = (api) => (def) => { controls.registrations.push({ api, def }); return () => {}; };
@@ -54,3 +55,22 @@ window.fixture.mount = () => {
   );
 };
 window.fixture.registrationSummary = () => controls.registrations.map((r) => ({ api: r.api, id: r.def.id, title: r.def.title }));
+
+let anchorRoot = null;
+window.fixture.mountAnchorMenu = ({ anchor, width = 184, height = 140, label = '测试菜单项' }) => {
+  if (!anchorRoot) {
+    anchorRoot = createRoot(document.getElementById('root'));
+  }
+  anchorRoot.render(
+    <AnchorMenu
+      anchor={anchor}
+      width={width}
+      estimatedHeight={height}
+      theme={theme}
+      onClose={() => {}}
+    >
+      <div data-testid="anchor-menu-body" style={{ height, width: '100%' }}>{label}</div>
+    </AnchorMenu>,
+  );
+};
+window.fixture.updateAnchorMenu = window.fixture.mountAnchorMenu;

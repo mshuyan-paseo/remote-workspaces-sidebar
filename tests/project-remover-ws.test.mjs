@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -205,7 +207,7 @@ test("server failures are shown to the user without the code prefix", () => {
 // removeProjectOnHost against a scripted daemon
 // ---------------------------------------------------------------------------
 
-test("a local removal handshakes with the credential, removes, and closes the socket", async (t) => {
+test("a local removal handshakes without legacy auth, removes, and closes the socket", async (t) => {
   const { run, serverId } = setup(t);
   scriptDaemon({
     serverId,
@@ -216,7 +218,7 @@ test("a local removal handshakes with the credential, removes, and closes the so
   const socket = FakeDaemonSocket.instance;
   assert.match(socket.url, /^ws:\/\/127\.0\.0\.1:6767\/ws$/);
   assert.deepEqual(socket.sent.map((envelope) => envelope.type === "hello" ? "hello" : envelope.message.type), ["hello", "project.remove.request"]);
-  assert.equal(socket.sent[0].auth.token, CREDENTIAL);
+  assert.equal(socket.sent[0].auth, undefined);
   assert.equal(socket.sent[1].message.projectId, "proj_1");
   assert.equal(socket.readyState, 3, "the socket is closed afterwards");
 });
@@ -298,12 +300,12 @@ test("a rejected local handshake is a local daemon failure", async (t) => {
   });
 });
 
-test("the credential never leaks into an error message", async (t) => {
+test("token JSON fields never leak into an error message", async (t) => {
   const { run, serverId } = setup(t);
-  scriptDaemon({ serverId, remove: (message) => session("error", { requestId: message.requestId, message: `rejected ${CREDENTIAL} {"token":"${CREDENTIAL}"}` }) });
+  scriptDaemon({ serverId, remove: (message) => session("error", { requestId: message.requestId, message: `rejected {"token":"${CREDENTIAL}"}` }) });
   await assert.rejects(run({ serverId, projectId: "proj_1" }), (error) => {
     assert.ok(!error.message.includes(CREDENTIAL));
-    assert.match(error.message, /\[REDACTED\]/);
+    assert.match(error.message, /"token":"\[REDACTED\]"/);
     return true;
   });
 });
@@ -842,4 +844,49 @@ test("RWS-F1: budget exhausted before the route-open send is a pre-send local fa
     "no route-open request may be sent once the overall budget is exhausted",
   );
   await promise;
+});
+
+test("G3-RWS-04: staleFallback does not open a new socket when the overall budget is already exhausted", async (t) => {
+  const hangSockets = new Set();
+  const hangServer = createNetServer((socket) => {
+    hangSockets.add(socket);
+    socket.on("error", () => {});
+    socket.once("close", () => hangSockets.delete(socket));
+    // Intentionally accept the IPC connection and never send HTTP 101 so openSocket burns the full budget.
+  });
+  const hex = randomBytes(8).toString("hex");
+  const isWindows = process.platform === "win32";
+  const hangPipe = isWindows ? `\\\\.\\pipe\\paseo-rws-hang-${hex}` : join(tmpdir(), `paseo-rws-hang-${hex}.sock`);
+  await new Promise((resolve, reject) => {
+    hangServer.once("error", reject);
+    hangServer.listen(hangPipe, resolve);
+  });
+  t.after(async () => {
+    for (const s of hangSockets) s.destroy();
+    hangSockets.clear();
+    await new Promise((resolve) => hangServer.close(() => resolve()));
+    if (!isWindows) rmSync(hangPipe, { force: true });
+  });
+
+  const { home, serverId } = setup(t, {
+    pid: { ownerEndpoint: hangPipe, listen: "127.0.0.1:6767", serverId: "srv_local" },
+    credential: null,
+  });
+  const originalWs = globalThis.WebSocket;
+  let fallbackSocketCount = 0;
+  globalThis.WebSocket = class CountingFallbackSocket extends FakeDaemonSocket {
+    constructor(url) {
+      super(url);
+      if (String(url).includes("127.0.0.1:6767")) fallbackSocketCount += 1;
+    }
+  };
+  try {
+    await assert.rejects(
+      removeProjectOnHost({ serverId, projectId: "proj_1", paseoHome: home, timeoutMs: 150 }),
+      (error) => codeOf(error) === "RWS_LOCAL_DAEMON_UNAVAILABLE",
+    );
+    assert.equal(fallbackSocketCount, 0, "openSocket must fail fast before constructing a fallback socket when remaining budget <= 0");
+  } finally {
+    globalThis.WebSocket = originalWs;
+  }
 });

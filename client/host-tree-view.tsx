@@ -1346,10 +1346,15 @@ function ProjectPopoverMenu({
   const [retrying, setRetrying] = useState(false);
   // Async RPC callbacks must not touch state or props after the popover closes.
   const mountedRef = useRef(true);
+  const removalAbortRef = useRef<AbortController | null>(null);
   useEffect(() => {
     mountedRef.current = true;
+    const controller = new AbortController();
+    removalAbortRef.current = controller;
     return () => {
       mountedRef.current = false;
+      controller.abort();
+      if (removalAbortRef.current === controller) removalAbortRef.current = null;
     };
   }, []);
 
@@ -1468,6 +1473,7 @@ function ProjectPopoverMenu({
         getHosts: () => hostsRef.current,
         fallbackInvoke: removeProject,
         isCancelled: () => !mountedRef.current,
+        signal: removalAbortRef.current?.signal,
         onAttempting: () => {
           if (mountedRef.current) setRetrying(false);
         },

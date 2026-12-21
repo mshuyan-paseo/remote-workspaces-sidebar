@@ -35,8 +35,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** Error messages along the bounded `cause` chain (cycle-safe), closest first. */
@@ -236,8 +247,9 @@ export interface ExecuteProjectRemovalOptions {
   /** The caller's own bound `useRpc` invoke; used when the pool is empty. */
   fallbackInvoke: RemoveProjectRpcInvoke;
   retryDelaysMs?: readonly number[];
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   isCancelled?: () => boolean;
+  signal?: AbortSignal;
   onRetrying?: (attempt: number, totalRetries: number) => void;
   /** Called right before a round starts trying its candidates. */
   onAttempting?: () => void;
@@ -260,7 +272,7 @@ export async function executeProjectRemoval(
 ): Promise<RemoveProjectRpcOutput> {
   const retryDelaysMs = options.retryDelaysMs ?? DEFAULT_REMOVAL_RETRY_DELAYS_MS;
   const sleep = options.sleep ?? defaultSleep;
-  const isCancelled = options.isCancelled ?? (() => false);
+  const isCancelled = () => Boolean(options.signal?.aborted || options.isCancelled?.());
   const getPoolEntries = options.getPoolEntries ?? getRemovalRpcPoolEntries;
   const input: RemoveProjectRpcInput = { serverId: options.targetServerId, projectId: options.projectId };
 
@@ -322,7 +334,7 @@ export async function executeProjectRemoval(
 
     const attempt = round + 1;
     options.onRetrying?.(attempt, retryDelaysMs.length);
-    await sleep(retryDelaysMs[round]);
+    await sleep(retryDelaysMs[round], options.signal);
     if (isCancelled()) throw lastError;
   }
 }

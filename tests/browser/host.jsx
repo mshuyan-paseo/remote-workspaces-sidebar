@@ -206,19 +206,42 @@ export const flat = (style) => Array.isArray(style)
   : typeof style === 'function' ? flat(style({ pressed: false, hovered: false }))
   : typeof style === 'object' && style !== null ? style : {};
 
+const layoutEntries = new WeakMap();
+const sharedResizeObserver = typeof ResizeObserver === 'function'
+  ? new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const record = layoutEntries.get(entry.target);
+      if (!record) continue;
+      const rect = entry.target.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      // Faithful to Paseo 0.22.2 react-native-web useElementLayout: singleton
+      // ResizeObserver notifies only on initial observation or actual size change.
+      if (record.hasReported && record.width === width && record.height === height) continue;
+      record.hasReported = true;
+      record.width = width;
+      record.height = height;
+      record.callbackRef.current?.({
+        nativeEvent: { layout: { x: rect.left, y: rect.top, width: rect.width, height: rect.height } },
+      });
+    }
+  })
+  : null;
+
 function useOnLayout(nodeRef, onLayout) {
+  const callbackRef = useRef(onLayout);
+  callbackRef.current = onLayout;
+  const hasOnLayout = typeof onLayout === 'function';
   useLayoutEffect(() => {
     const node = nodeRef.current;
-    if (!node || typeof onLayout !== 'function') return undefined;
-    const report = () => {
-      const rect = node.getBoundingClientRect();
-      onLayout({ nativeEvent: { layout: { x: rect.left, y: rect.top, width: rect.width, height: rect.height } } });
+    if (!node || !hasOnLayout || !sharedResizeObserver) return undefined;
+    layoutEntries.set(node, { hasReported: false, width: -1, height: -1, callbackRef });
+    sharedResizeObserver.observe(node);
+    return () => {
+      sharedResizeObserver.unobserve(node);
+      layoutEntries.delete(node);
     };
-    report();
-    const observer = new ResizeObserver(report);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [nodeRef, onLayout]);
+  }, [nodeRef, hasOnLayout]);
 }
 
 export const View = forwardRef(function View({ children, style, testID, onLayout, accessibilityLabel, accessibilityRole, pointerEvents, collapsable, ...rest }, ref) {
@@ -356,7 +379,7 @@ export function SettingsSelect({ label, value, options, onValueChange, disabled 
 }
 
 // ---------------------------------------------------------------------------
-// Faithful Paseo 0.22.1 host shell: bounded sidebar view frame
+// Faithful Paseo 0.22.2 host shell: bounded sidebar view frame
 // ---------------------------------------------------------------------------
 export function SidebarViewFrame({ children }) {
   return (

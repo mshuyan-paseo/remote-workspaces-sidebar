@@ -209,3 +209,37 @@ test("blank or whitespace-only ids count as not available yet", async () => {
   assert.equal(seen.length, 2);
   assert.equal(resolver.isResolved(), false);
 });
+
+test("G3-RWS-03: cancel() clears the real defaultSleep timer immediately", async () => {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const pending = new Set();
+  let cleared = 0;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = originalSetTimeout(fn, ms, ...args);
+    if (typeof ms === "number" && ms >= 1_000) pending.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (pending.delete(id)) cleared += 1;
+    return originalClearTimeout(id);
+  };
+  try {
+    const resolver = createServerIdResolver({
+      fetchSelfServerId: async () => null,
+      onResolved: () => assert.fail("must not resolve"),
+      retryDelaysMs: [10_000],
+    });
+    const started = Date.now();
+    resolver.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    resolver.cancel();
+    await new Promise((resolve) => originalSetTimeout(resolve, 20));
+    assert.ok(cleared >= 1, `cancel() must clear the pending defaultSleep timeout (cleared=${cleared})`);
+    assert.ok(Date.now() - started < 500);
+  } finally {
+    for (const id of pending) originalClearTimeout(id);
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+});
