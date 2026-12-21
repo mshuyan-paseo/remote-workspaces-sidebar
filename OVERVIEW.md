@@ -156,6 +156,11 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ## 版本说明
 
+### Unreleased
+
+- 派单 120-C（G3-RWS-01..05）：锚点菜单保活（移除把 measuredHeight 清零的被动 effect，改函数式更新）与测试宿主替身忠实对齐 0.22.2 react-native-web 单例 ResizeObserver；SDK 三包精确 pin `0.22.2`；defaultSleep 支持 AbortSignal 取消，取消/卸载立即 clearTimeout；项目移除开 socket 前先做阶段预算前置校验，预算耗尽快失败不建新连接；精简过时 SDK 注释；同步清理旧凭据与 `sockPath` 死分支引用。
+- 派单 125-Fix-Z101：同步共享母版脱敏门禁 `check-log-sanitize.mjs` 的 `console.*` 全覆盖（consoleRe 扩展至 log/warn/error/info/debug/dir/trace/table，并覆盖 `process.stdout/stderr.write` 全部生产日志出口）；本仓仅同步该门禁脚本，运行时代码零改动。
+
 ### v0.10.3（2026-12-20）
 
 - 派单 102-B（RWS-F1，仅推 dev 不发版）：整次项目移除调用建立单一绝对总截止时间（默认 `DEFAULT_OVERALL_BUDGET_MS` 27s，严格 < 30s 宿主 invoke 帽），根治多阶段串行等待（本机最坏 5+5+22=32s、路由最坏 4×5+22=42s、含 stale 回退更高）叠加超过宿主帽的残留缺口：每一个异步等待阶段收敛为 `min(阶段预算, 剩余时间)`，剩余 ≤0 按阶段归属抛结构化错误（发送前 LOCAL/ROUTE 可换路、发送后 RESPONSE_TIMEOUT 不重发）；显式 `timeoutMs` 保持自定义测试行为并兼作总预算。新增 4 项最坏时序对抗回归（慢连接+慢握手+静默移除、慢路由链、发送前预算耗尽归属、27s 常量契约），先红后绿（旧代码 31.8s/33.2s/2.0s 超预算红 → 修后总预算内结构化返回绿）；REQUIREMENTS REQ-03/REQ-04 同步增补与绑定。
