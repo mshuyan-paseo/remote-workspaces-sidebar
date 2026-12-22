@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,10 @@ import {
 } from "../shared/removal-errors.ts";
 
 const CREDENTIAL = "A".repeat(42) + "_";
+/** D146-N: saved before any test enables mock timers, for real I/O delays. */
+const realSetTimeout = globalThis.setTimeout;
+/** Real-time limit for helpers that wait for un-mocked disk I/O (performance.now is unmocked). */
+const REAL_IO_TIMEOUT_MS = 30_000;
 
 /** Minimal stand-in for the browser WebSocket that talks to a scripted daemon. */
 class FakeDaemonSocket {
@@ -26,12 +31,21 @@ class FakeDaemonSocket {
   static CLOSING = 2;
   static CLOSED = 3;
   static instance = null;
+  static instances = new Set();
+  static abortPending = false;
   constructor(url) {
     this.url = url;
     this.readyState = FakeDaemonSocket.CONNECTING;
     this.sent = [];
     this.listeners = new Map();
+    this.cleanupAborted = false;
     FakeDaemonSocket.instance = this;
+    FakeDaemonSocket.instances.add(this);
+    if (FakeDaemonSocket.abortPending) {
+      // A previous drive timed out; a late completion must not keep the test alive.
+      realSetTimeout(() => this.abortForTestCleanup(), 0);
+      return;
+    }
     // A real socket connects asynchronously, after the caller attached its listeners.
     setTimeout(() => {
       if (this.readyState !== FakeDaemonSocket.CONNECTING) return;
@@ -62,6 +76,13 @@ class FakeDaemonSocket {
   }
   close() {
     this.readyState = 3;
+  }
+  /** D146-N failure cleanup: notify pending readers once and stop the fake socket. */
+  abortForTestCleanup() {
+    if (this.cleanupAborted) return;
+    this.cleanupAborted = true;
+    this.readyState = FakeDaemonSocket.CLOSED;
+    this.emit("close", { reason: "test wait timed out; cleanup" });
   }
 }
 
@@ -106,6 +127,8 @@ function setup(t, { pid = { listen: "127.0.0.1:6767", serverId: "srv_local" }, c
   const original = globalThis.WebSocket;
   globalThis.WebSocket = FakeDaemonSocket;
   FakeDaemonSocket.instance = null;
+  FakeDaemonSocket.instances.clear();
+  FakeDaemonSocket.abortPending = false;
   FakeDaemonSocket.prototype.onSend = undefined;
   t.after(() => {
     globalThis.WebSocket = original;
@@ -443,15 +466,41 @@ const flush = async (turns = 8) => {
  * credential reads), which only progresses when the loop is driven. Alternate
  * setImmediate turns with tick(0) — firing due timers (the delay-0 socket open)
  * WITHOUT advancing the mock clock, so the 15 s / 45 s budgets under test can
- * never elapse while driving, regardless of how many turns the I/O needs.
+ * never elapse while driving.
+ *
+ * D146-N: the wait is bounded by REAL elapsed time (30 s) on performance.now(),
+ * which Node's mock timers (setTimeout + Date only) do not control. A fixed
+ * 2000-setImmediate step budget ran out in ~12 ms here and mis-failed whenever
+ * the mechanical disk took longer than that to serve paseo.pid / credential I/O.
+ * The loop body and return contract are unchanged. On timeout, pending fake
+ * sockets/timers are cleaned up so a failed assertion cannot hang the process.
  */
-async function driveUntil(t, predicate, maxSteps = 2000) {
-  for (let i = 0; i < maxSteps; i += 1) {
+async function driveUntil(t, predicate, timeoutMs = REAL_IO_TIMEOUT_MS) {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
     if (predicate()) return true;
+    if (performance.now() >= deadline) break;
     await new Promise((resolve) => setImmediate(resolve));
     t.mock.timers.tick(0);
   }
+  cleanupTimedOutDrive(t);
   return predicate();
+}
+
+/**
+ * D146-N: a failed/timed-out drive must not leave mocked timers or a pending
+ * fake socket keeping the worker alive. Close every fake socket (pending readers
+ * reject and the production finally-block runs), abort any late socket from the
+ * abandoned operation, and restore the real timers.
+ */
+function cleanupTimedOutDrive(t) {
+  FakeDaemonSocket.abortPending = true;
+  for (const socket of FakeDaemonSocket.instances) socket.abortForTestCleanup();
+  try {
+    t.mock.timers.reset();
+  } catch {
+    // Mock timers were not enabled for this test; nothing to restore.
+  }
 }
 
 const localRemoveSent = () =>
@@ -521,6 +570,53 @@ test("A2-RWS-3 / RWS-1: the default local remove-response wait ends at 22 s as a
   assert.equal(codeOf(outcome().error), "RWS_RESPONSE_TIMEOUT");
   assert.equal(shouldFailoverToNextCandidate(outcome().error, true), false, "unknown outcome: never resend");
   assert.equal(countLocalRemoveRequests(), 1);
+});
+
+// D146-N (dispatch 146 rework): adversarial real-I/O delay. The old fixed
+// 2000-setImmediate driveUntil budget ran out in ~12 ms and returned false while
+// paseo.pid was still being read; the real monotonic 30 s cap waits it out.
+test("D146-N: driveUntil waits for a slow real paseo.pid read beyond the old 2000-turn budget", async (t) => {
+  const originalReadFile = fs.promises.readFile;
+  const PID_READ_DELAY_MS = 150;
+  let delayedPidReads = 0;
+  fs.promises.readFile = async function delayedReadFile(path, ...args) {
+    if (String(path).endsWith("paseo.pid")) {
+      delayedPidReads += 1;
+      await new Promise((resolve) => realSetTimeout(resolve, PID_READ_DELAY_MS));
+    }
+    return originalReadFile.call(fs.promises, path, ...args);
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    fs.promises.readFile = originalReadFile;
+    syncBuiltinESMExports();
+  });
+
+  const { promise, outcome } = mockRemoval(t, {});
+  scriptDaemon({ serverId: "srv_local", remove: () => undefined });
+  const started = performance.now();
+  assert.ok(await driveUntil(t, localRemoveSent), "the remove request must reach the wire despite delayed real paseo.pid I/O");
+  const waitedMs = performance.now() - started;
+  assert.equal(delayedPidReads, 1, "the adversarial delay really wrapped the paseo.pid read");
+  assert.ok(waitedMs >= PID_READ_DELAY_MS, `driveUntil must have waited for the real I/O (waited ${waitedMs.toFixed(1)} ms)`);
+  t.mock.timers.tick(DEFAULT_TIMEOUT_MS);
+  await flush();
+  assert.equal(outcome(), null, "the remove-response wait must outlive the handshake budget");
+  t.mock.timers.tick(DEFAULT_REMOVE_TIMEOUT_MS - DEFAULT_TIMEOUT_MS);
+  await flush();
+  await promise;
+  assert.ok(outcome().error);
+  assert.equal(codeOf(outcome().error), "RWS_RESPONSE_TIMEOUT");
+  assert.equal(shouldFailoverToNextCandidate(outcome().error, true), false, "unknown outcome: never resend");
+  assert.equal(countLocalRemoveRequests(), 1);
+});
+
+test("D146-N: a real-time timeout in driveUntil cleans pending sockets and timers so the hung call settles", async (t) => {
+  const { promise, outcome } = mockRemoval(t, {});
+  scriptDaemon({ serverId: "srv_local", remove: () => undefined });
+  assert.equal(await driveUntil(t, () => false, 80), false, "an unmet predicate returns false at the real-time cap");
+  await promise;
+  assert.ok(outcome()?.error, "cleanup closed the pending socket/readers so the abandoned removal settled instead of hanging");
 });
 
 test("A2-RWS-3: the local handshake still fails fast at the 5 s default", async (t) => {
@@ -694,28 +790,37 @@ test("RWS-3: a socket that throws while sending the routed remove request is a p
  * credential reads) progress on setImmediate turns. Returns once the outcome
  * settles or the safety ceiling is reached.
  */
-async function driveClock(t, settled, { step = 100, maxMs = 50_000 } = {}) {
+async function driveClock(t, settled, { step = 100, maxMs = 50_000, timeoutMs = REAL_IO_TIMEOUT_MS } = {}) {
+  const deadline = performance.now() + timeoutMs;
   for (let elapsed = 0; elapsed <= maxMs; elapsed += step) {
     // Drain microtasks/real I/O FIRST so a deadline fired by the previous tick is
     // observed at the exact mock time it fired (no extra step overshoot).
     await new Promise((resolve) => setImmediate(resolve));
     if (settled()) return true;
+    if (performance.now() >= deadline) {
+      cleanupTimedOutDrive(t);
+      return settled();
+    }
     t.mock.timers.tick(step);
   }
   await new Promise((resolve) => setImmediate(resolve));
+  if (!settled()) cleanupTimedOutDrive(t);
   return settled();
 }
 
-/** Waits for the fake socket to exist WITHOUT advancing the mock clock. */
-async function waitForSocket() {
-  // Real paseo.pid I/O can be slow under full-suite load; turns are cheap and
-  // never advance the mock clock, so wait generously instead of abandoning the
-  // operation (an abandoned call would construct its socket late and pollute
-  // the static instance of the next test).
-  for (let i = 0; i < 5000 && !FakeDaemonSocket.instance; i += 1) {
+/** Waits for the fake socket to exist WITHOUT advancing the mock clock (D146-N: real 30 s cap). */
+async function waitForSocket(t, timeoutMs = REAL_IO_TIMEOUT_MS) {
+  // Real paseo.pid I/O can be slow under full-suite load; turns never advance the
+  // mock clock. D146-N: bound the wait by real monotonic time, not a 5000-turn
+  // count (which ran out in ~21 ms on a busy mechanical disk).
+  const deadline = performance.now() + timeoutMs;
+  while (!FakeDaemonSocket.instance && performance.now() < deadline) {
     await new Promise((resolve) => setImmediate(resolve));
   }
-  assert.ok(FakeDaemonSocket.instance, "the daemon socket must be constructed");
+  if (!FakeDaemonSocket.instance) {
+    cleanupTimedOutDrive(t);
+    assert.ok(FakeDaemonSocket.instance, "the daemon socket must be constructed");
+  }
   return FakeDaemonSocket.instance;
 }
 
@@ -757,7 +862,7 @@ test("RWS-F1: slow connect + slow handshake + silent remove still time out withi
     (value) => { outcome = { value }; },
     (error) => { outcome = { error }; },
   );
-  const socket = await waitForSocket();
+  const socket = await waitForSocket(t);
   scheduleSlowOpen(socket, 4_900); // slow connect, under the old 5s phase budget
   assert.ok(await driveClock(t, () => outcome !== null), "the call must settle");
   const elapsed = Date.now() - start;
@@ -795,7 +900,7 @@ test("RWS-F1: a slow routed chain (route-open + inner handshake) cannot push the
     (value) => { outcome = { value }; },
     (error) => { outcome = { error }; },
   );
-  const socket = await waitForSocket();
+  const socket = await waitForSocket(t);
   assert.ok(await driveClock(t, () => outcome !== null), "the routed call must settle");
   const elapsed = Date.now() - start;
   assert.ok(elapsed <= 27_000, `the whole routed call must fit the 27s overall budget (took ${elapsed}ms)`);
@@ -830,7 +935,7 @@ test("RWS-F1: budget exhausted before the route-open send is a pre-send local fa
     (value) => { outcome = { value }; },
     (error) => { outcome = { error }; },
   );
-  const socket = await waitForSocket();
+  const socket = await waitForSocket(t);
   scheduleSlowOpen(socket, 400);
   assert.ok(await driveClock(t, () => outcome !== null), "the call must settle");
   const elapsed = Date.now() - start;

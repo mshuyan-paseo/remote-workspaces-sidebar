@@ -171,6 +171,9 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ### Unreleased
 
+- 派单 146-N 返工（仅测试基础设施 `tests/project-remover-ws.test.mjs`，生产代码零改动，仅推 dev 不发版、不改版本号、不打 tag）：
+  - 修复 `driveUntil` 用 2000 次 `setImmediate` 轮数（约 12–20 ms）等待真实 `paseo.pid`/凭据 I/O、机械盘繁忙即误败的问题：改为以未被 mock 的 `performance.now()` 单调时钟给 30 秒真实时间上限，原循环体与断言不变；`waitForSocket`（旧 5000 轮约 21 ms）同口径改真实 30 秒上限，`driveClock` 增加同口径真实时间保护。首次失败后进程不退出的根因由失败/超时清理处理：`cleanupTimedOutDrive(t)` 关闭挂起 FakeDaemonSocket（pending reader 拒绝、生产 finally 正常收尾）、迟到 socket 标记中止、`mock.timers.reset()` 恢复真实计时器。
+  - 新增 D146-N 对抗回归：给真实生产 `paseo.pid` 的 `fs.promises.readFile` 加 150 ms 真实延迟，旧 2000 轮算法 16.7 ms 即放弃并红，新实现等待约 158 ms 后通过；另有真实时间上限命中后的清理回归。证据见 `artifacts/self-check-133/fix-146/`。
 - 派单 144（RWS-Z2-01/02 根治＋接入共享私有文本脱敏，仅推 dev 不发版、不改版本号、不打 tag）：
   - 新增 `shared/private-text-redaction.ts`（sync-gates 母版同步，唯一路径/凭据/邮箱规则来源）。`shared/ui-error.ts` 的 `formatUiError` 删除自带引号/无引号路径扫描与 URL/令牌/键值正则：保留 fs 码中文映射、传输包装剥离、`操作失败：` 中文前缀、空白压缩、300 上限与历史占位 `[路径已隐藏]`/`[redacted]`，脱敏与截断委托共享 `redactPrivateText`。修复撇号/空格/`Program Files (x86)` 路径残片（RWS-Z2-01）与单双引号/JSON 键值凭据明文（RWS-Z2-02），`PGPASSWORD=…` 等无分隔符前缀键名同样遮罩。
   - 母版 `server/local-daemon-connection.ts` 的 `redactAndCapLog` 改为委托共享模块（mode `home`、主目录整段 `~`、凭据 `<REDACTED>`、邮箱打码、`…[truncated]` 计入上限），旧本地路径/凭据正则删除。

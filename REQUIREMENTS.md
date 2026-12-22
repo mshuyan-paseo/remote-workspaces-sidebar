@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-23`（派单 144：接入共享私有文本脱敏模块，关闭 RWS-Z2-01/02）
+- 最后更新：`2026-12-23`（派单 144：接入共享私有文本脱敏模块，关闭 RWS-Z2-01/02；派单 146-N 返工：`project-remover-ws` 真实 I/O 等待稳定性，仅测试基础设施）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -89,6 +89,8 @@
   - `tests/project-remover-ws.test.mjs` :: `RWS-F1: the single overall budget is 27s, strictly under the host 30s invoke cap`
   - `tests/project-remover-ws.test.mjs` :: `RWS-F1: slow connect + slow handshake + silent remove still time out within the single overall budget`
   - `tests/project-remover-ws.test.mjs` :: `RWS-F1: a slow routed chain (route-open + inner handshake) cannot push the remove wait past the overall budget`
+  - `tests/project-remover-ws.test.mjs` :: `D146-N: driveUntil waits for a slow real paseo.pid read beyond the old 2000-turn budget`
+  - `tests/project-remover-ws.test.mjs` :: `D146-N: a real-time timeout in driveUntil cleans pending sockets and timers so the hung call settles`
 
 ### REQ-05：0.22.0 安全归档警告与强归档二次确认
 - 状态：`active`
@@ -148,6 +150,7 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（派单 146-N 返工，基线 dev `16d301a`，仅推 dev 不发版、不改版本号、不打 tag；仅改测试基础设施 `tests/project-remover-ws.test.mjs`，生产代码零改动）：**计时用例真实 I/O 等待稳定性**——旧 `driveUntil`（2000 次 setImmediate 上限，实测约 12–20 ms 用完）、`waitForSocket`（5000 次上限，约 21 ms）、`driveClock`（按模拟步数推进）在机械盘繁忙时会把真实 `paseo.pid`/凭据读取误判为超时；且 `driveUntil` 失败后挂起的 FakeDaemonSocket/mock timers 让失败测试进程不退出。先确认 Node 24 `mock.timers.enable({apis:["setTimeout","Date"]})` 不接管 `performance.now()`（证据 `fix-146/probe-d146-perf-clock.log`：Date 推进 60000 ms 时 performance.now 仅 0.272 ms）。改造：`driveUntil` 保留原“先 predicate → await setImmediate → tick(0)”循环体与 true/false 返回断言，改以未 mock 的 `performance.now()` 给默认 30 秒真实时间上限；`waitForSocket` 改同口径真实 30 秒上限；`driveClock` 增加同口径真实时间保护。超时/失败路径由 `cleanupTimedOutDrive(t)` 关闭所有已记录 FakeDaemonSocket（触发 pending reader 拒绝并让生产 finally 清理）、标记迟到 socket 清理、`mock.timers.reset()` 恢复真实计时器。新增 D146-N 对抗回归：用 `fs.promises` + `syncBuiltinESMExports()` 给真实生产 `paseo.pid` 读取人为加 150 ms、用原始未 mock 的 setTimeout 延迟，旧实现红（旧算法在 `fix-146/red-d146-rws-old-driveuntil.log`：`reached=false after 16.7 ms real; paseo.pid delayed reads=1; outcome=still pending`）→ 新实现绿（`D146-N: driveUntil waits...` 157.9 ms PASS，整文件 42/42，1.5 s，自然退出）；另增失败清理回归（真实时间上限 80 ms 命中后返回 false，挂起 promise 因 socket 关闭而 settle，不残留句柄）。证据见 `artifacts/self-check-133/fix-146/`。
 - `2026-12-23`（派单 144，基线 dev `ecaa797`，仅推 dev 不发版、不改版本号、不打 tag）：**RWS-Z2-01/02 根治＋接入共享私有文本脱敏**——新增 `shared/private-text-redaction.ts`（sync-gates 母版同步）；`shared/ui-error.ts` 删除本仓引号/无引号路径扫描器与 URL/令牌/键值正则，只保留 fs 码中文映射、`stripTransportWrapping`、`操作失败：` 中文前缀、空白压缩、传输包装剥离、300 上限与历史占位 `[路径已隐藏]`/`[redacted]`，路径/凭据/截断委托共享 `redactPrivateText`；母版模板同步重写 `server/local-daemon-connection.ts` 的 `redactAndCapLog`（委托共享 mode home、`<REDACTED>`、邮箱打码、严格限长）。修复撇号/空格/括号路径残片与单双引号/JSON 键值/`PGPASSWORD=…` 前缀键名凭据明文。同步 237 条统一向量夹具：普通向量走真实 `formatUiError`（fs 映射向量断言精确中文、`[redacted]` 占位归一比对），带 `options` 的共享可选模式向量按显式选项直测共享函数；长前缀改中性重复词以真实跨过截断边界。新增 `tests/redaction-regression.test.mjs`（显示出口 + `redactAndCapLog`）与真实无头浏览器 D144-N 归档警告像素/零泄漏回归。先红后绿：旧 `formatUiError` 用例红（输出原样残留 `Files (x86)`、`O'Brien` 片段与 `PGPASSWORD=syntheticPGPASS123`）、浏览器 11/12 仅 D144-N 红 → 修后定向单测 488/488、真实浏览器 12/12 全绿。证据见 `artifacts/self-check-133/fix-144/`。
 - `2026-12-22`（派单 139 补充，基线 dev `b7fba3d`，仅推 dev 不发版）：**三仓统一路径脱敏验收样例**——20 条合成样例入仓 `tests/path-redaction-vectors.json` 夹具（运行时不引用仓外文件），`tests/path-redaction-vectors.test.mjs` 逐条断言 mustNotContain/mustContain/幂等 + 自适应长前缀跨越 300 字符截断边界（先脱敏后截断、零残片）。`shared/ui-error.ts` 按规则把全角标点 ，。；：！？、 纳入无引号路径起点字符类与续段分隔符（硬边界），路径后指引正文「，请检查权限后重试」保留（不写样例特判）。先红后绿：win-cjk-guidance base 1 红（39/40）→ 修后样例 40/40、漏斗/wiring 单测全绿。REQ-06 验收 1 补全角硬边界口径并补绑 3 条。证据见 `fix-139/rws-vectors-*.log`。
 - `2026-12-22`（派单 139 扩展，基线 dev `4687de8` / v0.10.4，仅推 dev 不发版、不改版本号、不打 tag）：**错误/告警显示统一漏斗（新增 REQ-06）**——新建 `shared/ui-error.ts` 的 `formatUiError`（与 MFO 同语义：fs 错误码中文、引号/无引号跨空格绝对路径脱敏、凭据脱敏、`操作失败：` 中文前缀、先脱敏后限长 300、幂等、传输包装剥离；本仓独立实现不跨仓 import）。接线 host-tree-view.tsx 全部 toast 与内联错误（4 处 catch toast、移除 toast+errorMessage、归档警告 warning.message 渲染）与 settings-screen error prop；`formatProjectRemovalError`/`cleanRemovalErrorText`/`removalErrorCodeOf` 等依赖原始文本的判断保持先判断、仅在显示时脱敏。新增 wiring 锁（tests/ui-error-wiring.test.mjs，未来绕过漏斗即红）+ 漏斗单测 5 条 + 真实浏览器桌面/390 宽 2 条（零路径像素断言）。先红后绿：wiring 4 红 + 浏览器 3 红（I2 英文警告契约更新 + R139 两路径泄漏）→ 修后 wiring/单测 9/9、浏览器 11/11（I5 首败为同机负载时序抖动，隔离复跑全绿，首败日志保留）。REQ-04/REQ-05 验收补显示漏斗口径。证据见 `fix-139/rws-*.log`。
