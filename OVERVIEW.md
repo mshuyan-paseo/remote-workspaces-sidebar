@@ -39,11 +39,16 @@ client/server-id-resolver.ts    本机 serverId 的有限重试与惰性重取�
 shared/contracts.ts             removeProjectRpc 契约（zod）
 shared/preferences.ts           偏好 schema、变更归约与折叠键清理
 shared/removal-errors.ts        移除失败的稳定错误码（`[RWS_*]`），服务端与客户端共同遵守
+shared/private-text-redaction.ts 母版同步的共享私有文本权威：路径 / 凭据 / 邮箱脱敏（零依赖纯函数）
+shared/ui-error.ts              唯一显示漏斗 formatUiError：fs 码中文、传输包装剥离、中文前缀、占位与 300 上限
+server/local-daemon-connection.ts 共享本机守护连接模块；其 redactAndCapLog 日志出口委托共享私有文本模块
 index.server.ts                 服务端：注册 RPC 处理器
 server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project.remove
 ```
 
 客户端代码同时运行在 React Native 与 Web 上，因此 `client/` 与 `index.client.tsx` 中不直接使用 `document` / `window` / `navigator` / `localStorage` / `className` / `onClick`；仓库门禁会用 `git grep` 静态检查这一点。
+
+错误/告警显示出口（toast、内联错误、归档警告、设置页错误）统一经 `shared/ui-error.ts` 的 `formatUiError`；服务端连接日志经 `redactAndCapLog`。两者都把路径、凭据（含引号/JSON 值及 `PGPASSWORD=…` 等前缀键名）与日志邮箱的识别委托给 `shared/private-text-redaction.ts`，本仓不再自带路径或凭据正则；原始错误上的 fs 码分类、传输包装剥离、`操作失败：` 前缀、空白压缩、历史占位与 300/800 上限由各漏斗保留。
 
 ## 偏好保存
 
@@ -166,6 +171,10 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ### Unreleased
 
+- 派单 144（RWS-Z2-01/02 根治＋接入共享私有文本脱敏，仅推 dev 不发版、不改版本号、不打 tag）：
+  - 新增 `shared/private-text-redaction.ts`（sync-gates 母版同步，唯一路径/凭据/邮箱规则来源）。`shared/ui-error.ts` 的 `formatUiError` 删除自带引号/无引号路径扫描与 URL/令牌/键值正则：保留 fs 码中文映射、传输包装剥离、`操作失败：` 中文前缀、空白压缩、300 上限与历史占位 `[路径已隐藏]`/`[redacted]`，脱敏与截断委托共享 `redactPrivateText`。修复撇号/空格/`Program Files (x86)` 路径残片（RWS-Z2-01）与单双引号/JSON 键值凭据明文（RWS-Z2-02），`PGPASSWORD=…` 等无分隔符前缀键名同样遮罩。
+  - 母版 `server/local-daemon-connection.ts` 的 `redactAndCapLog` 改为委托共享模块（mode `home`、主目录整段 `~`、凭据 `<REDACTED>`、邮箱打码、`…[truncated]` 计入上限），旧本地路径/凭据正则删除。
+  - 同步 237 条统一向量夹具；普通向量走真实 `formatUiError`（fs 映射断言精确中文、占位归一），显式 `options` 向量直测共享可选模式，长前缀用中性重复词真实跨过 300 字符边界。新增 `tests/redaction-regression.test.mjs` 与真实无头浏览器 D144-N 归档警告像素/零泄漏回归。先红后绿，证据见 `artifacts/self-check-133/fix-144/`。
 - 派单 139 补充（三仓统一路径脱敏验收，仅推 dev 不发版）：20 条合成验收样例入仓作夹具，逐条断言不得含私有路径片段、保留指引正文、幂等，并加长前缀使路径跨越截断边界验证先脱敏后截断。按规则把全角标点（，。；：！？、）设为路径硬边界——路径后的中文指引（如「，请检查权限后重试」）不再被吞。
 - 派单 139 扩展（错误/告警显示统一漏斗，仅推 dev 不发版、不改版本号、不打 tag）：
   - 新增本仓唯一显示漏斗 `shared/ui-error.ts` 的 `formatUiError`，语义与文件打开插件一致：Node fs 错误码给中文；绝对路径脱敏（引号内整体、无引号跨空格延伸，覆盖 Windows 正反斜杠/UNC/file:///POSIX，含空格与中文目录，宁多遮不漏）；URL 凭据/令牌脱敏；未识别英文保留脱敏细节并加「操作失败：」中文说明；先脱敏后限长 300、中文结果幂等。侧边栏全部错误/告警出口（操作失败 toast、归档警告、移除失败 toast 与内联提示、设置页错误）统一经此漏斗；依赖原始错误文本的故障转移/超时判断保持先判断、仅显示时脱敏。功能性路径（工作区/项目目录）与计数提示不受影响。新增 wiring 锁：未来新增 toast 或错误文本绕过漏斗即测试变红。真实无头浏览器桌面与 390 宽各一条零路径像素断言。

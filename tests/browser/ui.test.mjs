@@ -361,6 +361,45 @@ test('R139: 390 宽移除失败含空格私有路径——内联错误像素可�
 });
 
 // ---------------------------------------------------------------------------
+// D144-N (dispatch 144) — shared private-text funnel at the real archive-warning
+// render exit: spaced / apostrophe paths and a prefix-glued credential vanish
+// while the diagnostic reason stays, at desktop width with real pixels.
+// ---------------------------------------------------------------------------
+test('D144-N: 归档警告含空格/撇号路径与前缀凭据——共享漏斗后原因保留、像素可见、零泄漏', { timeout: 60000 }, async () => {
+  const { page, errors } = await openPage();
+  await page.evaluate(() => window.fixture.setArchiveWarnings([
+    { message: "custom failure at 'C:\\Users\\O'Brien\\My Docs\\annual report.txt'" },
+    { message: "failed to launch C:\\Program Files (x86)\\Secret App\\bin\\run.exe now" },
+    { message: "PGPASSWORD=syntheticPGPASS123 rejected by upstream proxy" },
+  ]));
+  await seedAndMount(page);
+  await openArchivePanel(page, '运行工作区');
+  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByText('主机阻止了本次归档：', { exact: true }).waitFor({ state: 'visible' });
+  await page.getByText('操作失败：PGPASSWORD=[redacted] rejected by upstream proxy', { exact: true }).waitFor({ state: 'visible' });
+  const bodyText = await page.evaluate(() => document.body.innerText);
+  for (const marker of [
+    "操作失败：custom failure at '[路径已隐藏]'",
+    '操作失败：failed to launch [路径已隐藏]',
+    '操作失败：PGPASSWORD=[redacted] rejected by upstream proxy',
+  ]) {
+    assert.ok(bodyText.includes(marker), `archive warning keeps ${marker}: ${bodyText}`);
+  }
+  for (const forbidden of ['Program Files', 'x86', 'Secret App', 'run.exe', "O'Brien", 'My Docs', 'annual report.txt', 'syntheticPGPASS123', 'C:\\']) {
+    assert.ok(!bodyText.includes(forbidden), `archive warning must not leak ${forbidden}`);
+  }
+  const rect = await page.evaluate(() => {
+    const el = [...document.querySelectorAll('span')].find((n) => n.textContent.includes('rejected by upstream proxy'));
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { height: r.height, width: r.width };
+  });
+  assert.ok(rect && rect.height > 0 && rect.width > 0, `warning pixels: ${JSON.stringify(rect)}`);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+// ---------------------------------------------------------------------------
 // I3 / L2 — 400px window + xxlarge + >=4 warnings: confirm button stays inside
 // ---------------------------------------------------------------------------
 test('I3/L2: 400px 矮窗 xxlarge ≥4 条警告——强制归档按钮完整在窗内可点击，滚动区可触达警告', { timeout: 60000 }, async () => {

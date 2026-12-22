@@ -104,7 +104,9 @@ test('ui-error: transport wrapping stripped; normal URLs / MIME / slash prose sa
 });
 
 test('ui-error: redaction precedes truncation across the 300-char boundary', () => {
-  const long = 'z'.repeat(280) + ' open C:\\私有 目录\\' + 'q'.repeat(200) + ' 文件.mp3';
+  // D144-N: neutral repeated words keep this a real post-redaction truncation case
+  // (a single 280-char alphanumeric run is itself masked as a credential-like secret).
+  const long = 'neutral '.repeat(35) + ' open C:\\私有 目录\\' + 'q'.repeat(200) + ' 文件.mp3';
   const out = formatUiError(long);
   assert.ok(out.length <= MAX_UI_ERROR_CHARS, `capped: ${out.length}`);
   for (const f of ['私有 目录', 'C:\\', '.mp3', 'qqqq']) assert.ok(!out.includes(f), `no fragment: ${f}`);
