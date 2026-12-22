@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-21`（派单 120-C：G3-RWS-01 忠实单例 ResizeObserver 与 AnchorMenu 根治 + G3-RWS-02 SDK 0.22.2 + G3-RWS-03 可取消等待 + G3-RWS-04 openSocket 预算前校验 + G3-RWS-05 注释精简 + G1-MASTER-04 旧凭据/sockPath 清理）
+- 最后更新：`2026-12-22`（派单 137-D：RWS-R46-01 偏好重放静默丢变更根治 + RWS-R46-02 宿主 COMPAT 依赖文档化与 hello 契约锁 + C1 舰队底线抬升 `>=0.22.2` + 母版门禁对齐）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -31,11 +31,18 @@
 - 验收场景与真实宿主契约：
   1. 真实 `useSettings().save(values, revision)` 整文档对 revision 写入只回 true/false；控制器同一时刻仅一个在途保存，后续修改合并进下一批并用上次保存后宿主发布的 revision。
   2. 折叠键剪枝仅在主机目录加载完成后进行，项目键只在归属主机在线且项目列表已到达（ref 或权威空应答）后裁剪；离线/加载中的主机键全保留。
+  3. **被拒保存在途期间新提交的变更不得静默丢失（RWS-R46-01，派单 137-D）**：保存被拒且宿主 revision 已前进时，重放必须把「被拒批次 + 该轮往返内新提交并已排队的变更」按提交顺序一起应用到宿主较新文档（`[...batch, ...unsaved].reduce(applyPreferenceChange, latest.values)`），因为下一轮保存的文档取自 `transform(values)`；只重放被拒批次会让在途新变更从显示与存储永久丢失且 `conflicts=0`（假零冲突）。真实并发写者为设置页 `client/settings-screen.tsx` 直写同一 device 文档。重放按提交顺序归约且从宿主文档起算，故 toggle 语义正确（撤销不被吞）、每键恰应用一次（无重复）；二次被拒仍只回滚一次并报告恰好 1 条冲突（既有冲突契约不削弱）。搁浅补存路径同根因同契约。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/preference-sync.test.mjs` :: `quick successive changes are merged and each save uses the latest revision`
   - `tests/preference-sync-recovery.test.mjs` :: `stranded queue is flushed automatically when settings recover`
   - `tests/project-list-readiness.test.mjs` :: `online host with an empty store probes once and confirms on an empty answer`
+  - `tests/preference-sync.test.mjs` :: `RWS-R46-01: a change submitted while a rejected save is in flight survives the replay`
+  - `tests/preference-sync.test.mjs` :: `RWS-R46-01: an in-flight undo of the rejected batch is replayed in order, not double-applied`
+  - `tests/preference-sync.test.mjs` :: `RWS-R46-01: a third change during the replay round trip is neither duplicated nor lost`
+  - `tests/preference-sync.test.mjs` :: `RWS-R46-01: a second rejection still rolls back once and reports one conflict with in-flight changes`
+  - `tests/preference-sync-recovery.test.mjs` :: `RWS-R46-01: recovery replay keeps a change submitted while the rejected recovery save is in flight`
+  - `tests/browser/ui.test.mjs` :: `I5/RWS-R46-01: 设置页并发直写被拒后，往返内的折叠点击不静默丢失`
 
 ### REQ-03：项目移除多执行器故障转移（连接前失败）
 - 状态：`active`
@@ -46,6 +53,7 @@
   2. 仅目标在线且某执行器主机仍 connecting 时有限次重试；空池且全离线快速失败。
   3. 握手后、发送请求瞬间 socket 同步抛错（请求确未发出）统一包码 RWS_LOCAL_DAEMON_UNAVAILABLE 并正常故障转移；`requestSent` 仅在发送成功后置位（RWS-3，派单 100-D）。
   4. 整次调用总预算在发送前耗尽时，按所属通道抛连接前错误码（本机/路由打开前 RWS_LOCAL_DAEMON_UNAVAILABLE、隧道内发送前 RWS_ROUTE_UNAVAILABLE），请求确未发出、正常故障转移，绝不把发送前失败误报为结果未知（RWS-F1，派单 102-B）。
+  5. **移除流对宿主 COMPAT 分支的显式依赖（RWS-R46-02，派单 137-D；前向兼容观察项，当前 0.22.2 不可触发）**：本机与隧道内 `hello` 均**显式省略** `workspace_archive_warnings`（`capabilities: {}`），宿主 `0.22.2` `handleProjectRemoveRequest` 据此判 `!supports(workspaceArchiveWarnings)` 走 `removeProjectLegacy`——无归档安全检查、不 dispose worktree backing 目录，恰好实现「只删项目记录 + 归档工作区 + 不动磁盘文件 + 自动停代理」的用户契约。宿主 `session.js` 原文：`COMPAT(workspaceArchiveWarnings): added in v0.22.0, remove after 2027-06-15 once client floor >= v0.22.0. Clients without workspace_archive_warnings keep the legacy flow`。**该 COMPAT 分支移除前（上游观察点 2027-06-15，列入升级自检观察项）必须先改代码**：显式声明 `workspace_archive_warnings` 并为移除补「宿主 warnings 展示 + 显式 force 二次确认」两步流程（对齐 REQ-05）；否则移除会进入 `archiveSet`，运行中代理即 `accepted:false` + 警告摘要 → `RWS_TARGET_REJECTED` 死路（移除确认流程尚无归档那样的强制二次确认，见 REQ-05），且 backing 目录被删除违背「不动磁盘」承诺。当前契约由 hello 帧断言锁定，防无声漂移。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/project-removal.test.mjs` :: `shouldFailoverToNextCandidate fails over on pre-connection executor and local daemon errors`
@@ -57,6 +65,8 @@
   - `tests/project-remover-ws.test.mjs` :: `G3-RWS-04: staleFallback does not open a new socket when the overall budget is already exhausted`
   - `tests/server-id-resolver.test.mjs` :: `G3-RWS-03: cancel() clears the real defaultSleep timer immediately`
   - `tests/project-removal.test.mjs` :: `G3-RWS-03: abort signal clears the real defaultSleep timer immediately`
+  - `tests/project-remover-ws.test.mjs` :: `RWS-R46-02: the local hello explicitly omits workspace_archive_warnings (host COMPAT legacy contract)`
+  - `tests/project-remover-ws.test.mjs` :: `RWS-R46-02: the routed inner hello omits workspace_archive_warnings as well`
 
 ### REQ-04：项目移除未知结果不重发
 - 状态：`active`
@@ -86,7 +96,7 @@
 - 原始需求：归档工作区时宿主可能以警告阻止（如有运行中代理）；首次确认让宿主跑安全检查，被阻止时弹层保留并显示宿主警告，确认按钮变为显式「强制归档」二次确认（force 跳过检查）；无警告错误仍 toast 并保留普通确认；旧宿主（无 warnings 字段）首次确认直接归档。
 - 验收场景与真实宿主契约：
   1. 真实 `>=0.22.0`（含 `0.22.2`）`paseo.workspaces.ref().archive()` 响应携带 warnings；插件归档警告钩子经宿主 workspace-archive-check 聚合进归档结果；force 第二次确认才跳过检查。
-  2. 旧宿主响应无 warnings 字段时首次确认直接成功（防御性向后兼容；舰队底线保持 `requirements.paseo >=0.22.0`）。
+  2. 旧宿主响应无 warnings 字段时首次确认直接成功（防御性向后兼容分支保留；舰队底线已统一为 `requirements.paseo >=0.22.2`，派单 137-D 抬升，四机 + 桌面端 + iPhone 均在 0.22.2）。
   3. 贴边菜单有界且在真实 `0.22.2` 单例 `ResizeObserver` 下绝不隐形死锁：`AnchorMenu` 最大高度 `max(120, windowHeight-2*margin)`，内容区 `ScrollView` 可滚动、底部确认按钮行 `flexShrink:0` 固定；首次测得高度后保持 `opacity: 1` 可见，同尺寸锚点移动或模式切宽均平滑更新位置；400px 矮窗 + xxlarge 字号 + ≥4 条宿主警告（及移除失败长诊断）下「强制归档/确认移除」完整在窗内真实可点击且 `opacity === 1`（派单 82-A / 120-C G3-RWS-01）。
 - 验证级别：`auto`
 - 自动化验证：
@@ -108,6 +118,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 137-D，基线 dev `cc23eda` / v0.10.4，仅推 dev 不发版、不改版本号、不打 tag）：① **RWS-R46-01 必修根治**——`client/preference-sync.ts` 被拒保存重放由 `batch.reduce(...)` 改为 `[...batch, ...unsaved].reduce(applyPreferenceChange, latest.values)`，根治「A 在途被外部写者拒绝 + 往返内用户提交 B」时 B 从显示与存储永久静默丢失且零冲突提示的缺陷；先红后绿：旧代码单测 4 红（`srv_b` 双丢、撤销被吞、第三轮变更丢失、搁浅补存同根因）+ 真实无头浏览器 1 红（设置页并发直写后 `collapsedHosts` 为 `[]`），修后单测 27/27、浏览器 9/9 全绿，`srv_x`/`srv_a`/`srv_b` 全保、零假零冲突、toggle 语义与「恰应用一次」均锁定。② **RWS-R46-02 前向兼容文档化 + 契约锁**——用户契约不变（移除不动磁盘 + 自动停代理），在 `server/project-remover.ts` 本机与隧道内 hello 两处注释、本文件 REQ-03 验收 5 与 `OVERVIEW.md` 显式文档化对宿主 `0.22.2` `COMPAT(workspaceArchiveWarnings)`（2027-06-15 到期观察点）的依赖，并写明 COMPAT 移除前必须补「显式声明能力 + warnings/force 两步确认」的路线；新增 2 条 hello 帧契约锁单测（本机 + 路由内层均显式省略 `workspace_archive_warnings`）。该项为文档化与契约锁定，非行为缺陷，新增锁定测试在旧代码即绿（契约本就成立），红基线仅适用于 RWS-R46-01。③ **C1 底线抬升**——`paseo-plugin.json` `requirements.paseo` `>=0.22.0` → `>=0.22.2`（手改，`sync-gates --apply` 不写清单），OVERVIEW 现时态底线同步。④ **母版对齐**——`sync-gates --apply` 同步 5 个门禁脚本 + release/release-selftest + 共享 `server/local-daemon-connection.ts`（137-M 的 S9 主目录脱敏与 JSON 引号键脱敏升级）+ `package.json paseoGates.sanitizers`。REQ-02 新增验收 3 并补绑 6 条测试，REQ-03 新增验收 5 并补绑 2 条契约锁。先红后绿证据见 `artifacts/self-check-133/fix-137d/`（不入 Git）。
 - `2026-12-21`（派单 120-C，基线 dev `c711174a` / v0.10.3，仅推 dev 不发版）：① G3-RWS-01 先修 `tests/browser/host.jsx` 的 `useOnLayout` 对齐真实 `0.22.2` 单例 `ResizeObserver` 并跑出 `opacity: 0` 红基线，再根治 `AnchorMenu` 移除清零 `measuredHeight` 的被动 `useEffect`（首次测高后保持可见，位置/尺寸平滑更新），`I2`/`I3` 同步校验 `opacity === 1`。② G3-RWS-02 SDK 三包（`@getpaseo/protocol`/`@getpaseo/client`/`@getpaseo/plugin`）精确升至 `0.22.2` 并同步 lockfile（`requirements.paseo` 保持 `>=0.22.0`）。③ G3-RWS-03 `createServerIdResolver` 与 `executeProjectRemoval` 的 `defaultSleep` 接入 `AbortSignal`，取消/卸载立即 `clearTimeout`。④ G3-RWS-04 `openSocket` 在 `openDaemonSocket(target)` 前先校验剩余预算，耗尽即快失败。⑤ G3-RWS-05 精简 `client/tree-model.ts` 过时 `0.22.0 SDK` 注释。⑥ G1-MASTER-04 同步母版彻底清理 `server/project-remover.ts` 与测试中的旧 `local-credential`/`parseLocalCredential`/`sockPath` 引用。先红后绿证据见 `artifacts/self-check-0222/fix-120-c/`（不入 Git）。
 - `2026-12-21`（派单 102-B）：RWS-F1 根治移除链路多阶段串行预算总和可超宿主 30s invoke 帽的残留缺口（101-F3 终审立项，非上轮引入）——`removeProjectOnHost` 入口建立整次调用单一绝对截止时间（默认 `DEFAULT_OVERALL_BUDGET_MS` 27s，严格 < 30s；显式 `timeoutMs` 保持自定义测试行为并兼作总预算），每一个异步等待阶段（connect、stale 回退 connect、握手、路由打开、隧道内握手、移除响应）收敛为 `min(阶段预算, 剩余时间)`，剩余 ≤0 时按阶段归属抛结构化错误（发送前 RWS_LOCAL_DAEMON_UNAVAILABLE / RWS_ROUTE_UNAVAILABLE 可换路，发送后 RWS_RESPONSE_TIMEOUT 不重发）。新增 4 项最坏时序对抗回归（慢连接+慢握手+静默移除、慢路由链、发送前预算耗尽归属、27s 常量契约；先红后绿：旧代码 31.8s/33.2s/2.0s 超预算红 → 修后 27s/1s 内结构化返回绿）。REQ-03 新增验收 4、REQ-04 验收 3 增补总 deadline 口径并补绑 4 条新测试。对应提交：dispatch 102-B dev 修复（仅推 dev 不发版）。
 - `2026-12-20`（派单 100-D）：RWS-1/2/3/4 移除链路根治——超时预算收紧到宿主 30s invoke 帽内（`DEFAULT_TIMEOUT_MS` 15s→5s、`DEFAULT_REMOVE_TIMEOUT_MS` 45s→22s，和 ≤28s）使结构化 RWS_RESPONSE_TIMEOUT 先于宿主裸超时；客户端裸 `Plugin RPC timed out` 兜底映射 REQ-04 中文安全指引且不换路重发；路由等待改单一绝对 deadline（无关帧不重置预算）；本机/路由发送前 socket 同步抛错包码 RWS_LOCAL_DAEMON_UNAVAILABLE、`requestSent` 后置使发送失败正常故障转移；OVERVIEW 连接主路径纠偏 0.22.1（owner IPC 主路径、legacy listen 回退）。底线 `>=0.21.5`→`>=0.22.0`；同步母版门禁 G1-11/G1-12/G1-14。REQ-03/REQ-04 增补最坏时序对抗绑定（先红后绿：红基线 5 项→全绿）；A2-RWS-3 常量契约测试随新预算同步更新（契约变更，非削弱断言）。对应提交：dispatch 100-D dev 修复。

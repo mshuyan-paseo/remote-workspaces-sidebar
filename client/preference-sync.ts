@@ -16,6 +16,11 @@
  * writer's change is merged rather than overwritten); a second rejection
  * reverts to the host's document and reports a conflict.
  *
+ * The replay applies the rejected batch AND every change queued while that save
+ * was in flight, in submission order: those later changes are re-queued for the
+ * next batch, so rebuilding the local document from the batch alone would drop
+ * them from the next saved document and lose them silently (RWS-R46-01).
+ *
  * Pure TypeScript: no DOM, React Native, or Paseo imports, so the same module
  * runs inside the React Native client bundle and under `node --test`.
  */
@@ -130,7 +135,14 @@ export function createPreferenceSync(options: PreferenceSyncOptions): Preference
           // its version rather than overwriting it.
           rejections += 1;
           revision = latest.revision;
-          values = batch.reduce(applyPreferenceChange, latest.values);
+          // RWS-R46-01: changes submitted while the rejected save was in flight
+          // are re-queued below, so they must be applied here too — otherwise the
+          // next `transform(values)` document omits them and they are lost from
+          // both the view and the store with no conflict reported. Replaying
+          // `[...batch, ...unsaved]` keeps submission order (the batch was
+          // submitted first) and applies each change exactly once, because the
+          // reduction starts from the host document, which carries none of them.
+          values = [...batch, ...unsaved].reduce(applyPreferenceChange, latest.values);
           publish();
           unsaved = [...batch, ...unsaved];
           continue;

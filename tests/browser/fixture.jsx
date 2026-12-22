@@ -56,6 +56,22 @@ window.fixture.mount = () => {
 };
 window.fixture.registrationSummary = () => controls.registrations.map((r) => ({ api: r.api, id: r.def.id, title: r.def.title }));
 
+/**
+ * Mount the REAL registered settings screen next to the sidebar (RWS-R46-01,
+ * dispatch 137-D). In production this screen writes the SAME device settings
+ * document through `useSettings().save(values, revision)` without the sidebar's
+ * serialization, so it is the genuine concurrent writer whose save can advance
+ * the revision while a sidebar save is in flight.
+ */
+window.fixture.mountSettingsScreen = () => {
+  const screen = controls.registrations.find((r) => r.api === 'addSettingsScreen');
+  if (!screen) throw new Error('addSettingsScreen was not registered');
+  const Component = screen.def.Component;
+  const container = document.getElementById('settings-root');
+  if (!container) throw new Error('#settings-root container missing');
+  createRoot(container).render(<Component {...props} />);
+};
+
 let anchorRoot = null;
 window.fixture.mountAnchorMenu = ({ anchor, width = 184, height = 140, label = '测试菜单项' }) => {
   if (!anchorRoot) {

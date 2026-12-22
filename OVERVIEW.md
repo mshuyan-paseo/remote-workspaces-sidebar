@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.22.0`（舰队统一底线）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.2`。
+- 最低 Paseo 版本：`>=0.22.2`（舰队统一底线，派单 137-D 抬升：四台主机 + 桌面端 + iPhone 均在 0.22.2）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.2`。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
@@ -49,6 +49,8 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 
 侧边栏只用一个 `useWorkspaces` 订阅：每个工作区在一次投影中同时归入所属项目、置顶、状态分组与活跃计数，再由 `partitionWorkspaceGroups` 拆分给各个视图。偏好（视图、排序、折叠、文字大小）通过 `createPreferenceSync` 保存：界面立即显示本地文档，保存同一时刻只有一个在途；在途期间的新修改会合并进下一次保存，并使用上一次保存后宿主发布的 revision。保存被拒绝时先在较新的文档上重放一次修改（保留别处的改动），再次被拒绝则回退到宿主文档并提示“设置已在别处修改”。若设备设置在保存往返期间短暂不可用（例如重连），已排队的变更会搁浅；设置恢复 ready 后控制器自动补存这批变更，不再依赖下一次用户操作。每次保存前会裁掉已不存在的主机 / 项目留下的折叠键（仅在主机目录加载完成后进行；项目键只在归属主机在线且项目列表已到达后才裁剪——项目 ref 到达，或对该在线主机的 `projects.list()` 探测权威应答为空列表，二者任一即视为已加载；离线或仍在加载的主机的键全部保留）。保留的失效项目键中，只有“确定失效”的键——归属主机已被移除、或无法归属任何已知主机——设有全局上限（200 个），超限时按最旧优先淘汰；归属主机仍登记在目录中（无论在线未就绪还是离线）的键永不因上限淘汰，其数量受该主机真实项目数约束，主机就绪后失效键按上述规则裁剪。上限仅在主机目录已应答后生效；仍存在的项目键永不淘汰。
 
+重放的范围包含**被拒批次本身与它往返期间新提交的全部变更**（按提交顺序归约，RWS-R46-01）：设置页会直写同一份 device 文档，是真实的并发写者；当它的保存先落盘使侧边栏的在途保存被拒时，用户在这轮往返内的再次点击必须一起重放到宿主较新文档上，否则下一轮保存的文档不含这些点击，它们会从界面与存储中静默消失且不提示冲突。重放从宿主文档起算，因此每个变更恰应用一次，折叠/展开这类 toggle 语义（先折叠再撤销）也不会被吞掉。二次被拒仍只回滚一次并提示一次冲突。
+
 ## 移除项目的执行路径
 
 「移除项目」只删除 Paseo 中的项目记录并归档其工作区，不会改动磁盘上的文件。由于每个主机的插件实例都各自注册了一个绑定到自身 daemon 的 RPC 执行器，移除按以下顺序选择执行器：
@@ -59,6 +61,12 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 4. 仅在目标主机在线且某个执行器主机仍在重连（`connecting`）时做有限次重试。**连接前失败**（执行器不可用、本机 daemon 不可达 `RWS_LOCAL_DAEMON_UNAVAILABLE`、中继路由不可用 `RWS_ROUTE_UNAVAILABLE`）说明请求尚未发出，会故障转移到下一个在线执行器。**业务拒绝**（`RWS_TARGET_REJECTED`）、**请求已发出但响应未知**（`RWS_RESPONSE_TIMEOUT`）与**客户端↔执行器传输中断**（`Transport not connected` / `DAEMON_CONNECTION_LOST`，请求可能已发出并生效）一律视为最终结果：不重试、不自动换另一执行器重发，避免重复发送可能已生效的不可逆移除。
 
 「未知结果不重发」契约（G3-03）：服务端 `project-remover.ts` 在请求发出后连接/路由中断时报 `RWS_RESPONSE_TIMEOUT`；客户端 `project-removal.ts` 进一步把 SDK 传输中断（`isTransportDisconnectedError`）也按「结果未知」处理——`shouldFailoverToNextCandidate` 不再因传输断开换路，`executeProjectRemoval` 立即抛出且不退避重试，`formatProjectRemovalError` 提示「移除请求可能已发出但连接中断，结果未知，未自动重发。请刷新核对项目状态后再决定是否重试」。这与「连接前失败正常故障转移」明确区分：只有能证明请求未发出的失败（执行器/daemon/路由不可用）才换路重发；凡请求可能已生效的中断都保守停手，交由用户刷新核对。
+
+### 移除流对宿主 COMPAT 分支的依赖（前向兼容观察项，2027-06-15）
+
+「移除项目不动磁盘文件」这一用户契约，当前由宿主 `0.22.2` 的 `COMPAT(workspaceArchiveWarnings)` legacy 分支承载：本插件本机与隧道内的 `hello` 都**显式省略** `workspace_archive_warnings`（`capabilities: {}`），宿主 `handleProjectRemoveRequest` 据此判定客户端不支持归档警告，转走 `removeProjectLegacy`——不做归档安全检查、也不删除 worktree 的 backing 目录，恰好等于「只删项目记录 + 归档工作区 + 不动磁盘 + 自动停代理」。宿主 `session.js` 原文标注：`COMPAT(workspaceArchiveWarnings): added in v0.22.0, remove after 2027-06-15 once client floor >= v0.22.0. Clients without workspace_archive_warnings keep the legacy flow`。
+
+因此这是一项**有明确到期日的未文档化依赖**，现已显式记录并列入升级自检观察项。今天若主动声明该能力反而会破坏契约：移除会进入 `archiveSet` 先做检查，目标有运行中代理时直接 `accepted:false` + 警告摘要，落到 `RWS_TARGET_REJECTED` 死路（移除界面没有归档那样的「强制」二次确认），并且 backing 目录会被删除。**在宿主移除该 COMPAT 分支之前（观察点 2027-06-15）必须先改代码**：显式声明 `workspace_archive_warnings`，并为移除补齐与归档一致的两步确认（展示宿主 warnings → 用户显式「强制移除」才带 force 重试）。当前 `hello` 形态由 `tests/project-remover-ws.test.mjs` 的 RWS-R46-02 契约锁断言固定（本机与路由内层均断言 `capabilities` 为空且不含该键），防止无声漂移。
 
 移除的超时预算分两段（A2-RWS-3 / RWS-1）：握手、路由建立与隧道内握手默认 5 秒（`DEFAULT_TIMEOUT_MS`），只有等待 `project.remove.response` 的阶段默认 22 秒（`DEFAULT_REMOVE_TIMEOUT_MS`，移除要归档目标主机上的工作区，可能明显慢于握手）；调用方显式传入 `timeoutMs` 时同时覆盖两段。两段预算之和严格压在宿主 30 秒 invoke RPC 帽以内（5 + 22 = 27 ≤ 28 秒）：宿主对 invoke 类 RPC 超时只 reject 客户端、不取消插件处理器，因此结构化 `RWS_RESPONSE_TIMEOUT` 必须先于宿主裸 `Plugin RPC timed out` 返回（RWS-1）。在此之上，整次 `removeProjectOnHost` 调用共享单一绝对总截止时间（RWS-F1，派单 102-B）：默认总预算 `DEFAULT_OVERALL_BUDGET_MS` 27 秒，严格 < 30 秒宿主帽；链路内每一个异步等待阶段（connect、stale 回退 connect、握手、路由打开、隧道内握手、移除响应）的超时上限都收敛为 `min(阶段预算, 剩余时间)`，一旦剩余 ≤0 立即按阶段归属抛结构化错误（发送前 `RWS_LOCAL_DAEMON_UNAVAILABLE` / `RWS_ROUTE_UNAVAILABLE`，发送后 `RWS_RESPONSE_TIMEOUT`）——即使慢中继握手与慢移除叠加，结构化错误也 100% 先于宿主 30 秒帽返回；显式 `timeoutMs` 保持自定义测试行为并兼作总预算。请求发出后超时仍按「结果未知」报告（`RWS_RESPONSE_TIMEOUT`），绝不重发。路由路径的移除等待采用单一绝对 deadline（`Date.now() + 预算`，且不超过整次总截止时间），等待期间到达的无关路由帧不再重置超时预算（RWS-2）。本机与路由路径在握手后、发送请求瞬间若 socket 同步抛错，统一包码为 `RWS_LOCAL_DAEMON_UNAVAILABLE`，且 `requestSent` 仅在发送成功后置位——发送失败即确未发出，按连接前失败正常故障转移（RWS-3）。
 
@@ -155,6 +163,14 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 - 私有项目移除执行器、跨主机执行器池与手写 WS 协议层零改动（用户未选 F1，执行器为 #13413 上游缺口下的唯一合法解）；非环回拒拨与 UNC 拒绝等安全边界不变。
 
 ## 版本说明
+
+### Unreleased
+
+- 派单 137-D（R46 集中根治，仅推 dev 不发版、不改版本号、不打 tag）：
+  - `RWS-R46-01`（必修）：偏好被拒保存的重放改为 `[...batch, ...unsaved].reduce(applyPreferenceChange, latest.values)`，根治「保存在途被并发写者拒绝 + 往返内用户再次点击」时后一次变更从显示与存储永久静默丢失、且零冲突提示的缺陷。先红后绿：旧代码单测 4 红 + 真实无头浏览器 1 红（设置页真实点击并发直写后 `collapsedHosts` 为 `[]`），修后单测 27/27、浏览器 9/9 全绿；新增最坏时序对抗回归覆盖在途新变更、撤销语义、第三轮变更、二次被拒回滚与搁浅补存路径。
+  - `RWS-R46-02`（前向兼容）：用户契约不变，显式文档化移除流对宿主 `0.22.2` `COMPAT(workspaceArchiveWarnings)` legacy 分支的依赖与 2027-06-15 到期观察点，写明 COMPAT 移除前必须补「显式声明能力 + warnings/force 两步确认」；本机与隧道内 `hello` 两处注释同步，新增 2 条 hello 契约锁单测。
+  - `C1`：`requirements.paseo` `>=0.22.0` → `>=0.22.2`（舰队统一底线）。
+  - 母版对齐：`sync-gates --apply` 同步门禁脚本与共享 `server/local-daemon-connection.ts`（137-M 的主目录脱敏 + JSON 引号键脱敏升级），运行时无业务改动。
 
 ### v0.10.4（2026-12-21）
 

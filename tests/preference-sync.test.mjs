@@ -255,3 +255,201 @@ test("a pruned document is what the controller saves once the scope is prunable"
   assert.deepEqual(host.stored.collapsedHosts, ["srv_here"]);
   assert.deepEqual(host.stored.collapsedProjects, [], "the stale project key of a ready host is pruned on save");
 });
+
+// ---------------------------------------------------------------------------
+// RWS-R46-01 (dispatch 137-D, audit-136-z2 §4.3): a change submitted WHILE a
+// rejected save is in flight must survive the replay.
+//
+// Root cause: the replay rebuilt `values` from `batch` only, so changes that
+// arrived during the rejected round trip stayed queued but were absent from the
+// next `transform(values)` document — silently lost from both view and store
+// with zero conflicts reported.
+//
+// Every interleaving below is constructed with hand-driven deferred answers (the host
+// decides acceptance when the write LANDS, exactly like the real revision-checked
+// store), never with sleeps that gamble on timing.
+// ---------------------------------------------------------------------------
+
+function deferredAnswer() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
+/**
+ * Host whose saves answer only when the test settles them. Acceptance is
+ * evaluated at answer time against the revision published then, so an external
+ * writer that lands first genuinely rejects the in-flight save.
+ */
+function pendingHost({ initial } = {}) {
+  let document = { revision: "r1", values: initial ?? defaultHostTreePreferences() };
+  let sequence = 1;
+  const writes = [];
+  const pending = [];
+  const tryStore = (values, revision) => {
+    if (revision !== document.revision) return false;
+    sequence += 1;
+    document = { revision: `r${sequence}`, values };
+    return true;
+  };
+  return {
+    writes,
+    pending,
+    get settings() {
+      return { values: document.values, revision: document.revision };
+    },
+    get stored() {
+      return document.values;
+    },
+    externalWrite(change) {
+      sequence += 1;
+      document = { revision: `r${sequence}`, values: applyPreferenceChange(document.values, change) };
+    },
+    save: async (values, revision) => {
+      const write = { values, revision, at: Date.now(), done: 0 };
+      writes.push(write);
+      const gate = deferredAnswer();
+      pending.push({ write, gate });
+      const accepted = await gate.promise;
+      write.done = Date.now();
+      return accepted;
+    },
+    /** Land the oldest in-flight write with the real revision-checked semantics. */
+    settleNext() {
+      const entry = pending.shift();
+      assert.ok(entry, "expected an in-flight save to settle");
+      entry.gate.resolve(tryStore(entry.write.values, entry.write.revision));
+    },
+  };
+}
+
+const drainMicrotasks = async () => {
+  for (let i = 0; i < 100; i += 1) await Promise.resolve();
+};
+
+test("RWS-R46-01: a change submitted while a rejected save is in flight survives the replay", async () => {
+  const host = pendingHost();
+  const { sync, displayed, conflicts } = harness({ host });
+
+  // A is in flight against r1.
+  sync.submit({ type: "toggleHost", hostId: "srv_a" });
+  await drainMicrotasks();
+  assert.equal(host.writes.length, 1);
+
+  // Another writer (the settings screen writes the same device document) lands
+  // first and publishes r2 with its own collapse.
+  host.externalWrite({ type: "toggleHost", hostId: "srv_x" });
+  // The user clicks again inside A's round trip: B is queued, not yet saved.
+  sync.submit({ type: "toggleHost", hostId: "srv_b" });
+  await drainMicrotasks();
+  assert.equal(host.writes.length, 1, "still a single in-flight save");
+  assert.deepEqual(sync.getValues().collapsedHosts, ["srv_a", "srv_b"], "the view shows both clicks");
+
+  // A lands late and is rejected (r1 is stale).
+  host.settleNext();
+  await drainMicrotasks();
+  assert.equal(host.writes.length, 2, "the replay starts exactly one follow-up save");
+  assert.equal(host.writes[1].revision, "r2", "the replay writes against the newer revision");
+
+  host.settleNext();
+  await untilIdle(sync);
+
+  assert.deepEqual(conflicts, [], "the merge succeeded, so no conflict may be reported");
+  assert.deepEqual(
+    host.stored.collapsedHosts,
+    ["srv_x", "srv_a", "srv_b"],
+    "the other writer's collapse AND both of our clicks are stored",
+  );
+  assert.deepEqual(
+    host.writes[1].values.collapsedHosts,
+    ["srv_x", "srv_a", "srv_b"],
+    "the replayed document carries the in-flight change too",
+  );
+  assert.deepEqual(displayed.at(-1).collapsedHosts, host.stored.collapsedHosts, "view and store agree");
+  assert.equal(sync.isPending(), false);
+  assert.equal(new Set(host.stored.collapsedHosts).size, host.stored.collapsedHosts.length, "no key applied twice");
+});
+
+test("RWS-R46-01: an in-flight undo of the rejected batch is replayed in order, not double-applied", async () => {
+  const host = pendingHost();
+  const { sync, conflicts } = harness({ host });
+
+  sync.submit({ type: "toggleHost", hostId: "srv_a" });
+  await drainMicrotasks();
+  host.externalWrite({ type: "toggleHost", hostId: "srv_x" });
+  // The user changes their mind inside the round trip: collapse srv_a, then expand it again.
+  sync.submit({ type: "toggleHost", hostId: "srv_a" });
+  await drainMicrotasks();
+  assert.deepEqual(sync.getValues().collapsedHosts, [], "locally the undo already cancelled the collapse");
+
+  host.settleNext();
+  await drainMicrotasks();
+  host.settleNext();
+  await untilIdle(sync);
+
+  assert.deepEqual(conflicts, []);
+  assert.deepEqual(
+    host.stored.collapsedHosts,
+    ["srv_x"],
+    "toggle semantics survive: A then its undo cancel out, the other writer's key stays",
+  );
+});
+
+test("RWS-R46-01: a third change during the replay round trip is neither duplicated nor lost", async () => {
+  const host = pendingHost();
+  const { sync, conflicts } = harness({ host });
+
+  sync.submit({ type: "toggleHost", hostId: "srv_a" });
+  await drainMicrotasks();
+  host.externalWrite({ type: "toggleHost", hostId: "srv_x" });
+  sync.submit({ type: "toggleHost", hostId: "srv_b" });
+  await drainMicrotasks();
+
+  // A is rejected; the replay save is now in flight.
+  host.settleNext();
+  await drainMicrotasks();
+  assert.equal(host.writes.length, 2);
+
+  // C arrives while the replay itself is in flight.
+  sync.submit({ type: "toggleHost", hostId: "srv_c" });
+  await drainMicrotasks();
+  assert.equal(host.writes.length, 2, "C merges into the following batch, no concurrent save");
+
+  host.settleNext();
+  await drainMicrotasks();
+  assert.equal(host.writes.length, 3, "one follow-up batch for C");
+  host.settleNext();
+  await untilIdle(sync);
+
+  assert.deepEqual(conflicts, []);
+  assert.deepEqual(host.stored.collapsedHosts, ["srv_x", "srv_a", "srv_b", "srv_c"]);
+  assert.equal(new Set(host.stored.collapsedHosts).size, 4, "nothing applied twice");
+  assert.equal(host.writes[2].revision, "r3", "each batch uses the revision the previous save published");
+});
+
+test("RWS-R46-01: a second rejection still rolls back once and reports one conflict with in-flight changes", async () => {
+  const host = pendingHost();
+  const { sync, displayed, conflicts } = harness({ host });
+
+  sync.submit({ type: "toggleHost", hostId: "srv_a" });
+  await drainMicrotasks();
+  host.externalWrite({ type: "toggleHost", hostId: "srv_x" });
+  sync.submit({ type: "toggleHost", hostId: "srv_b" });
+  await drainMicrotasks();
+
+  // First rejection → replay.
+  host.settleNext();
+  await drainMicrotasks();
+  assert.equal(host.writes.length, 2);
+  // The replay is rejected too, and the host moved on again: no second replay.
+  host.externalWrite({ type: "sort", value: "name" });
+  host.settleNext();
+  await untilIdle(sync);
+
+  assert.equal(conflicts.length, 1, "exactly one conflict report");
+  assert.equal(host.writes.length, 2, "no third save after the rollback");
+  assert.deepEqual(host.stored.collapsedHosts, ["srv_x"], "our changes are rolled back, the other writer's stays");
+  assert.deepEqual(displayed.at(-1).collapsedHosts, ["srv_x"], "the view returns to the host document");
+  assert.equal(host.stored.sort, "name");
+  assert.equal(sync.isPending(), false);
+});

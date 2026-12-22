@@ -42,7 +42,7 @@ const bundle = await build({
     },
   }],
 });
-const html = `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;height:100%;font-family:system-ui,"Segoe UI","Microsoft YaHei",sans-serif}</style><div id="root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`;
+const html = `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;height:100%;font-family:system-ui,"Segoe UI","Microsoft YaHei",sans-serif}</style><div id="root"></div><div id="settings-root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`;
 
 let browser;
 let server;
@@ -413,6 +413,74 @@ test('I5: 偏好连续快速点击合并保存——单在途、revision 递进�
   assert.equal(state.finalValues.direction, 'asc');
   assert.equal(state.finalRevision, '3');
   await shot(page, 'i5-rapid-prefs.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+// ---------------------------------------------------------------------------
+// I5 / RWS-R46-01 — the settings screen is a SECOND, unserialized writer of the
+// same device document. When its save lands first, the sidebar's in-flight save
+// is rejected; a click made inside that rejected round trip must survive the
+// replay instead of being silently dropped from both the view and the store.
+// ---------------------------------------------------------------------------
+test('I5/RWS-R46-01: 设置页并发直写被拒后，往返内的折叠点击不静默丢失', { timeout: 60000 }, async () => {
+  const { page, errors } = await openPage();
+  await seedAndMount(page);
+  await page.evaluate(() => { window.fixture.mountSettingsScreen(); });
+  const backgroundSwitch = page.getByRole('switch', { name: '显示后台工作区', exact: true });
+  await backgroundSwitch.waitFor({ state: 'visible' });
+  await page.evaluate(() => { window.fixture.saveDelayMs = 600; });
+
+  // 1) The settings screen starts its own save against revision '1' (no serialization).
+  await backgroundSwitch.click();
+  // 2) Inside that round trip the user collapses project p2 → the sidebar's save
+  //    goes in flight against the SAME revision '1'.
+  await page.getByRole('button', { name: /^切换.* 另一个项目/ }).click();
+  // 3) And collapses host one before the sidebar save lands → queued behind it.
+  await page.getByRole('button', { name: /^主机 主机一/ }).click();
+
+  // The settings save lands first (publishes '2'), the sidebar save is rejected,
+  // then the replay saves against '2' (publishes '3').
+  await page.waitForFunction(
+    () => window.fixture.saveInFlight === 0 && window.fixture.saveCalls.length >= 3,
+    null,
+    { timeout: 15000 },
+  );
+  const state = await page.evaluate(() => ({
+    saveCalls: window.fixture.saveCalls.map((call) => ({
+      revision: call.revision,
+      collapsedHosts: call.values.collapsedHosts,
+      collapsedProjects: call.values.collapsedProjects,
+      showBackgroundWorkspaces: call.values.showBackgroundWorkspaces,
+    })),
+    finalValues: window.fixture.settings.values,
+    finalRevision: window.fixture.settings.revision,
+    toasts: window.fixture.toasts,
+  }));
+  const projectKey = JSON.stringify(['h1', 'p2']);
+  assert.equal(state.finalValues.showBackgroundWorkspaces, true, "the concurrent writer's change is kept");
+  assert.deepEqual(state.finalValues.collapsedProjects, [projectKey], 'the first click is stored');
+  assert.deepEqual(state.finalValues.collapsedHosts, ['h1'], 'the click made inside the rejected round trip is stored too');
+  assert.equal(state.finalRevision, '3');
+  assert.equal(state.saveCalls.length, 3, 'settings write + rejected sidebar write + one replay');
+  assert.deepEqual(state.saveCalls[2].collapsedHosts, ['h1'], 'the replayed document carries the queued click');
+  assert.deepEqual(state.saveCalls[2].collapsedProjects, [projectKey]);
+  assert.equal(state.saveCalls[2].revision, '2', 'the replay writes against the newer revision');
+  assert.ok(
+    !state.toasts.some((toast) => String(toast.message).includes('设置已在别处修改')),
+    'the merge succeeded, so no conflict may be reported',
+  );
+
+  // Real UI consequence: expanding host one again must still honour the project
+  // collapse that was clicked inside the rejected round trip.
+  await page.getByRole('button', { name: /^主机 主机一/ }).click();
+  await page.getByText('运行工作区', { exact: true }).waitFor({ state: 'visible' });
+  assert.equal(
+    await page.getByText('等待工作区', { exact: true }).isVisible(),
+    false,
+    'project p2 stays collapsed after its host is expanded again',
+  );
+  await shot(page, 'i5-rws-r46-01-concurrent-writer.png');
   assert.deepEqual(errors, []);
   await page.close();
 });

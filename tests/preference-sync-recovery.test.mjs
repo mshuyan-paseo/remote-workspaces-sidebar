@@ -327,3 +327,67 @@ test("a new submit after recovery joins the recovery batch instead of racing it"
   assert.deepEqual(host.stored.collapsedHosts, ["A", "B", "C"]);
   assert.equal(host.writes.length, 3);
 });
+
+// ---------------------------------------------------------------------------
+// RWS-R46-01（派单 137-D）：恢复补存路径同样不得丢在途新变更。
+// 搁浅队列补存被拒（宿主在 outage 期间已前进）时，重放必须把「被拒批次 +
+// 重放在途期间新提交的变更」一起应用到宿主较新文档上。
+// ---------------------------------------------------------------------------
+
+/** 保存应答由测试手工结算；接受与否在「落盘时刻」按当时 revision 判定（真实宿主语义）。 */
+function pendingSaves(host) {
+  const pending = [];
+  host.onSave((values, revision) => {
+    const gate = deferred();
+    pending.push({ values, revision, gate });
+    return gate.promise;
+  });
+  return {
+    settleNext() {
+      const entry = pending.shift();
+      assert.ok(entry, "expected an in-flight save to settle");
+      entry.gate.resolve(host.tryStore(entry.values, entry.revision));
+    },
+    count: () => pending.length,
+  };
+}
+
+test("RWS-R46-01: recovery replay keeps a change submitted while the rejected recovery save is in flight", async () => {
+  const host = controlledHost();
+  const { sync, conflicts } = harness(host);
+  sync.submit({ type: "toggleHost", hostId: "A" });
+  await untilIdle(sync);
+
+  // outage 期间 B 搁浅，别处又改了文档（revision 前进）。
+  host.ready = false;
+  sync.submit({ type: "toggleHost", hostId: "B" });
+  await drain();
+  host.externalWrite({ type: "toggleHost", hostId: "srv_x" });
+
+  // 恢复 → 补存 B 的保存在途（应答手工控制）。
+  host.ready = true;
+  const ctl = pendingSaves(host);
+  sync.sync();
+  await drain();
+  assert.equal(host.writes.length, 2, "the recovery flush started one save");
+
+  // 用户在这轮被拒保存的往返内再点一次 C。
+  sync.submit({ type: "toggleHost", hostId: "C" });
+  await drain();
+  assert.equal(host.writes.length, 2, "C stays queued behind the single in-flight save");
+
+  // 补存落盘时 revision 已陈旧 → 被拒 → 重放。
+  ctl.settleNext();
+  await drain();
+  assert.equal(host.writes.length, 3, "the replay starts one follow-up save");
+  ctl.settleNext();
+  await untilIdle(sync);
+
+  assert.deepEqual(conflicts, [], "the merge succeeds, so nothing is reported");
+  assert.deepEqual(
+    host.stored.collapsedHosts,
+    ["A", "srv_x", "B", "C"],
+    "the stranded change, the other writer's key and the in-flight click all survive",
+  );
+  assert.equal(sync.isPending(), false);
+});

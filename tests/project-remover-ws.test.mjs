@@ -890,3 +890,57 @@ test("G3-RWS-04: staleFallback does not open a new socket when the overall budge
     globalThis.WebSocket = originalWs;
   }
 });
+
+// ---------------------------------------------------------------------------
+// RWS-R46-02 (dispatch 137-D, audit-136-z2 §4.3): contract lock on the hello
+// capabilities the removal flow deliberately leaves EMPTY.
+//
+// The user contract is unchanged: removing a project only deletes the Paseo
+// project record and archives its workspaces — it never touches disk files and
+// it stops the agents. On host 0.22.2 that behaviour is carried by the host's
+// COMPAT(workspaceArchiveWarnings) legacy branch: a client that does not declare
+// `workspace_archive_warnings` is routed to removeProjectLegacy, which performs
+// no safety inspection and does not dispose the worktree backing directory.
+//
+// These tests lock the CURRENT contract so the dependency cannot drift silently.
+// Before the host removes that COMPAT branch (upstream observation point
+// 2027-06-15), the removal flow must declare the capability and grow the same
+// warnings + explicit force second confirmation the archive flow already has
+// (REQ-05); until then, declaring the capability would route removal into
+// archiveSet, block on running agents (RWS_TARGET_REJECTED dead end, the removal
+// UI has no force confirm) and delete backing directories.
+// ---------------------------------------------------------------------------
+
+test("RWS-R46-02: the local hello explicitly omits workspace_archive_warnings (host COMPAT legacy contract)", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({
+    serverId,
+    remove: (message) => session("project.remove.response", { requestId: message.requestId, accepted: true, removedWorkspaceIds: ["ws_1"] }),
+  });
+  await run({ serverId, projectId: "proj_1" });
+  const hello = FakeDaemonSocket.instance.sent[0];
+  assert.equal(hello.type, "hello");
+  assert.equal(hello.clientType, "cli");
+  assert.equal(hello.protocolVersion, 1);
+  assert.deepEqual(hello.capabilities, {}, "removal deliberately declares no capability on host 0.22.2");
+  assert.equal(
+    Object.hasOwn(hello.capabilities, "workspace_archive_warnings"),
+    false,
+    "declaring workspace_archive_warnings would leave the host COMPAT legacy removal flow",
+  );
+  assert.equal(hello.auth, undefined, "owner IPC / loopback hello carries no auth");
+});
+
+test("RWS-R46-02: the routed inner hello omits workspace_archive_warnings as well", async (t) => {
+  const { run, serverId } = setup(t);
+  scriptDaemon({ serverId, ...routed });
+  await run({ serverId: "srv_target", projectId: "proj_1" });
+  const outerHello = FakeDaemonSocket.instance.sent[0];
+  assert.deepEqual(outerHello.capabilities, {});
+  assert.equal(Object.hasOwn(outerHello.capabilities, "workspace_archive_warnings"), false);
+  const innerHello = JSON.parse(FakeDaemonSocket.instance.sent[2].message.data);
+  assert.equal(innerHello.type, "hello");
+  assert.deepEqual(innerHello.capabilities, {}, "the tunneled hello keeps the same empty capability set");
+  assert.equal(Object.hasOwn(innerHello.capabilities, "workspace_archive_warnings"), false);
+  assert.equal(innerHello.auth, undefined);
+});

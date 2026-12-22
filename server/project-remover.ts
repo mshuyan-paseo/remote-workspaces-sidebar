@@ -616,6 +616,32 @@ export async function removeProjectOnHost({
     // neither owner IPC nor loopback fallback reads or sends hello auth.
     // RWS-3: a synchronous send failure is a pre-connection local-daemon failure.
     ensureBudgetBeforeSend("RWS_LOCAL_DAEMON_UNAVAILABLE", "整次移除预算已用尽，握手请求未发出");
+    // RWS-R46-02 (dispatch 137-D): `capabilities` is deliberately EMPTY, and that
+    // emptiness is a load-bearing part of the current user contract — removing a
+    // project only deletes the Paseo project record and archives its workspaces,
+    // never touches disk files, and stops the agents.
+    //
+    // Host 0.22.2 session.js carries:
+    //   COMPAT(workspaceArchiveWarnings): added in v0.22.0, remove after
+    //   2027-06-15 once client floor >= v0.22.0. Clients without
+    //   workspace_archive_warnings keep the legacy flow.
+    // handleProjectRemoveRequest therefore routes a client that does NOT declare
+    // `workspace_archive_warnings` to removeProjectLegacy: no archive safety
+    // inspection and no disposeBackingAfterRecordArchive, which is exactly the
+    // "不动磁盘 + 自动停代理" behaviour this plugin promises.
+    //
+    // Declaring the capability today would REGRESS that contract: removal would
+    // enter archiveSet, a running agent would block it (accepted:false + warning
+    // summary → RWS_TARGET_REJECTED dead end, because the removal UI has no force
+    // second confirmation like the archive flow does), and worktree backing
+    // directories would be deleted.
+    //
+    // BEFORE the host removes that COMPAT branch (upstream observation point
+    // 2027-06-15, tracked in REQUIREMENTS.md REQ-03 / OVERVIEW.md), this flow must
+    // first declare `workspace_archive_warnings` AND grow the two-step
+    // warnings + explicit force confirmation the archive flow already has
+    // (REQ-05). The hello shape is locked by
+    // tests/project-remover-ws.test.mjs :: RWS-R46-02 (local + routed inner hello).
     await localDaemon(() =>
       sendJson(ws!, {
         type: "hello",
@@ -793,6 +819,10 @@ export async function removeProjectOnHost({
     };
 
     ensureBudgetBeforeSend("RWS_ROUTE_UNAVAILABLE", `整次移除预算已用尽，到目标主机 ${targetServerId} 的隧道握手未发出`);
+    // RWS-R46-02: the tunneled hello keeps the SAME deliberately empty capability
+    // set as the local one — the target host must also stay on its COMPAT
+    // (workspaceArchiveWarnings) legacy removal flow. See the local hello above
+    // for the 2027-06-15 observation point and the required two-step route.
     await sendInner({
       type: "hello",
       clientId: `rws_r_${randomUUID().replace(/-/g, "")}`,
