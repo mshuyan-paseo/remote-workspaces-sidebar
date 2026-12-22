@@ -134,7 +134,8 @@ test("ui-structure: error state disables both rows and the select carries the er
   assert.equal(switchRow.props.value, false);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.disabled, true);
-  assert.deepEqual(selectRow.props.error, { message: "daemon offline" });
+  // Dispatch 139 REQ-06: the host error text is funneled for display (Chinese explanation).
+  assert.equal(selectRow.props.error, "操作失败：daemon offline");
   await unmountStructure(renderer);
 });
 
@@ -146,7 +147,17 @@ test("ui-structure: invalid state disables both rows and the select carries the 
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.disabled, true);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.disabled, true);
-  assert.deepEqual(selectRow.props.error, { message: "document invalid" });
+  assert.equal(selectRow.props.error, "操作失败：document invalid");
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: settings error text is funneled — fs Chinese and no private path (REQ-06)", async () => {
+  resetHarness();
+  readyHarness({}, { status: "error", error: { message: "EACCES: permission denied, open 'E:\\私有 目录\\机密.mp3'" }, revision: "1" });
+  const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
+  assertCleanStructure(renderer.toJSON());
+  const selectRow = renderer.root.findByProps({ label: "文字大小" });
+  assert.equal(selectRow.props.error, "权限不足，无法读取此文件，请检查文件权限后重试。");
   await unmountStructure(renderer);
 });
 

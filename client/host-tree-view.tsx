@@ -24,6 +24,7 @@ import {
 import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
+import { formatUiError } from "../shared/ui-error.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
 import { type ProjectListReadiness, createProjectListReadiness } from "./project-list-readiness.ts";
 import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
@@ -1047,7 +1048,7 @@ function WorkspacePopoverMenu({
       await fn();
       onClose();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatUiError(err));
     } finally {
       setBusy(false);
     }
@@ -1075,7 +1076,7 @@ function WorkspacePopoverMenu({
       }
       throw new Error(result.error ?? "主机未确认工作区归档");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatUiError(err));
     } finally {
       setBusy(false);
     }
@@ -1305,7 +1306,7 @@ function WorkspacePopoverMenu({
                   key={`${warning.code ?? "warning"}-${index}`}
                   style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}
                 >
-                  {warning.plugin ? `${warning.plugin.name}：${warning.message}` : warning.message}
+                  {warning.plugin ? `${warning.plugin.name}：${formatUiError(warning.message)}` : formatUiError(warning.message)}
                 </Text>
               ))}
               <Text
@@ -1444,7 +1445,7 @@ function ProjectPopoverMenu({
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatUiError(err));
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -1458,7 +1459,7 @@ function ProjectPopoverMenu({
       toast.show("已复制 CLI 删除命令", { variant: "success" });
     } catch (err) {
       if (!mountedRef.current) return;
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(formatUiError(err));
     }
   };
 
@@ -1488,10 +1489,12 @@ function ProjectPopoverMenu({
       if (!mountedRef.current) return;
       const latestHost = hostsRef.current.find((h) => h.serverId === action.ref.hostId);
       const liveHostOnline = latestHost ? isHostOnline(latestHost) : action.hostOnline;
-      const message = formatProjectRemovalError(err, {
+      // Judgment first (formatProjectRemovalError classifies the RAW error), then the
+      // single display funnel redacts paths / adds the Chinese explanation at display time.
+      const message = formatUiError(formatProjectRemovalError(err, {
         hostOnline: liveHostOnline,
         hosts: hostsRef.current,
-      });
+      }));
       toast.error(message);
       // Persist the freshly-read status so a retry does not fall back to the
       // value captured when the menu was opened.

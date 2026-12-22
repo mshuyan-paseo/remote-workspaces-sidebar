@@ -6,11 +6,13 @@ import {
   TEXT_SIZE_OPTIONS,
   type TextSize,
 } from "../shared/preferences.ts";
+import { formatUiError } from "../shared/ui-error.ts";
 
 export function HostTreeSettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(hostTreePreferences);
   if (settings.status === "loading") return <Loading />;
   const ready = settings.status === "ready";
+  const settingsError = settings.status === "error" || settings.status === "invalid" ? settings.error : settings.saveError;
   const hostBaseFontSize = theme.fontSize?.base ?? 14;
   const options = TEXT_SIZE_OPTIONS.map(({ value, label }) => ({
     value,
@@ -34,7 +36,7 @@ export function HostTreeSettingsScreen({ theme }: PluginSurfaceProps) {
       <SettingsSelect<TextSize>
         label="文字大小"
         hint="「主机与项目」侧边栏的文字与图标大小，仅保存在本设备。「跟随 Paseo 外观」会随 Paseo「设置 → 外观」中的基础字号缩放，其余档位为固定大小。"
-        error={settings.status === "error" || settings.status === "invalid" ? settings.error : settings.saveError}
+        error={settingsError ? formatUiError(settingsError) : undefined}
         value={ready ? settings.values.textSize : "auto"}
         options={options}
         disabled={!ready || settings.saving}

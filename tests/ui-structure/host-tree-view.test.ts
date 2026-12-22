@@ -718,7 +718,7 @@ test("ui-structure: an archive error without warnings still toasts and keeps the
   await act(async () => {
     confirm.props.onPress();
   });
-  assert.ok(harness.toastCalls.some((t) => t.kind === "error" && t.message === "Workspace not found: ws-gone"));
+  assert.ok(harness.toastCalls.some((t) => t.kind === "error" && t.message === "操作失败：Workspace not found: ws-gone"));
   assert.equal(textNodes(renderer, "主机阻止了本次归档：").length, 0);
   assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制归档" }).length, 0);
   assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "确认归档" }).length, 1);

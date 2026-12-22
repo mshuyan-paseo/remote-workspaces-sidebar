@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-22`（派单 137-D：RWS-R46-01 偏好重放静默丢变更根治 + RWS-R46-02 宿主 COMPAT 依赖文档化与 hello 契约锁 + C1 舰队底线抬升 `>=0.22.2` + 母版门禁对齐）
+- 最后更新：`2026-12-22`（派单 139 扩展：错误/告警文本统一显示漏斗 REQ-06——路径脱敏+fs 中文+中文说明+wiring 锁，先判断后脱敏）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -73,7 +73,7 @@
 - 来源：用户原始指令（2026-12-20 `paseo-island/dispatch-51c-agy-rws-fix.md` §二.1 G3-03；依据 `artifacts/goal-zero/r1-audit-G3.md` G3-03）。
 - 原始需求：移除请求可能已发出并生效后的中断一律按结果未知保守处理——不自动换另一执行器重发可能已生效的不可逆移除，向用户清晰提示刷新核对项目状态。服务端请求发出后连接/路由中断报 RWS_RESPONSE_TIMEOUT；客户端 SDK 传输中断（Transport not connected / DAEMON_CONNECTION_LOST）同样不换路、不退避重试，与连接前失败正常故障转移明确区分。
 - 验收场景与真实宿主契约：
-  1. 真实 `shouldFailoverToNextCandidate` 对传输断开（含 DAEMON_CONNECTION_LOST 与嵌套 cause）返回 false；`executeProjectRemoval` 立即抛出、不调用下一执行器、不 sleep 重试；`formatProjectRemovalError` 输出「结果未知，未自动重发，请刷新核对项目状态」。
+  1. 真实 `shouldFailoverToNextCandidate` 对传输断开（含 DAEMON_CONNECTION_LOST 与嵌套 cause）返回 false；`executeProjectRemoval` 立即抛出、不调用下一执行器、不 sleep 重试；`formatProjectRemovalError` 输出「结果未知，未自动重发，请刷新核对项目状态」。`formatProjectRemovalError` 的分类判断依赖原始错误文本（先判断），其输出在显示出口（提示与内联错误文本）经 REQ-06 漏斗 `formatUiError` 脱敏后才渲染（后脱敏）。
   2. 服务端 project-remover requestSent 后中断报 RWS_RESPONSE_TIMEOUT（最终态）；连接前失败（执行器/daemon/路由不可用）仍正常故障转移。
   3. 服务端移除响应等待预算严格压在宿主 30s invoke RPC 帽以内（`DEFAULT_TIMEOUT_MS + DEFAULT_REMOVE_TIMEOUT_MS <= 28s`），慢移除时结构化 RWS_RESPONSE_TIMEOUT 先于宿主裸超时返回；极端情况下客户端仍收到裸 `Plugin RPC timed out` 时，`formatProjectRemovalError` 兜底映射为「移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态」且 `shouldFailoverToNextCandidate` 返回 false（RWS-1，派单 100-D）。整次 `removeProjectOnHost` 调用另共享单一绝对总截止时间（默认 `DEFAULT_OVERALL_BUDGET_MS` 27s，严格 < 30s 宿主帽）：connect、stale 回退 connect、握手、路由打开、隧道内握手、移除响应每一个异步等待阶段都收敛为 `min(阶段预算, 剩余时间)`，慢握手 + 慢移除叠加时结构化超时仍 100% 先于宿主帽返回；显式 `timeoutMs` 保持自定义测试行为并兼作总预算（RWS-F1，派单 102-B）。
   4. 路由移除等待采用单一绝对 deadline（`Date.now() + 预算`），等待期间持续到达的无关路由帧不延展超时预算，到点即报 RWS_RESPONSE_TIMEOUT（RWS-2，派单 100-D）。
@@ -95,7 +95,7 @@
 - 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` v0.10.0 段、`CHANGELOG` 归档警告/强制功能。
 - 原始需求：归档工作区时宿主可能以警告阻止（如有运行中代理）；首次确认让宿主跑安全检查，被阻止时弹层保留并显示宿主警告，确认按钮变为显式「强制归档」二次确认（force 跳过检查）；无警告错误仍 toast 并保留普通确认；旧宿主（无 warnings 字段）首次确认直接归档。
 - 验收场景与真实宿主契约：
-  1. 真实 `>=0.22.0`（含 `0.22.2`）`paseo.workspaces.ref().archive()` 响应携带 warnings；插件归档警告钩子经宿主 workspace-archive-check 聚合进归档结果；force 第二次确认才跳过检查。
+  1. 真实 `>=0.22.0`（含 `0.22.2`）`paseo.workspaces.ref().archive()` 响应携带 warnings；插件归档警告钩子经宿主 workspace-archive-check 聚合进归档结果；force 第二次确认才跳过检查。宿主警告文本（`warning.message`）在渲染时经 REQ-06 漏斗 `formatUiError` 脱敏（绝对路径不出现，fs 错误码给中文，未识别英文保留脱敏细节并加中文说明）；插件名等功能性标识保持原样。
   2. 旧宿主响应无 warnings 字段时首次确认直接成功（防御性向后兼容分支保留；舰队底线已统一为 `requirements.paseo >=0.22.2`，派单 137-D 抬升，四机 + 桌面端 + iPhone 均在 0.22.2）。
   3. 贴边菜单有界且在真实 `0.22.2` 单例 `ResizeObserver` 下绝不隐形死锁：`AnchorMenu` 最大高度 `max(120, windowHeight-2*margin)`，内容区 `ScrollView` 可滚动、底部确认按钮行 `flexShrink:0` 固定；首次测得高度后保持 `opacity: 1` 可见，同尺寸锚点移动或模式切宽均平滑更新位置；400px 矮窗 + xxlarge 字号 + ≥4 条宿主警告（及移除失败长诊断）下「强制归档/确认移除」完整在窗内真实可点击且 `opacity === 1`（派单 82-A / 120-C G3-RWS-01）。
 - 验证级别：`auto`
@@ -109,6 +109,30 @@
   - `tests/anchor-menu.test.mjs` :: `computePopoverPosition keeps the top on-screen when the estimate exceeds the window`
   - `tests/browser/ui.test.mjs` :: `G3-RWS-01: AnchorMenu stays visible (opacity=1) when anchor moves with unchanged size or width changes`
 
+### REQ-06：错误与告警文本统一显示漏斗（toast/内联/归档警告，路径脱敏与中文说明）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-22 派单 139 扩展，依据 audit-138-z2 横扫结论与主控核对）。
+- 原始需求：所有把错误、告警文本显示给用户的出口都经过本仓唯一漏斗 `shared/ui-error.ts` 的 `formatUiError`；绝对路径不得出现；Node fs 错误码给中文；未识别英文保留脱敏后的细节并加中文说明（不要求逐句翻译宿主文案）；脱敏先于截断。规则与 paseo-mobile-file-open 保持一致（各仓独立实现，不跨仓 import）。功能性路径（用户需要看到的工作区/项目目录）与计数提示保持原样，只处理错误与告警文本。依赖原始错误文本的判断（isTransportDisconnectedError/removalErrorCodeOf/cleanRemovalErrorText 传输剥离）先判断、后脱敏，仅在显示时处理。
+- 验收场景与真实宿主契约：
+  1. `formatUiError` 语义与 MFO 漏斗一致：fs 错误码（EACCES/EPERM/EBUSY/ENOENT/EMFILE/ENFILE/EIO/EISDIR/ENOTDIR + 通用 E*/UNKNOWN）映射中文；引号内绝对路径整体脱敏，无引号绝对路径跨空格延伸脱敏（Windows 正反斜杠/UNC/file:///POSIX，含空格/中文目录，宁多遮不漏）；URL 凭据/查询串/令牌/键值脱敏；非中文开头加 `操作失败：` 前缀，中文结果幂等通过；先脱敏后限长 300；传输包装（Request failed:/requestType=/[RWS_*]）剥离；正常 URL、`audio/mpeg`、`and/or`、含 `/` 普通文字不误伤。
+  2. 全部显示出口接线：host-tree-view.tsx 的 4 处 catch toast（runAction/runArchive/复制路径/复制 CLI）、移除失败 toast 与内联 errorMessage（formatProjectRemovalError 输出经漏斗）、归档警告 `warning.message` 渲染、settings-screen 的 error prop 均经 `formatUiError`；wiring 锁静态扫描保证未来新增 toast/errorMessage 绕过漏斗即变红。
+  3. 真实无头浏览器：桌面宽屏归档警告携带 fs 错误与私有路径 → 中文分类像素可见且零路径；390 宽移除失败含空格私有路径 → 内联错误像素可读、toast 与内联均零路径。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/ui-error.test.mjs` :: `ui-error: Node fs error codes map to Chinese, never leaking the path`
+  - `tests/ui-error.test.mjs` :: `ui-error: unquoted absolute paths with spaces are fully redacted (R1 semantics)`
+  - `tests/ui-error.test.mjs` :: `ui-error: credentials redacted, unknown gains Chinese prefix, Chinese passes through`
+  - `tests/ui-error.test.mjs` :: `ui-error: transport wrapping stripped; normal URLs / MIME / slash prose safe`
+  - `tests/ui-error.test.mjs` :: `ui-error: redaction precedes truncation across the 300-char boundary`
+  - `tests/ui-error-wiring.test.mjs` :: `wiring: every toast.error argument goes through formatUiError (or is a pure Chinese literal)`
+  - `tests/ui-error-wiring.test.mjs` :: `wiring: every errorMessage display-state assignment goes through formatUiError`
+  - `tests/ui-error-wiring.test.mjs` :: `wiring: archive-warning render funnels warning.message`
+  - `tests/ui-error-wiring.test.mjs` :: `wiring: settings screen funnels its error prop`
+  - `tests/browser/ui.test.mjs` :: `R139: 桌面宽屏归档警告携带 fs 错误与私有路径`
+  - `tests/browser/ui.test.mjs` :: `R139: 390 宽移除失败含空格私有路径`
+  - `tests/ui-structure/settings-screen.test.ts` :: `ui-structure: settings error text is funneled — fs Chinese and no private path (REQ-06)`
+  - `tests/ui-error.test.mjs` :: `ui-error: a plain object carrying a string message is extracted, not stringified`
+
 ## 非目标与显式取舍
 
 - 只使用公开插件 API，不依赖 Paseo 内部状态、React Fiber 或 DOM 结构（客户端跨 RN/Web）。
@@ -118,6 +142,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 139 扩展，基线 dev `4687de8` / v0.10.4，仅推 dev 不发版、不改版本号、不打 tag）：**错误/告警显示统一漏斗（新增 REQ-06）**——新建 `shared/ui-error.ts` 的 `formatUiError`（与 MFO 同语义：fs 错误码中文、引号/无引号跨空格绝对路径脱敏、凭据脱敏、`操作失败：` 中文前缀、先脱敏后限长 300、幂等、传输包装剥离；本仓独立实现不跨仓 import）。接线 host-tree-view.tsx 全部 toast 与内联错误（4 处 catch toast、移除 toast+errorMessage、归档警告 warning.message 渲染）与 settings-screen error prop；`formatProjectRemovalError`/`cleanRemovalErrorText`/`removalErrorCodeOf` 等依赖原始文本的判断保持先判断、仅在显示时脱敏。新增 wiring 锁（tests/ui-error-wiring.test.mjs，未来绕过漏斗即红）+ 漏斗单测 5 条 + 真实浏览器桌面/390 宽 2 条（零路径像素断言）。先红后绿：wiring 4 红 + 浏览器 3 红（I2 英文警告契约更新 + R139 两路径泄漏）→ 修后 wiring/单测 9/9、浏览器 11/11（I5 首败为同机负载时序抖动，隔离复跑全绿，首败日志保留）。REQ-04/REQ-05 验收补显示漏斗口径。证据见 `fix-139/rws-*.log`。
 - `2026-12-22`（派单 137-D，基线 dev `cc23eda` / v0.10.4，仅推 dev 不发版、不改版本号、不打 tag）：① **RWS-R46-01 必修根治**——`client/preference-sync.ts` 被拒保存重放由 `batch.reduce(...)` 改为 `[...batch, ...unsaved].reduce(applyPreferenceChange, latest.values)`，根治「A 在途被外部写者拒绝 + 往返内用户提交 B」时 B 从显示与存储永久静默丢失且零冲突提示的缺陷；先红后绿：旧代码单测 4 红（`srv_b` 双丢、撤销被吞、第三轮变更丢失、搁浅补存同根因）+ 真实无头浏览器 1 红（设置页并发直写后 `collapsedHosts` 为 `[]`），修后单测 27/27、浏览器 9/9 全绿，`srv_x`/`srv_a`/`srv_b` 全保、零假零冲突、toggle 语义与「恰应用一次」均锁定。② **RWS-R46-02 前向兼容文档化 + 契约锁**——用户契约不变（移除不动磁盘 + 自动停代理），在 `server/project-remover.ts` 本机与隧道内 hello 两处注释、本文件 REQ-03 验收 5 与 `OVERVIEW.md` 显式文档化对宿主 `0.22.2` `COMPAT(workspaceArchiveWarnings)`（2027-06-15 到期观察点）的依赖，并写明 COMPAT 移除前必须补「显式声明能力 + warnings/force 两步确认」的路线；新增 2 条 hello 帧契约锁单测（本机 + 路由内层均显式省略 `workspace_archive_warnings`）。该项为文档化与契约锁定，非行为缺陷，新增锁定测试在旧代码即绿（契约本就成立），红基线仅适用于 RWS-R46-01。③ **C1 底线抬升**——`paseo-plugin.json` `requirements.paseo` `>=0.22.0` → `>=0.22.2`（手改，`sync-gates --apply` 不写清单），OVERVIEW 现时态底线同步。④ **母版对齐**——`sync-gates --apply` 同步 5 个门禁脚本 + release/release-selftest + 共享 `server/local-daemon-connection.ts`（137-M 的 S9 主目录脱敏与 JSON 引号键脱敏升级）+ `package.json paseoGates.sanitizers`。REQ-02 新增验收 3 并补绑 6 条测试，REQ-03 新增验收 5 并补绑 2 条契约锁。先红后绿证据见 `artifacts/self-check-133/fix-137d/`（不入 Git）。
 - `2026-12-21`（派单 120-C，基线 dev `c711174a` / v0.10.3，仅推 dev 不发版）：① G3-RWS-01 先修 `tests/browser/host.jsx` 的 `useOnLayout` 对齐真实 `0.22.2` 单例 `ResizeObserver` 并跑出 `opacity: 0` 红基线，再根治 `AnchorMenu` 移除清零 `measuredHeight` 的被动 `useEffect`（首次测高后保持可见，位置/尺寸平滑更新），`I2`/`I3` 同步校验 `opacity === 1`。② G3-RWS-02 SDK 三包（`@getpaseo/protocol`/`@getpaseo/client`/`@getpaseo/plugin`）精确升至 `0.22.2` 并同步 lockfile（`requirements.paseo` 保持 `>=0.22.0`）。③ G3-RWS-03 `createServerIdResolver` 与 `executeProjectRemoval` 的 `defaultSleep` 接入 `AbortSignal`，取消/卸载立即 `clearTimeout`。④ G3-RWS-04 `openSocket` 在 `openDaemonSocket(target)` 前先校验剩余预算，耗尽即快失败。⑤ G3-RWS-05 精简 `client/tree-model.ts` 过时 `0.22.0 SDK` 注释。⑥ G1-MASTER-04 同步母版彻底清理 `server/project-remover.ts` 与测试中的旧 `local-credential`/`parseLocalCredential`/`sockPath` 引用。先红后绿证据见 `artifacts/self-check-0222/fix-120-c/`（不入 Git）。
 - `2026-12-21`（派单 102-B）：RWS-F1 根治移除链路多阶段串行预算总和可超宿主 30s invoke 帽的残留缺口（101-F3 终审立项，非上轮引入）——`removeProjectOnHost` 入口建立整次调用单一绝对截止时间（默认 `DEFAULT_OVERALL_BUDGET_MS` 27s，严格 < 30s；显式 `timeoutMs` 保持自定义测试行为并兼作总预算），每一个异步等待阶段（connect、stale 回退 connect、握手、路由打开、隧道内握手、移除响应）收敛为 `min(阶段预算, 剩余时间)`，剩余 ≤0 时按阶段归属抛结构化错误（发送前 RWS_LOCAL_DAEMON_UNAVAILABLE / RWS_ROUTE_UNAVAILABLE 可换路，发送后 RWS_RESPONSE_TIMEOUT 不重发）。新增 4 项最坏时序对抗回归（慢连接+慢握手+静默移除、慢路由链、发送前预算耗尽归属、27s 常量契约；先红后绿：旧代码 31.8s/33.2s/2.0s 超预算红 → 修后 27s/1s 内结构化返回绿）。REQ-03 新增验收 4、REQ-04 验收 3 增补总 deadline 口径并补绑 4 条新测试。对应提交：dispatch 102-B dev 修复（仅推 dev 不发版）。

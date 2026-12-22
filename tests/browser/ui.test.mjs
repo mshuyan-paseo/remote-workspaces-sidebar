@@ -286,7 +286,9 @@ test('I2: 归档两步确认——首次无 force，宿主警告可见，强制�
   const calls = await page.evaluate(() => window.fixture.archiveCalls);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].options, undefined, 'first attempt carries no force');
-  assert.ok(await page.getByText('1 agent is still running and will be stopped.', { exact: true }).isVisible());
+  // Dispatch 139 extension: host warning text goes through the display funnel —
+  // unrecognized English keeps its redacted detail and gains a Chinese explanation.
+  assert.ok(await page.getByText('操作失败：1 agent is still running and will be stopped.', { exact: true }).isVisible());
   assert.ok(await page.getByText('Agent Evolver：进化会话正在运行', { exact: true }).isVisible());
   assert.equal(await page.getByText('将同时停止 1 个正在运行/等待中的代理。', { exact: true }).count(), 0, 'local hint yields to host warnings');
   await shot(page, 'i2-archive-warnings.png');
@@ -295,6 +297,65 @@ test('I2: 归档两步确认——首次无 force，宿主警告可见，强制�
   assert.deepEqual(await page.evaluate(() => window.fixture.archiveCalls[1].options), { force: true });
   await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'show' && toast.message === '已归档工作区'));
   await page.getByRole('button', { name: '强制归档', exact: true }).waitFor({ state: 'detached' });
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+// ---------------------------------------------------------------------------
+// Dispatch 139 extension — error/warning display funnel: readable Chinese, no
+// private absolute path, at desktop width AND a 390px mobile width.
+// ---------------------------------------------------------------------------
+test('R139: 桌面宽屏归档警告携带 fs 错误与私有路径——中文分类像素可见且零路径', { timeout: 60000 }, async () => {
+  const { page, errors } = await openPage();
+  await page.evaluate(() => window.fixture.setArchiveWarnings([
+    { code: 'fs.eacces', message: "EACCES: permission denied, open 'E:\\私有 目录\\机密 文件.mp3'" },
+    { message: 'failed reading C:\\Users\\bob smith\\My Docs\\a.txt now' },
+  ]));
+  await seedAndMount(page);
+  await openArchivePanel(page, '运行工作区');
+  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByText('主机阻止了本次归档：', { exact: true }).waitFor({ state: 'visible' });
+  await page.getByText('权限不足，无法读取此文件', { exact: false }).waitFor({ state: 'visible' });
+  const bodyText = await page.evaluate(() => document.body.innerText);
+  for (const forbidden of ['EACCES', 'E:\\', '私有 目录', '机密 文件', 'permission denied', 'bob smith', 'My Docs', 'a.txt', 'C:\\']) {
+    assert.ok(!bodyText.includes(forbidden), `archive warning must not leak ${forbidden}`);
+  }
+  assert.ok(bodyText.includes('操作失败：'), 'unknown English warning gains the Chinese explanation');
+  const rect = await page.evaluate(() => {
+    const el = [...document.querySelectorAll('span')].find((n) => n.textContent.includes('权限不足，无法读取此文件'));
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { height: r.height, width: r.width };
+  });
+  assert.ok(rect && rect.height > 0 && rect.width > 0, `warning pixels: ${JSON.stringify(rect)}`);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R139: 390 宽移除失败含空格私有路径——内联错误像素可读且零路径', { timeout: 60000 }, async () => {
+  const { page, errors } = await openPage({ width: 390, height: 700 });
+  await page.evaluate(() => {
+    window.fixture.removeImpl = async () => { throw new Error('failed reading C:\\Users\\bob smith\\My Docs\\a.txt now'); };
+  });
+  await seedAndMount(page);
+  await domClick(page, '项目操作 演示项目');
+  await domClick(page, '移除项目', 'menuitem');
+  await page.getByRole('button', { name: '确认移除', exact: true }).waitFor({ state: 'visible' });
+  await domClick(page, '确认移除');
+  await page.waitForFunction(() => [...document.querySelectorAll('span')].some((n) => n.textContent.includes('操作失败：')));
+  const info = await page.evaluate(() => {
+    const el = [...document.querySelectorAll('span')].find((n) => n.textContent.includes('操作失败：'));
+    const r = el.getBoundingClientRect();
+    return { text: el.textContent, height: r.height, width: r.width };
+  });
+  assert.ok(info.height > 0 && info.width > 0, `inline error pixels: ${JSON.stringify(info)}`);
+  assert.ok(info.text.includes('[路径已隐藏]'), `path redacted: ${info.text}`);
+  for (const forbidden of ['bob smith', 'My Docs', 'a.txt', 'C:\\', 'smith\\']) {
+    assert.ok(!info.text.includes(forbidden), `inline error must not leak ${forbidden}`);
+  }
+  const toasts = await page.evaluate(() => window.fixture.toasts.filter((t) => t.kind === 'error'));
+  assert.ok(toasts.some((t) => t.message.includes('操作失败：') && t.message.includes('[路径已隐藏]')), 'error toast funneled');
+  assert.ok(!toasts.some((t) => /bob smith|a\.txt|C:\\/.test(t.message)), 'error toast leaks no path');
   assert.deepEqual(errors, []);
   await page.close();
 });
