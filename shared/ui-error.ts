@@ -37,14 +37,17 @@ const FS_GENERIC_MESSAGE = '读取文件失败，请稍后重试或使用其他�
 const FS_CODE_RE = /(?:^|[^A-Za-z])(E[A-Z]{2,}|UNKNOWN):/;
 
 const PATH_PLACEHOLDER = '[路径已隐藏]';
-const ABS_PATH_SOURCE = String.raw`file:\/\/[^\s'"<>|]+|\\\\[^\s'"<>|]+|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'"<>|]*|(?<![\/:\w])\/[A-Za-z0-9._~\-\u4e00-\u9fff]+(?:\/[^\s'"<>|]*)+`;
+// Full-width punctuation (，。；：！？、) is a HARD path boundary: an unquoted path
+// stops before it, so guidance prose after a path (「，请检查权限后重试」) survives.
+const PATH_BOUNDARY = String.raw`\s'"<>|，。；：！？、`;
+const ABS_PATH_SOURCE = String.raw`file:\/\/[^${PATH_BOUNDARY}]+|\\\\[^${PATH_BOUNDARY}]+|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^${PATH_BOUNDARY}]*|(?<![\/:\w])\/[A-Za-z0-9._~\-\u4e00-\u9fff]+(?:\/[^${PATH_BOUNDARY}]*)+`;
 const PATH_START_RE = new RegExp(ABS_PATH_SOURCE, 'g');
 const QUOTED_ABS_PATH_RE = /(['"])(file:\/\/[^'"]*|\\\\[^'"]*|[A-Za-z]:[\\/][^'"]*|\/[^'"]*)\1/g;
 
 // Unquoted path segments may contain spaces: after an absolute-path start, consume
 // continuation segments that still look path-like (separator / dotted filename / CJK
 // directory name); stop at a plain word, a clear delimiter, a URL scheme, or EOL.
-const PATH_SEGMENT_RE = /^[^\s,;:!?()[\]{}"'<>|，。；：！？（）【】《》]+/;
+const PATH_SEGMENT_RE = /^[^\s,;:!?()[\]{}"'<>|，。；：！？、（）【】《》]+/;
 const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 function looksLikePathContinuation(segment: string): boolean {
   if (URL_SCHEME_RE.test(segment)) return false;

@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-22`（派单 139 扩展：错误/告警文本统一显示漏斗 REQ-06——路径脱敏+fs 中文+中文说明+wiring 锁，先判断后脱敏）
+- 最后更新：`2026-12-22`（派单 139 补充：三仓统一 20 条路径脱敏验收样例入仓夹具，全角标点 ，。；：！？、 为路径硬边界；REQ-06 显示漏斗见下）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -114,7 +114,7 @@
 - 来源：用户原始指令（2026-12-22 派单 139 扩展，依据 audit-138-z2 横扫结论与主控核对）。
 - 原始需求：所有把错误、告警文本显示给用户的出口都经过本仓唯一漏斗 `shared/ui-error.ts` 的 `formatUiError`；绝对路径不得出现；Node fs 错误码给中文；未识别英文保留脱敏后的细节并加中文说明（不要求逐句翻译宿主文案）；脱敏先于截断。规则与 paseo-mobile-file-open 保持一致（各仓独立实现，不跨仓 import）。功能性路径（用户需要看到的工作区/项目目录）与计数提示保持原样，只处理错误与告警文本。依赖原始错误文本的判断（isTransportDisconnectedError/removalErrorCodeOf/cleanRemovalErrorText 传输剥离）先判断、后脱敏，仅在显示时处理。
 - 验收场景与真实宿主契约：
-  1. `formatUiError` 语义与 MFO 漏斗一致：fs 错误码（EACCES/EPERM/EBUSY/ENOENT/EMFILE/ENFILE/EIO/EISDIR/ENOTDIR + 通用 E*/UNKNOWN）映射中文；引号内绝对路径整体脱敏，无引号绝对路径跨空格延伸脱敏（Windows 正反斜杠/UNC/file:///POSIX，含空格/中文目录，宁多遮不漏）；URL 凭据/查询串/令牌/键值脱敏；非中文开头加 `操作失败：` 前缀，中文结果幂等通过；先脱敏后限长 300；传输包装（Request failed:/requestType=/[RWS_*]）剥离；正常 URL、`audio/mpeg`、`and/or`、含 `/` 普通文字不误伤。
+  1. `formatUiError` 语义与 MFO 漏斗一致：fs 错误码（EACCES/EPERM/EBUSY/ENOENT/EMFILE/ENFILE/EIO/EISDIR/ENOTDIR + 通用 E*/UNKNOWN）映射中文；引号内绝对路径整体脱敏，无引号绝对路径跨空格延伸脱敏（Windows 正反斜杠/UNC/file:///POSIX，含空格/中文目录，宁多遮不漏；**全角标点 ，。；：！？、 为路径硬边界**，路径后指引正文保留，派单 139 补充）；URL 凭据/查询串/令牌/键值脱敏；非中文开头加 `操作失败：` 前缀，中文结果幂等通过；先脱敏后限长 300；传输包装（Request failed:/requestType=/[RWS_*]）剥离；正常 URL、`audio/mpeg`、`and/or`、含 `/` 普通文字不误伤。
   2. 全部显示出口接线：host-tree-view.tsx 的 4 处 catch toast（runAction/runArchive/复制路径/复制 CLI）、移除失败 toast 与内联 errorMessage（formatProjectRemovalError 输出经漏斗）、归档警告 `warning.message` 渲染、settings-screen 的 error prop 均经 `formatUiError`；wiring 锁静态扫描保证未来新增 toast/errorMessage 绕过漏斗即变红。
   3. 真实无头浏览器：桌面宽屏归档警告携带 fs 错误与私有路径 → 中文分类像素可见且零路径；390 宽移除失败含空格私有路径 → 内联错误像素可读、toast 与内联均零路径。
 - 验证级别：`auto`
@@ -132,6 +132,8 @@
   - `tests/browser/ui.test.mjs` :: `R139: 390 宽移除失败含空格私有路径`
   - `tests/ui-structure/settings-screen.test.ts` :: `ui-structure: settings error text is funneled — fs Chinese and no private path (REQ-06)`
   - `tests/ui-error.test.mjs` :: `ui-error: a plain object carrying a string message is extracted, not stringified`
+  - `tests/path-redaction-vectors.test.mjs` :: `path-redaction anchor: full-width punctuation hard boundary keeps guidance (win-cjk-guidance)`
+  - `tests/path-redaction-vectors.test.mjs` :: `path-redaction anchor: long prefix crosses the cap boundary with no fragment (win-unquoted-space)`
 
 ## 非目标与显式取舍
 
@@ -142,6 +144,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 139 补充，基线 dev `b7fba3d`，仅推 dev 不发版）：**三仓统一路径脱敏验收样例**——20 条合成样例入仓 `tests/path-redaction-vectors.json` 夹具（运行时不引用仓外文件），`tests/path-redaction-vectors.test.mjs` 逐条断言 mustNotContain/mustContain/幂等 + 自适应长前缀跨越 300 字符截断边界（先脱敏后截断、零残片）。`shared/ui-error.ts` 按规则把全角标点 ，。；：！？、 纳入无引号路径起点字符类与续段分隔符（硬边界），路径后指引正文「，请检查权限后重试」保留（不写样例特判）。先红后绿：win-cjk-guidance base 1 红（39/40）→ 修后样例 40/40、漏斗/wiring 单测全绿。REQ-06 验收 1 补全角硬边界口径并补绑 3 条。证据见 `fix-139/rws-vectors-*.log`。
 - `2026-12-22`（派单 139 扩展，基线 dev `4687de8` / v0.10.4，仅推 dev 不发版、不改版本号、不打 tag）：**错误/告警显示统一漏斗（新增 REQ-06）**——新建 `shared/ui-error.ts` 的 `formatUiError`（与 MFO 同语义：fs 错误码中文、引号/无引号跨空格绝对路径脱敏、凭据脱敏、`操作失败：` 中文前缀、先脱敏后限长 300、幂等、传输包装剥离；本仓独立实现不跨仓 import）。接线 host-tree-view.tsx 全部 toast 与内联错误（4 处 catch toast、移除 toast+errorMessage、归档警告 warning.message 渲染）与 settings-screen error prop；`formatProjectRemovalError`/`cleanRemovalErrorText`/`removalErrorCodeOf` 等依赖原始文本的判断保持先判断、仅在显示时脱敏。新增 wiring 锁（tests/ui-error-wiring.test.mjs，未来绕过漏斗即红）+ 漏斗单测 5 条 + 真实浏览器桌面/390 宽 2 条（零路径像素断言）。先红后绿：wiring 4 红 + 浏览器 3 红（I2 英文警告契约更新 + R139 两路径泄漏）→ 修后 wiring/单测 9/9、浏览器 11/11（I5 首败为同机负载时序抖动，隔离复跑全绿，首败日志保留）。REQ-04/REQ-05 验收补显示漏斗口径。证据见 `fix-139/rws-*.log`。
 - `2026-12-22`（派单 137-D，基线 dev `cc23eda` / v0.10.4，仅推 dev 不发版、不改版本号、不打 tag）：① **RWS-R46-01 必修根治**——`client/preference-sync.ts` 被拒保存重放由 `batch.reduce(...)` 改为 `[...batch, ...unsaved].reduce(applyPreferenceChange, latest.values)`，根治「A 在途被外部写者拒绝 + 往返内用户提交 B」时 B 从显示与存储永久静默丢失且零冲突提示的缺陷；先红后绿：旧代码单测 4 红（`srv_b` 双丢、撤销被吞、第三轮变更丢失、搁浅补存同根因）+ 真实无头浏览器 1 红（设置页并发直写后 `collapsedHosts` 为 `[]`），修后单测 27/27、浏览器 9/9 全绿，`srv_x`/`srv_a`/`srv_b` 全保、零假零冲突、toggle 语义与「恰应用一次」均锁定。② **RWS-R46-02 前向兼容文档化 + 契约锁**——用户契约不变（移除不动磁盘 + 自动停代理），在 `server/project-remover.ts` 本机与隧道内 hello 两处注释、本文件 REQ-03 验收 5 与 `OVERVIEW.md` 显式文档化对宿主 `0.22.2` `COMPAT(workspaceArchiveWarnings)`（2027-06-15 到期观察点）的依赖，并写明 COMPAT 移除前必须补「显式声明能力 + warnings/force 两步确认」的路线；新增 2 条 hello 帧契约锁单测（本机 + 路由内层均显式省略 `workspace_archive_warnings`）。该项为文档化与契约锁定，非行为缺陷，新增锁定测试在旧代码即绿（契约本就成立），红基线仅适用于 RWS-R46-01。③ **C1 底线抬升**——`paseo-plugin.json` `requirements.paseo` `>=0.22.0` → `>=0.22.2`（手改，`sync-gates --apply` 不写清单），OVERVIEW 现时态底线同步。④ **母版对齐**——`sync-gates --apply` 同步 5 个门禁脚本 + release/release-selftest + 共享 `server/local-daemon-connection.ts`（137-M 的 S9 主目录脱敏与 JSON 引号键脱敏升级）+ `package.json paseoGates.sanitizers`。REQ-02 新增验收 3 并补绑 6 条测试，REQ-03 新增验收 5 并补绑 2 条契约锁。先红后绿证据见 `artifacts/self-check-133/fix-137d/`（不入 Git）。
 - `2026-12-21`（派单 120-C，基线 dev `c711174a` / v0.10.3，仅推 dev 不发版）：① G3-RWS-01 先修 `tests/browser/host.jsx` 的 `useOnLayout` 对齐真实 `0.22.2` 单例 `ResizeObserver` 并跑出 `opacity: 0` 红基线，再根治 `AnchorMenu` 移除清零 `measuredHeight` 的被动 `useEffect`（首次测高后保持可见，位置/尺寸平滑更新），`I2`/`I3` 同步校验 `opacity === 1`。② G3-RWS-02 SDK 三包（`@getpaseo/protocol`/`@getpaseo/client`/`@getpaseo/plugin`）精确升至 `0.22.2` 并同步 lockfile（`requirements.paseo` 保持 `>=0.22.0`）。③ G3-RWS-03 `createServerIdResolver` 与 `executeProjectRemoval` 的 `defaultSleep` 接入 `AbortSignal`，取消/卸载立即 `clearTimeout`。④ G3-RWS-04 `openSocket` 在 `openDaemonSocket(target)` 前先校验剩余预算，耗尽即快失败。⑤ G3-RWS-05 精简 `client/tree-model.ts` 过时 `0.22.0 SDK` 注释。⑥ G1-MASTER-04 同步母版彻底清理 `server/project-remover.ts` 与测试中的旧 `local-credential`/`parseLocalCredential`/`sockPath` 引用。先红后绿证据见 `artifacts/self-check-0222/fix-120-c/`（不入 Git）。
