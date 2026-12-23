@@ -17,7 +17,6 @@ import {
   decodeSessionSnapshot,
   encodeSessionGroup,
   formatRelativeTime,
-  formatSessionSummary,
   sessionArchiveSummary,
   sessionDisplayTitle,
   sessionIsIdleLimited,
@@ -267,13 +266,13 @@ test("session-model: public backgroundWork waiting follows host precedence, stay
   const familyVisible = allocateVisibleRoots(familyTree, false);
   assert.ok(ids(familyVisible.roots).includes("waitingChild") === false, "the waiting child is nested, never a separate top-level slot");
   assert.ok(ids(familyVisible.roots).includes("waitingParent"), "the parent and its live waiting descendant stay visible");
-  assert.deepEqual(summarizeSessions(rows), { total: 18, running: 2 }, "waiting and error rows are not counted as running; total still includes every visible row");
+  assert.deepEqual(summarizeSessions(rows), { total: 18, running: 2, active: 8, leadKind: "needs_attention" }, "waiting and error rows are not counted as running; total still includes every visible row; the active numerator counts needs-attention/error/running/waiting/initializing only");
   assert.deepEqual(summarizeSessions([
     makeRow("idle-bg", { status: "idle", backgroundWork: { count: 2 } }),
     makeRow("running-bg", { status: "running", backgroundWork: { count: 3 } }),
     makeRow("running-unread-bg", { status: "running", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 1 } }),
     makeRow("error-bg", { status: "error", backgroundWork: { count: 1 } }),
-  ]), { total: 4, running: 2 });
+  ]), { total: 4, running: 2, active: 4, leadKind: "error" });
 });
 
 test("session-model: needs-attention, error, running, initializing, new results, then idle by recent activity", () => {
@@ -325,7 +324,7 @@ test("session-model: blank titles fall back to 未命名会话 and relative time
   assert.equal(formatRelativeTime(null, NOW), "时间未知");
 });
 
-test("session-model: summary counts running sessions and omits the running part at zero", () => {
+test("session-model: summary counts active kinds and lead status while running stays true running only", () => {
   const rows = [
     makeRow("a", { status: "running" }),
     makeRow("b", { status: "running", requiresAttention: true, attentionReason: "finished" }),
@@ -333,10 +332,8 @@ test("session-model: summary counts running sessions and omits the running part 
     makeRow("d", { status: "initializing" }),
     makeRow("e", { status: "running", requiresAttention: true, attentionReason: "error" }),
   ];
-  assert.deepEqual(summarizeSessions(rows), { total: 5, running: 2 }, "only the single mapping's running kind is summarized; a finished-unread row and an error row are not running");
-  assert.equal(formatSessionSummary({ total: 3, running: 1 }), "3 个会话 · 1 运行中");
-  assert.equal(formatSessionSummary({ total: 1, running: 0 }), "1 个会话");
-  assert.equal(formatSessionSummary({ total: 0, running: 0 }), "");
+  assert.deepEqual(summarizeSessions(rows), { total: 5, running: 2, active: 4, leadKind: "error" }, "only the single mapping's running kind is counted as running; a finished-unread row is inactive; error/running/initializing fill the active numerator and the most urgent kind leads its colour");
+  assert.deepEqual(summarizeSessions([]), { total: 0, running: 0, active: 0, leadKind: null });
 });
 
 test("session-model: idle cap shows recent five top-level rows and exempts attention, running, error and initializing", () => {
@@ -378,7 +375,7 @@ test("session-model: twenty closed finished-unread results stay inside the recen
   }
   const tree = buildSessionTree(rows);
   assert.equal(tree.roots.length, 27);
-  assert.deepEqual(summarizeSessions(rows), { total: 27, running: 0 }, "finished-unread / closed rows are not running");
+  assert.deepEqual(summarizeSessions(rows), { total: 27, running: 0, active: 0, leadKind: null }, "finished-unread / closed rows are not running and never fill the active numerator");
   for (const node of tree.roots.slice(0, 20)) {
     assert.equal(sessionStatusKind(node.row), "new_result");
     assert.equal(sessionStatusLabel(node.row), "有新结果");

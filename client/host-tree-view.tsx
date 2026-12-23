@@ -33,6 +33,7 @@ import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
 import {
   ActivityIndicator,
   type GestureResponderEvent,
+  Platform,
   Pressable,
   ScrollView,
   Text,
@@ -55,7 +56,6 @@ import {
   decodeSessionSnapshot,
   encodeSessionGroup,
   formatRelativeTime,
-  formatSessionSummary,
   sessionArchiveSummary,
   sessionDisplayTitle,
   sessionKey,
@@ -103,7 +103,9 @@ import {
   matchesWorkspaceQuery,
   parseSearchTerms,
   partitionWorkspaceGroups,
+  resolveWorkspaceEffectiveIndicator,
   resolveWorkspaceStatusDisplay,
+  sessionCountColor,
   summarizeActiveAgents,
   workspaceDisplayTitle,
   workspaceGroupKeys,
@@ -364,10 +366,15 @@ function shallowEqualSelection(
 // rows reuse the same glyph box and gap tokens, so both glyph origins and title
 // origins move right by one shared, text-scale-aware level step.
 const WORKSPACE_ROW_PADDING_LEFT = 10;
-const WORKSPACE_ROW_PADDING_RIGHT = 6;
+// R160: the workspace row's active/total badge is the last element on the
+// right and shares the host header's 8px right padding, so both numbers end at
+// exactly the same x in every view.
+const WORKSPACE_ROW_PADDING_RIGHT = 8;
 const WORKSPACE_ROW_GAP = 7;
 const WORKSPACE_ARROW_SLOT_REGULAR = 28;
 const WORKSPACE_ARROW_SLOT_COMPACT = 36;
+/** Coarse-pointer (touch) minimum hit target for the row controls. */
+const TOUCH_TARGET_SIZE = 44;
 const ROW_GLYPH_MIN_SIZE = 16;
 const WORKSPACE_PIN_ICON_SIZE = 11;
 const WORKSPACE_TITLE_LEADING_GAP = 4;
@@ -375,12 +382,26 @@ const WORKSPACE_TITLE_LEADING_GAP = 4;
 // and leading gap precede the title text. Both terms come from WorkspaceRow.
 const SESSION_TREE_LEVEL_MARGIN = 2;
 
-function workspaceArrowSlotWidth(compact: boolean): number {
-  return compact ? WORKSPACE_ARROW_SLOT_COMPACT : WORKSPACE_ARROW_SLOT_REGULAR;
+/**
+ * Touch devices (React Native hosts, or a web host whose primary pointer is
+ * coarse) get a real 44px target for the row controls; fine-pointer desktop
+ * keeps the existing 28px / compact 36px geometry.
+ */
+function isCoarsePointer(): boolean {
+  const media = (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
+  return Platform.OS !== "web" || Boolean(media?.call(globalThis, "(pointer: coarse)").matches);
 }
 
-function workspaceRowContentStart(compact: boolean): number {
-  return WORKSPACE_ROW_PADDING_LEFT + workspaceArrowSlotWidth(compact);
+function rowMinimumHeight(compact: boolean, coarse: boolean): number {
+  return coarse ? TOUCH_TARGET_SIZE : compact ? 36 : 28;
+}
+
+function workspaceArrowSlotWidth(compact: boolean, coarse = false): number {
+  return coarse ? TOUCH_TARGET_SIZE : compact ? WORKSPACE_ARROW_SLOT_COMPACT : WORKSPACE_ARROW_SLOT_REGULAR;
+}
+
+function workspaceRowContentStart(compact: boolean, coarse = false): number {
+  return WORKSPACE_ROW_PADDING_LEFT + workspaceArrowSlotWidth(compact, coarse);
 }
 
 function rowGlyphBoxSize(fs: (size: number) => number): number {
@@ -392,13 +413,13 @@ function sessionTreeLevelIndent(fs: (size: number) => number): number {
 }
 
 /** Top-level sessions sit one shared step right of the workspace glyph/title origin; children add one step per level. */
-function sessionTreePaddingLeft(fs: (size: number) => number, compact: boolean, depth: number): number {
+function sessionTreePaddingLeft(fs: (size: number) => number, compact: boolean, depth: number, coarse = false): number {
   const visualDepth = Math.min(depth, MAX_SESSION_INDENT_DEPTH);
-  return workspaceRowContentStart(compact) + sessionTreeLevelIndent(fs) * (1 + visualDepth);
+  return workspaceRowContentStart(compact, coarse) + sessionTreeLevelIndent(fs) * (1 + visualDepth);
 }
 
-function sessionTopLevelPaddingLeft(fs: (size: number) => number, compact: boolean): number {
-  return sessionTreePaddingLeft(fs, compact, 0);
+function sessionTopLevelPaddingLeft(fs: (size: number) => number, compact: boolean, coarse = false): number {
+  return sessionTreePaddingLeft(fs, compact, 0, coarse);
 }
 
 function SessionStatusIcon({
@@ -468,6 +489,7 @@ const SessionRow = memo(function SessionRow({
   onOpenMenu,
 }: SessionRowProps) {
   const fs = useScaleSize();
+  const coarse = isCoarsePointer();
   const menuTriggerRef = useRef<View>(null);
   const title = sessionDisplayTitle(session);
   const kind = sessionStatusKind(session);
@@ -482,14 +504,14 @@ const SessionRow = memo(function SessionRow({
     `${session.background ? "，后台" : ""}` +
     `${backgroundWorkCount > 0 ? `，后台工作 ${backgroundWorkCount} 项` : ""}` +
     `，${relative}`;
-  const paddingLeft = sessionTreePaddingLeft(fs, compact, depth);
+  const paddingLeft = sessionTreePaddingLeft(fs, compact, depth, coarse);
 
   return (
     <View
       style={{
         flexDirection: "row",
         alignItems: "center",
-        minHeight: compact ? 36 : 28,
+        minHeight: rowMinimumHeight(compact, coarse),
         paddingLeft,
         paddingRight: WORKSPACE_ROW_PADDING_RIGHT,
         borderRadius: 6,
@@ -507,7 +529,7 @@ const SessionRow = memo(function SessionRow({
           gap: WORKSPACE_ROW_GAP,
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
-          minHeight: compact ? 36 : 28,
+          minHeight: rowMinimumHeight(compact, coarse),
         }}
       >
         <SessionStatusIcon kind={kind} theme={theme} />
@@ -587,10 +609,11 @@ const SessionRow = memo(function SessionRow({
             )
           }
           hitSlop={6}
-          style={{
-            padding: 4,
-            borderRadius: 4,
-          }}
+          style={
+            coarse
+              ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center", padding: 4, borderRadius: 4 }
+              : { padding: 4, borderRadius: 4 }
+          }
         >
           <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
         </Pressable>
@@ -670,6 +693,7 @@ function SessionList({
   onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
 }) {
   const fs = useScaleSize();
+  const coarse = isCoarsePointer();
   const [showAll, setShowAll] = useState(false);
   const allocation = allocateVisibleRoots(tree, showAll || autoExpanded);
   return (
@@ -691,8 +715,8 @@ function SessionList({
           style={{
             alignSelf: "flex-start",
             justifyContent: "center",
-            minHeight: compact ? 36 : 28,
-            paddingLeft: sessionTopLevelPaddingLeft(fs, compact),
+            minHeight: rowMinimumHeight(compact, coarse),
+            paddingLeft: sessionTopLevelPaddingLeft(fs, compact, coarse),
             paddingRight: 8,
             paddingVertical: 4,
             borderRadius: 6,
@@ -737,8 +761,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   onToggleSessions,
   onOpenSessionMenu = NOOP_OPEN_SESSION_MENU,
   onOpenSession,
-  showStatusFallback = false,
-  hideRedundantBadge = false,
+  hasDerivedWaiting = false,
 }: {
   reference: WorkspaceRef;
   active: boolean;
@@ -756,21 +779,24 @@ const WorkspaceRow = memo(function WorkspaceRow({
   onToggleSessions?: (workspaceKey: string) => void;
   onOpenSessionMenu?: (ref: AgentRef, anchor: AnchorRect) => void;
   onOpenSession: (ref: AgentRef) => void;
-  showStatusFallback?: boolean;
-  hideRedundantBadge?: boolean;
+  /** Root-computed: this workspace has a visible session whose effective kind is waiting. */
+  hasDerivedWaiting?: boolean;
 }) {
   const fs = useScaleSize();
+  const coarse = isCoarsePointer();
   const menuTriggerRef = useRef<View>(null);
   const workspace = useWorkspace(reference, selectWorkspaceRow, shallowEqualSelection);
   if (!workspace) return null;
 
   const title = workspace.title;
-  const visual = indicatorVisual(workspace.indicator, theme.colors);
+  // R160: one effective status for the glyph, row tint, title weight and the
+  // custom-label badge. Only native done/attention with a derived waiting
+  // session becomes waiting; every other native indicator passes through.
+  const effectiveIndicator = resolveWorkspaceEffectiveIndicator(workspace.indicator, hasDerivedWaiting);
+  const visual = indicatorVisual(effectiveIndicator, theme.colors);
   const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
     indicator: workspace.indicator,
     indicatorLabel: workspace.indicatorLabel,
-    showStatusFallback,
-    hideRedundantBadge,
   });
   const diffText =
     workspace.diffStat && (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
@@ -800,21 +826,33 @@ const WorkspaceRow = memo(function WorkspaceRow({
       ? sessionView.summaryMatched
       : sessionView.summaryAll
     : null;
-  const summaryText = sessionSummary ? formatSessionSummary(sessionSummary) : "";
+  const statusText = badgeLabel ?? metaStatusLabel ?? visual.label;
+  const accessibilityLabel =
+    sessionSummary && sessionSummary.total > 0
+      ? `打开工作区 ${title}，${statusText}，${sessionSummary.active} 个活跃，共 ${sessionSummary.total} 个会话`
+      : `打开工作区 ${title}，${statusText}`;
   const autoExpandSessions = searching && Boolean(sessionView?.titleHit);
   // While search is force-expanding a title hit, the arrow only toggles a
   // session-local temporary collapse; the saved preference is neither read as
   // an override nor written. Clearing/changing the search restores saved state.
   const sessionsOpen = hasVisibleSessions
     && (autoExpandSessions ? !temporarilyCollapsedBySearch : savedSessionsExpanded);
-  const metaParts = [summaryText, contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
+  // R160: the session summary text is gone from the second line. Only context
+  // (host/project, branch, diff) and a host-provided custom done label remain;
+  // with none of those the second line is not rendered at all.
+  const metaParts = [contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
+  const hasSessionCount = Boolean(sessionSummary && sessionSummary.total > 0);
+  const sessionCountColorValue =
+    sessionSummary && sessionSummary.leadKind
+      ? sessionCountColor(sessionSummary.leadKind, theme.colors)
+      : theme.colors.foregroundMuted;
   return (
     <>
     <View
       style={{
         flexDirection: "row",
         alignItems: "center",
-        minHeight: compact ? 36 : 28,
+        minHeight: rowMinimumHeight(compact, coarse),
         paddingLeft: WORKSPACE_ROW_PADDING_LEFT,
         paddingRight: WORKSPACE_ROW_PADDING_RIGHT,
         borderRadius: 6,
@@ -831,9 +869,9 @@ const WorkspaceRow = memo(function WorkspaceRow({
             alignSelf: "stretch",
             justifyContent: "center",
             alignItems: "center",
-            width: workspaceArrowSlotWidth(compact),
-            minWidth: workspaceArrowSlotWidth(compact),
-            minHeight: compact ? 36 : 28,
+            width: workspaceArrowSlotWidth(compact, coarse),
+            minWidth: workspaceArrowSlotWidth(compact, coarse),
+            minHeight: rowMinimumHeight(compact, coarse),
             flexShrink: 0,
           }}
         >
@@ -846,7 +884,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
       )}
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`打开工作区 ${title}，${badgeLabel ?? metaStatusLabel ?? visual.label}`}
+        accessibilityLabel={accessibilityLabel}
         onPress={() => navigation.openWorkspace(reference)}
         onLongPress={(event) =>
           measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
@@ -860,12 +898,13 @@ const WorkspaceRow = memo(function WorkspaceRow({
           gap: WORKSPACE_ROW_GAP,
           // Without an arrow the reserved slot stays inside this Pressable, so
           // its blank area still opens the workspace and titles stay aligned.
-          paddingLeft: hasVisibleSessions ? 0 : workspaceArrowSlotWidth(compact),
+          paddingLeft: hasVisibleSessions ? 0 : workspaceArrowSlotWidth(compact, coarse),
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
+          minHeight: rowMinimumHeight(compact, coarse),
         }}
       >
-        <StatusGlyph indicator={workspace.indicator} theme={theme} size="row" />
+        <StatusGlyph indicator={effectiveIndicator} theme={theme} size="row" />
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: WORKSPACE_TITLE_LEADING_GAP }}>
             {Boolean(workspace.pinnedAt) && (
@@ -940,14 +979,27 @@ const WorkspaceRow = memo(function WorkspaceRow({
             )
           }
           hitSlop={6}
-          style={{
-            padding: 4,
-            borderRadius: 4,
-          }}
+          style={
+            coarse
+              ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center", padding: 4, borderRadius: 4 }
+              : { padding: 4, borderRadius: 4 }
+          }
         >
           <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
         </Pressable>
       </View>
+      {hasSessionCount && sessionSummary && (
+        <View style={{ marginLeft: coarse ? 6 : 4, flexShrink: 0 }}>
+          <CountBadge
+            activeCount={sessionSummary.active}
+            totalCount={sessionSummary.total}
+            indicator={effectiveIndicator}
+            activeColor={sessionCountColorValue}
+            testID="workspace-session-count"
+            theme={theme}
+          />
+        </View>
+      )}
     </View>
     {sessionsOpen && activeSessionTree && activeSessionTree.roots.length > 0 && (
       <SessionList
@@ -970,20 +1022,30 @@ function CountBadge({
   totalCount,
   indicator,
   theme,
+  activeColor: activeColorOverride,
+  testID,
 }: {
   activeCount: number;
   totalCount: number;
   indicator: WorkspaceIndicator;
   theme: PluginSidebarViewProps["theme"];
+  /** R160: explicit numerator colour (workspace session counts pass the most urgent session kind). */
+  activeColor?: string;
+  testID?: string;
 }) {
   const fs = useScaleSize();
   if (activeCount <= 0) {
-    return <Text style={{ fontSize: fs(11), color: theme.colors.foregroundMuted }}>{totalCount}</Text>;
+    return (
+      <View testID={testID} style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
+        <Text style={{ fontSize: fs(11), color: theme.colors.foregroundMuted }}>{totalCount}</Text>
+      </View>
+    );
   }
   const activeColor =
-    indicator === "done" ? theme.colors.accent : indicatorColor(indicator, theme.colors);
+    activeColorOverride ??
+    (indicator === "done" ? theme.colors.accent : indicatorColor(indicator, theme.colors));
   return (
-    <View style={{ flexDirection: "row", alignItems: "center" }}>
+    <View testID={testID} style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
       <Text style={{ fontSize: fs(11), fontWeight: "600", color: activeColor }}>
         {activeCount}
       </Text>
@@ -996,6 +1058,8 @@ function CountBadge({
 
 interface WorkspaceSessionBindings {
   sessionViews: ReadonlyMap<string, WorkspaceSessionsView>;
+  /** Workspaces whose full visible session set contains an effective waiting row (R160). */
+  derivedWaitingWorkspaceSet: ReadonlySet<string>;
   expandedWorkspaceSet: ReadonlySet<string>;
   /** Search-scoped, non-persisted temporary collapses for auto-expanded title hits. */
   searchCollapsedWorkspaceSet: ReadonlySet<string>;
@@ -1037,6 +1101,7 @@ function ProjectSectionFrame({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
+  derivedWaitingWorkspaceSet,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -1105,6 +1170,7 @@ function ProjectSectionFrame({
             activeCount={section.activeCount}
             totalCount={section.workspaceRefs.length}
             indicator={section.indicator}
+            testID="project-count"
             theme={theme}
           />
         </Pressable>
@@ -1132,6 +1198,7 @@ function ProjectSectionFrame({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
+              hasDerivedWaiting={derivedWaitingWorkspaceSet.has(wsRef.key)}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
               temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
@@ -1227,6 +1294,7 @@ function PinnedSection({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
+  derivedWaitingWorkspaceSet,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -1288,6 +1356,7 @@ function PinnedSection({
           activeCount={activeCount}
           totalCount={pinnedRefs.length}
           indicator={indicator}
+          testID="pinned-count"
           theme={theme}
         />
       </Pressable>
@@ -1313,13 +1382,13 @@ function PinnedSection({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
+              hasDerivedWaiting={derivedWaitingWorkspaceSet.has(wsRef.key)}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
               temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
               onToggleSessions={onToggleSessions}
               onOpenSessionMenu={onOpenSessionMenu}
               onOpenSession={onOpenSession}
-              showStatusFallback
             />
           ))}
         </View>
@@ -1340,6 +1409,7 @@ function StatusSection({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
+  derivedWaitingWorkspaceSet,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -1428,13 +1498,13 @@ function StatusSection({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
+              hasDerivedWaiting={derivedWaitingWorkspaceSet.has(wsRef.key)}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
               temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
               onToggleSessions={onToggleSessions}
               onOpenSessionMenu={onOpenSessionMenu}
               onOpenSession={onOpenSession}
-              hideRedundantBadge
             />
           ))}
         </View>
@@ -1509,6 +1579,7 @@ function HostHeader({
         activeCount={activeCount}
         totalCount={workspaceCount}
         indicator={indicator}
+        testID="host-count"
         theme={theme}
       />
     </Pressable>
@@ -2536,6 +2607,21 @@ export function HostTreeSidebarView({
   );
   sessionIndexCacheRef.current = sessionIndexResult.cache;
   const sessionViews = sessionIndexResult.views;
+  // R160: workspaces owning at least one visible session whose effective kind
+  // is waiting. Native done/attention on those workspaces is displayed as
+  // waiting everywhere; the same set feeds grouping, sorting and row glyphs.
+  const derivedWaitingWorkspaceSet = new Set<string>();
+  for (const view of sessionViews.values()) {
+    // Same effective rollup kind every row renders; the full visible set of the
+    // workspace decides, independent of search title-hit narrowing.
+    if (view.visibleRows.some((row) => sessionStatusKind(row) === "waiting")) {
+      derivedWaitingWorkspaceSet.add(view.workspaceKey);
+    }
+  }
+  const resolveEffectiveIndicator = (
+    ws: Pick<PluginWorkspaceSnapshot, "indicator" | "ref">,
+  ): WorkspaceIndicator =>
+    resolveWorkspaceEffectiveIndicator(ws.indicator, derivedWaitingWorkspaceSet.has(ws.ref.key));
   searchToggleContextRef.current = { searching, searchKey, sessionViews };
   const activeSearchCollapsedSet =
     searching && searchExpansion?.searchKey === searchKey
@@ -2562,8 +2648,8 @@ export function HostTreeSidebarView({
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       (matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms) ||
         (searching && (sessionViews.get(ws.ref.key)?.titleHit ?? false))),
-    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
-    groupBy: (ws) => workspaceGroupKeys(ws),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveEffectiveIndicator),
+    groupBy: (ws) => workspaceGroupKeys(ws, resolveEffectiveIndicator(ws)),
   });
   // Unfiltered workspace inventory for expanded-key cleanup only: a running
   // search, hidden background workspace or archived-by-preference view must
@@ -2850,6 +2936,7 @@ export function HostTreeSidebarView({
           onToggle={() => updatePrefs({ type: "toggleGroup", groupKey: "pinned" })}
           onOpenWorkspaceMenu={openWorkspaceMenu}
           sessionViews={sessionViews}
+          derivedWaitingWorkspaceSet={derivedWaitingWorkspaceSet}
           expandedWorkspaceSet={expandedWorkspaceSet}
           searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
           searchTerms={searchTerms}
@@ -2896,6 +2983,7 @@ export function HostTreeSidebarView({
               onToggle={(groupKey) => updatePrefs({ type: "toggleGroup", groupKey })}
               onOpenWorkspaceMenu={openWorkspaceMenu}
               sessionViews={sessionViews}
+              derivedWaitingWorkspaceSet={derivedWaitingWorkspaceSet}
               expandedWorkspaceSet={expandedWorkspaceSet}
               searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
               searchTerms={searchTerms}
@@ -2957,6 +3045,7 @@ export function HostTreeSidebarView({
                           theme={theme}
                           navigation={navigation}
                           sessionViews={sessionViews}
+                          derivedWaitingWorkspaceSet={derivedWaitingWorkspaceSet}
               expandedWorkspaceSet={expandedWorkspaceSet}
               searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
               searchTerms={searchTerms}

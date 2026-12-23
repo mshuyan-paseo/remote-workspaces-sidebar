@@ -126,8 +126,8 @@ const LONG_WARNINGS = [
   { message: '跨主机子任务仍在等待父会话结算，强制归档会让这些子任务失去归属并停留在等待状态。', plugin: { id: 'cross-host-orchestrator', name: 'Cross Host' } },
 ];
 
-async function openPage(viewport = { width: 1280, height: 900 }) {
-  const page = await browser.newPage({ viewport });
+async function openPage(viewport = { width: 1280, height: 900 }, contextOptions = {}) {
+  const page = await browser.newPage({ viewport, ...contextOptions });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.stack ?? error.message));
   page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
@@ -412,8 +412,12 @@ test('I1: 多主机分组保留空主机与离线主机，等待态静态 Clock 
   assert.ok(await page.getByText('主机离线', { exact: true }).isVisible(), 'offline host keeps its group with 主机离线');
   assert.ok(await page.getByText('演示项目', { exact: true }).first().isVisible());
   assert.ok(await page.getByText('运行工作区', { exact: true }).isVisible());
-  assert.ok(await page.getByText('等待中', { exact: true }).first().isVisible(), 'waiting badge renders');
+  // R160: the default 等待中 text badge is removed from the workspace row; the
+  // native waiting indicator still renders its static Clock glyph and the
+  // accessible name still reads 等待中.
+  assert.equal(await page.getByText('等待中', { exact: true }).count(), 0, 'R160: no default waiting text badge is rendered on the workspace row');
   assert.equal(await page.locator('[data-icon="Clock"]').count() >= 1, true, 'waiting row uses the static Clock glyph');
+  assert.equal(await page.getByRole('button', { name: '打开工作区 等待工作区，等待中', exact: true }).count(), 1, 'native waiting state remains in the accessible name even though the default badge text is gone');
   await shot(page, 'i1-grouping.png');
   assert.deepEqual(errors, []);
   await page.close();
@@ -700,6 +704,95 @@ async function setFrameWidth(page, width) {
   await page.addStyleTag({ content: `[data-testid="sidebar-view-frame"]{width:${width}px !important}` });
 }
 
+/**
+ * R160: read a workspace row's active/total badge (the same CountBadge as host
+ * rows). The badge lives at the right edge of the row that owns the
+ * "打开工作区 <title>，" button, after the floating menu trigger.
+ */
+const workspaceRowCount = (page, title) => page.evaluate((target) => {
+  const button = [...document.querySelectorAll('[role="button"]')]
+    .find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${target}，`));
+  if (!button) return null;
+  const row = button.parentElement;
+  const badge = row ? row.querySelector('[data-testid="workspace-session-count"]') : null;
+  if (!badge) return null;
+  const rect = badge.getBoundingClientRect();
+  const spans = [...badge.querySelectorAll('span')];
+  return {
+    text: spans.map((span) => span.textContent).join(''),
+    spans: spans.map((span) => {
+      const css = getComputedStyle(span);
+      const box = span.getBoundingClientRect();
+      return {
+        text: span.textContent,
+        color: css.color,
+        fontWeight: css.fontWeight,
+        width: box.width,
+        height: box.height,
+        scrollWidth: span.scrollWidth,
+        clientWidth: span.clientWidth,
+        whiteSpace: css.whiteSpace,
+      };
+    }),
+    left: rect.left,
+    right: rect.right,
+    top: rect.top,
+    bottom: rect.bottom,
+    width: rect.width,
+    height: rect.height,
+    aria: button.getAttribute('aria-label') ?? '',
+  };
+}, title);
+
+const waitWorkspaceCount = (page, title, expected) => page.waitForFunction(({ target, expectedText }) => {
+  const button = [...document.querySelectorAll('[role="button"]')]
+    .find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${target}，`));
+  if (!button || !button.parentElement) return false;
+  const badge = button.parentElement.querySelector('[data-testid="workspace-session-count"]');
+  if (!badge) return false;
+  return [...badge.querySelectorAll('span')].map((span) => span.textContent).join('') === expectedText;
+}, { target: title, expectedText: expected });
+
+/** Read the CountBadge inside a role=button header by its accessible prefix. */
+const headerCount = (page, ariaPrefix, testId) => page.evaluate(({ prefix, id }) => {
+  const button = [...document.querySelectorAll('[role="button"]')]
+    .find((node) => (node.getAttribute('aria-label') ?? '').startsWith(prefix));
+  if (!button) return null;
+  const badge = button.querySelector(`[data-testid="${id}"]`);
+  if (!badge) return null;
+  const rect = badge.getBoundingClientRect();
+  const spans = [...badge.querySelectorAll('span')];
+  return {
+    text: spans.map((span) => span.textContent).join(''),
+    spans: spans.map((span) => ({ text: span.textContent, color: getComputedStyle(span).color, fontWeight: getComputedStyle(span).fontWeight })),
+    left: rect.left,
+    right: rect.right,
+    width: rect.width,
+    height: rect.height,
+    aria: button.getAttribute('aria-label') ?? '',
+  };
+}, { prefix: ariaPrefix, id: testId });
+
+const DARK_THEME = {
+  colors: {
+    surface0: '#111827', surface1: '#1f2937', surface2: '#374151', border: '#374151',
+    foreground: '#f9fafb', foregroundMuted: '#9ca3af', accent: '#4ade80', accentForeground: '#052e16',
+    statusSuccess: '#22c55e', statusWarning: '#f59e0b', statusDanger: '#f87171',
+  },
+  fontSize: { sm: 12, base: 14 },
+};
+
+async function applyTheme(page, themeName) {
+  if (themeName !== 'dark') return;
+  await page.evaluate((darkTheme) => {
+    window.fixture.theme = darkTheme;
+    window.fixture.frameBackground = darkTheme.colors.surface0;
+    window.fixture.frameBorderColor = darkTheme.colors.border;
+    document.documentElement.style.background = '#0b1220';
+    document.body.style.background = '#0b1220';
+  }, DARK_THEME);
+}
+
 function r47DesktopFixture() {
   const now = Date.now();
   const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
@@ -737,8 +830,13 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   const [local, remote] = data.workspaces;
   const [run, , idle] = data.agents;
 
-  assert.ok(await page.getByText('5 个会话 · 1 运行中', { exact: true }).first().isVisible(), 'local summary visible while collapsed');
-  assert.ok(await page.getByText('2 个会话 · 1 运行中', { exact: true }).first().isVisible(), 'remote summary includes the cross-host child');
+  // R160: the right side is the active/total CountBadge; the old second-line
+  // summary is removed and new-result/idle rows do not fill the numerator.
+  const localCount = await workspaceRowCount(page, '桌面工作区');
+  assert.equal(localCount?.text, '3/5', 'local count: needs-attention + error + running = 3 active of 5 visible (hidden background helper excluded)');
+  const remoteCount = await workspaceRowCount(page, '远端工作区');
+  assert.equal(remoteCount?.text, '1/2', 'remote count includes the cross-host child in its own visible total: 1 running of 2');
+  assert.equal(await page.getByText(/个会话 · .*运行中/).count(), 0, 'the old second-line summary text is gone');
   assert.equal(await sessionOpenCount(page), 0, 'every workspace starts collapsed without rendering session rows');
   assert.ok(await page.getByText('后台助手', { exact: true }).count() === 0, 'background sessions are hidden by default');
 
@@ -824,7 +922,7 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls[0].id), 'a-idle');
   await sessionRow(page, '空闲整理文档').waitFor({ state: 'detached' });
   await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'show' && toast.message === '已归档会话'));
-  await page.getByText('4 个会话 · 1 运行中', { exact: true }).first().waitFor({ state: 'visible' });
+  await waitWorkspaceCount(page, '桌面工作区', '3/4');
   assert.deepEqual(await lastSaved(page), savedAfterExpand, 'archiving a session never rewrites expansion preferences');
 
   // Cross-host: remote workspace keeps its own nested rows and labels the child's origin.
@@ -876,7 +974,7 @@ test('R47: 390 宽度标题不被挤没、点击区不小于现有行、展开�
   const workspaceTitle = await titleRect(longTitle);
   assert.ok(workspaceTitle && workspaceTitle.width >= 72 && workspaceTitle.height > 0, `workspace title keeps readable width: ${JSON.stringify(workspaceTitle)}`);
   assert.ok(workspaceTitle.right <= frame.x + frame.width + 0.5, 'workspace title never overflows the 390px frame');
-  assert.ok(await page.getByText('2 个会话 · 1 运行中', { exact: true }).isVisible());
+  assert.equal((await workspaceRowCount(page, longTitle))?.text, '1/2', 'R160: one running of two visible sessions');
   await shot(page, 'r47-mobile-390-collapsed.png');
 
   await page.getByRole('button', { name: '展开会话 ' + longTitle, exact: true }).click();
@@ -944,7 +1042,7 @@ test('R47: 显示更多只限制空闲顶层会话，需处理/运行中/出错�
   agents.push(makeAgent(ws, 'old-running', { title: '旧运行中', status: 'running', lastActivityAt: iso(400) }));
   agents.push(makeAgent(ws, 'old-error', { title: '旧出错', status: 'error', lastActivityAt: iso(180) }));
   await seedAndMount(page, { data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents } });
-  assert.ok(await page.getByText('11 个会话 · 1 运行中', { exact: true }).isVisible());
+  assert.equal((await workspaceRowCount(page, '多会话工作区'))?.text, '3/11', 'R160: needs-attention + error + running = 3 active of 11 visible');
   await page.getByRole('button', { name: '展开会话 多会话工作区', exact: true }).click();
   await sessionRow(page, '旧运行中').waitFor({ state: 'visible' });
   const visibleFirst = await sessionTitlesInOrder(page);
@@ -1588,7 +1686,7 @@ test('R47: closed finished 未读以低调有新结果标记计入上限，close
   const data = { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents };
 
   const verifyStatuses = async (page, viewportLabel) => {
-    assert.ok(await page.getByText('28 个会话 · 1 运行中', { exact: true }).isVisible(), `${viewportLabel}: only the plain running row counts as running`);
+    assert.equal((await workspaceRowCount(page, '状态一览'))?.text, '3/28', `${viewportLabel}: needs-attention + error + running = 3 active of 28 visible; the twenty finished-unread rows never fill the numerator`);
     await page.getByRole('button', { name: '展开会话 状态一览', exact: true }).click();
     await sessionRow(page, '等待授权').waitFor({ state: 'visible' });
     const visibleTitles = await sessionTitlesInOrder(page);
@@ -1669,7 +1767,7 @@ test('R47: R3-02 后台等待按宿主Clock等待态显示，优先于有新结�
   }
   const data = { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents };
   const verifyWaiting = async (page, viewportLabel) => {
-    assert.ok(await page.getByText('18 个会话 · 2 运行中', { exact: true }).isVisible(), `${viewportLabel}: waiting tasks count in total but never as running`);
+    assert.equal((await workspaceRowCount(page, '等待状态一览'))?.text, '9/18', `${viewportLabel}: needs-attention + error + 2 running + 4 waiting + initializing = 9 active of 18 visible; new-result and idle rows are excluded`);
     await page.getByRole('button', { name: '展开会话 等待状态一览', exact: true }).click();
     await sessionRow(page, '等待授权').waitFor({ state: 'visible' });
     const expectedVisible = [
@@ -1981,7 +2079,11 @@ test('R47: 设置页显示后台会话开关默认关闭并持久化，开启后
   await seedAndMount(page, {
     data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [mixed, onlyBg], agents: [normal, helper, lonely] },
   });
-  assert.ok(await page.getByText('1 个会话', { exact: true }).isVisible(), 'only the normal session is counted while background sessions are off');
+  const mixedHidden = await workspaceRowCount(page, '混合工作区');
+  assert.equal(mixedHidden?.text, '1', 'R160: only the normal idle session is visible while background sessions are off, so the numerator is 0 and only the grey total 1 is shown');
+  assert.equal(mixedHidden?.spans.length, 1, 'a zero numerator renders a single grey total without a slash');
+  assert.equal(mixedHidden?.spans[0].color, 'rgb(113, 113, 122)', 'zero-active total uses the muted foreground token');
+  assert.equal(await workspaceRowCount(page, '仅后台工作区'), null, 'a workspace with no visible sessions renders no count badge');
   assert.equal(await page.getByRole('button', { name: '展开会话 仅后台工作区', exact: true }).count(), 0, 'a workspace with no visible sessions shows no arrow');
   assert.equal(await page.getByText('仅后台工作区', { exact: true }).count(), 1, 'the workspace row itself is still present');
   await mountSettings(page);
@@ -1991,7 +2093,7 @@ test('R47: 设置页显示后台会话开关默认关闭并持久化，开启后
   await toggle.click();
   await page.waitForFunction(() => window.fixture.settings.values.showBackgroundSessions === true);
   assert.equal(await page.getByRole('switch', { name: '显示后台会话', exact: true }).getAttribute('aria-checked'), 'true');
-  await page.getByText('2 个会话 · 1 运行中', { exact: true }).waitFor({ state: 'visible' });
+  await waitWorkspaceCount(page, '混合工作区', '1/2');
   await page.getByRole('button', { name: '展开会话 混合工作区', exact: true }).click();
   await sessionRow(page, '后台帮手').waitFor({ state: 'visible' });
   assert.ok(await sessionRow(page, '普通会话').isVisible());
@@ -2137,9 +2239,16 @@ test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', 
 
   // --- host view + pinned section (same WorkspaceRow rendered twice for one workspace) ---
   assert.equal(await page.getByRole('button', { name: '展开会话 置顶工作区', exact: true }).count(), 2, 'pinned and project sections both expose the arrow');
-  assert.equal(await page.evaluate(() => [...document.querySelectorAll('span')].filter((node) => node.textContent.startsWith('3 个会话 · 1 运行中')).length), 2, 'both copies carry the same summary');
+  const pinnedCopies = await page.evaluate(() => [...document.querySelectorAll('[role="button"]')]
+    .filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 置顶工作区，'))
+    .map((button) => {
+      const badge = button.parentElement?.querySelector('[data-testid="workspace-session-count"]');
+      return badge ? [...badge.querySelectorAll('span')].map((span) => span.textContent).join('') : null;
+    }));
+  assert.deepEqual(pinnedCopies, ['2/3', '2/3'], 'R160: both copies carry the same active/total count (running + needs-attention = 2 active of 3 visible)');
+  assert.equal(await page.getByText(/个会话 · .*运行中/).count(), 0, 'R160: no old summary text remains in any view');
   assert.equal(await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).count(), 1);
-  assert.equal(await page.getByText('2 个会话', { exact: true }).count(), 1, 'waiting workspace summary has no running part');
+  assert.equal((await workspaceRowCount(page, '状态工作区'))?.text, '1/2', 'R160: the waiting workspace shows needs-attention 1 of 2 visible');
   await page.getByRole('button', { name: '展开会话 置顶工作区', exact: true }).first().click();
   await sessionRow(page, '置顶运行').first().waitFor({ state: 'visible' });
   assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 2, 'both copies reveal the same sessions');
@@ -2190,7 +2299,7 @@ test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', 
   // Pinned workspace remains in the pinned section and stays expanded through the shared preference key.
   assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 1, 'pinned stays expanded in the pinned section of status view');
   assert.ok(await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).isVisible(), 'status group exposes the same arrow');
-  assert.ok(await page.evaluate(() => [...document.querySelectorAll('span')].some((node) => node.textContent.startsWith('2 个会话'))), 'status group workspace carries the same summary');
+  assert.equal((await workspaceRowCount(page, '状态工作区'))?.text, '1/2', 'R160: the status-group workspace carries the same active/total count');
   await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).click();
   await sessionRow(page, '状态需处理').waitFor({ state: 'visible' });
   assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [pinned.ref.key, waiting.ref.key]);
@@ -2264,7 +2373,7 @@ test('R47: 会话增删不改变展开状态，重新挂载后从偏好恢复展
   });
   await sessionRow(page, '新加入的会话').waitFor({ state: 'visible' });
   assert.ok(await sessionRow(page, '会保留的会话').isVisible());
-  await page.getByText('2 个会话 · 1 运行中', { exact: true }).waitFor({ state: 'visible' });
+  await waitWorkspaceCount(page, '稳定工作区', '1/2');
   assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [expandedKey]);
   assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), 1, 'adding a session writes no preference save');
   await shot(page, 'r47-session-added.png');
@@ -2382,7 +2491,7 @@ test('R47: 真实浏览器性能——4 主机 200 工作区 1000 会话渲染�
     await new Promise((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error('single-session update did not commit')), 15000);
       const check = () => {
-        if (document.body.innerText.includes('5 个会话 · 1 运行中')) {
+        if ([...document.querySelectorAll('[data-testid="workspace-session-count"]')].some((node) => node.textContent === '1/5')) {
           clearTimeout(deadline);
           requestAnimationFrame(resolve);
         } else {
@@ -2442,4 +2551,465 @@ test('R47: 真实浏览器性能——4 主机 200 工作区 1000 会话渲染�
   assert.ok(metrics.update.updateMs > 0 && metrics.update.updateMs < 5000, `update time ${metrics.update.updateMs}`);
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+// ---------------------------------------------------------------------------
+// Dispatch 160 / R47-R8 — derived waiting parents, effective workspace status,
+// active/total counts, second-line cleanup and the responsive/dark/touch layout.
+// ---------------------------------------------------------------------------
+function r160Scene() {
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const p1 = makeProject('p1', '侧边栏演示');
+  const p2 = makeProject('p2', '远端项目', 'h2');
+  const pinned = makeWorkspace(p1, 'w-pinned', 'done', { title: '杂项', pinnedAt: iso(1), lastPromptAt: iso(1) });
+  const review = makeWorkspace(p1, 'w-review', 'attention', { title: '资料整理', lastPromptAt: iso(2) });
+  const remote = makeWorkspace(p2, 'w-remote-run', 'running', { title: '远端执行', lastPromptAt: iso(3) });
+  const parent = makeAgent(pinned, 'r160-parent', { title: '整理本周计划', status: 'idle', lastActivityAt: iso(5) });
+  const runner = makeAgent(pinned, 'r160-runner', { title: '生成发布截图', status: 'running', lastActivityAt: iso(2) });
+  const idleOne = makeAgent(pinned, 'r160-idle-1', { title: '回顾昨日记录', status: 'idle', lastActivityAt: iso(20) });
+  const closedTwo = makeAgent(pinned, 'r160-idle-2', { title: '归档旧笔记', status: 'closed', lastActivityAt: iso(30) });
+  const child = makeAgent(remote, 'r160-child', { title: '远端执行中的子任务', status: 'running', parentAgent: parent.ref, lastActivityAt: iso(1) });
+  const reviewParent = makeAgent(review, 'r160-review-parent', { title: '校对发布说明', status: 'idle', lastActivityAt: iso(6) });
+  const reviewChild = makeAgent(review, 'r160-review-child', { title: '运行校对子任务', status: 'running', parentAgent: reviewParent.ref, lastActivityAt: iso(2) });
+  return {
+    p1, p2, pinned, review, remote, parent, runner, idleOne, closedTwo, child, reviewParent, reviewChild,
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }, { serverId: 'h2', label: '家-pc', status: 'online' }],
+      projects: [p1, p2],
+      workspaces: [pinned, review, remote],
+      agents: [parent, runner, idleOne, closedTwo, child, reviewParent, reviewChild],
+    },
+  };
+}
+
+const readWorkspaceVisual = (page, title) => page.evaluate((target) => {
+  const button = [...document.querySelectorAll('[role="button"]')]
+    .find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${target}，`));
+  if (!button) return null;
+  const row = button.parentElement;
+  const titleNode = [...button.querySelectorAll('span')].find((node) => node.textContent === target);
+  return {
+    aria: button.getAttribute('aria-label') ?? '',
+    background: getComputedStyle(row).backgroundColor,
+    icons: [...button.querySelectorAll('[data-icon]')].map((node) => ({ name: node.getAttribute('data-icon'), color: getComputedStyle(node).color })),
+    spinner: button.querySelectorAll('[data-activity-indicator="true"]').length,
+    innerText: button.innerText,
+    titleWeight: titleNode ? getComputedStyle(titleNode).fontWeight : null,
+    titleWidth: titleNode ? titleNode.getBoundingClientRect().width : 0,
+    rowHeight: row.getBoundingClientRect().height,
+  };
+}, title);
+
+const readSessionVisual = (page, title) => sessionRow(page, title).evaluate((row) => {
+  const clock = row.querySelector('[data-icon="Clock"]');
+  return {
+    aria: row.getAttribute('aria-label') ?? '',
+    icons: [...row.querySelectorAll('[data-icon]')].map((node) => node.getAttribute('data-icon')),
+    clockColor: clock ? getComputedStyle(clock).color : null,
+    spinner: row.querySelectorAll('[data-activity-indicator="true"]').length,
+    dots: row.querySelectorAll('[data-testid="session-new-result-dot"]').length,
+    innerText: row.innerText,
+  };
+});
+
+test('R47: R160 跨主机子会话运行让父会话等待中，工作区有效状态在主机/项目/置顶/状态视图与计数一致（390浅色/桌面深色/按状态截图）', { timeout: 240000 }, async () => {
+  const LIGHT_RUNNING = 'rgb(37, 99, 235)';
+  const LIGHT_WAITING = 'rgb(14, 116, 144)';
+  const LIGHT_MUTED = 'rgb(113, 113, 122)';
+  const DARK_RUNNING = 'rgb(96, 165, 250)';
+  const DARK_WAITING = 'rgb(34, 211, 238)';
+  const DARK_MUTED = 'rgb(156, 163, 175)';
+
+  // --- 390×844 light: pinned workspace, 4 visible sessions (1 waiting, 1 running, 2 idle) ---
+  const scene = r160Scene();
+  const light = await openPage({ width: 390, height: 844 });
+  await setFrameWidth(light.page, 390);
+  await seedAndMount(light.page, {
+    prefs: defaultPrefs({
+      expandedWorkspaceSessions: [scene.pinned.ref.key],
+      collapsedProjects: [scene.p1.ref.key, scene.p2.ref.key],
+    }),
+    data: scene.data,
+  });
+  const pinnedCount = await workspaceRowCount(light.page, '杂项');
+  assert.equal(pinnedCount?.text, '2/4', 'pinned workspace: 1 derived-waiting parent + 1 running = 2 active of 4 visible sessions');
+  assert.equal(pinnedCount?.spans.length, 2);
+  assert.equal(pinnedCount?.spans[0].text, '2');
+  assert.equal(pinnedCount?.spans[0].color, LIGHT_RUNNING, 'the numerator takes the most urgent active kind (running outranks waiting) and uses indicatorColor("running")');
+  assert.equal(pinnedCount?.spans[0].fontWeight, '600');
+  assert.equal(pinnedCount?.spans[1].text, '/4');
+  assert.equal(pinnedCount?.spans[1].color, LIGHT_MUTED, 'the denominator stays muted');
+  assert.ok(pinnedCount.right <= 390 + 0.5, `count stays inside the 390 frame: ${pinnedCount.right}`);
+  assert.equal(pinnedCount?.aria, '打开工作区 杂项，等待中，2 个活跃，共 4 个会话', 'R160 accessible name: title, effective status, active, total');
+
+  const pinnedVisual = await readWorkspaceVisual(light.page, '杂项');
+  assert.ok(pinnedVisual);
+  assert.ok(pinnedVisual.icons.some((icon) => icon.name === 'Clock'), 'native done + derived waiting shows the static Clock on the workspace row');
+  assert.equal(pinnedVisual.icons.find((icon) => icon.name === 'Clock').color, LIGHT_WAITING, 'workspace Clock uses indicatorVisual("waiting") calm cyan');
+  assert.equal(pinnedVisual.icons.some((icon) => icon.name === 'Check'), false, 'the native done check is replaced by the effective waiting Clock');
+  assert.equal(pinnedVisual.spinner, 0, 'the workspace row uses the static waiting glyph, not the running spinner');
+  assert.equal(pinnedVisual.background, 'rgba(14, 116, 144, 0.05)', 'row tint follows the effective waiting indicator');
+  assert.equal(pinnedVisual.titleWeight, '500', 'effective active state uses the active title weight');
+  assert.ok(pinnedVisual.innerText.includes('杂项'));
+  assert.ok(!pinnedVisual.innerText.includes('等待中'), 'no default status text label remains on the right side');
+  assert.equal(await light.page.getByText(/个会话 · .*运行中/).count(), 0, 'the old second-line summary text is gone');
+  assert.equal(await light.page.getByText('等待中', { exact: true }).count(), 0, 'no standalone default waiting badge is rendered');
+
+  assert.deepEqual(await sessionTitlesInOrder(light.page), ['生成发布截图', '整理本周计划', '回顾昨日记录', '归档旧笔记'],
+    'effective order: running, then derived waiting (Clock), then idle by recent activity');
+  const waitingParent = await readSessionVisual(light.page, '整理本周计划');
+  assert.ok(waitingParent.icons.includes('Clock') && waitingParent.icons.length === 1, 'the idle parent with a running cross-host child shows only the Clock glyph');
+  assert.equal(waitingParent.spinner, 0);
+  assert.equal(waitingParent.dots, 0, 'derived waiting never renders the quiet new-result dot');
+  assert.equal(waitingParent.clockColor, LIGHT_WAITING);
+  assert.ok(waitingParent.aria.includes('，等待中，'), `parent reads as waiting: ${waitingParent.aria}`);
+  const runningSession = await readSessionVisual(light.page, '生成发布截图');
+  assert.equal(runningSession.spinner, 1);
+  assert.ok(runningSession.aria.includes('，运行中，'));
+  const idleSession = await readSessionVisual(light.page, '回顾昨日记录');
+  assert.ok(idleSession.icons.includes('Circle') && idleSession.icons.length === 1);
+  assert.ok(idleSession.aria.includes('，空闲，'));
+  const closedSession = await readSessionVisual(light.page, '归档旧笔记');
+  assert.ok(closedSession.icons.includes('Circle') && closedSession.aria.includes('，空闲，'));
+
+  // Project / host / pinned headers all read the same effective waiting status and counts.
+  const pinnedHeader = await headerCount(light.page, '切换置顶分组', 'pinned-count');
+  assert.equal(pinnedHeader?.text, '1/1');
+  assert.equal(pinnedHeader?.spans[0].color, LIGHT_WAITING, 'pinned count colour comes from the effective waiting indicator');
+  assert.equal(pinnedHeader?.aria, '切换置顶分组，1 活跃，共 1 个');
+  const hostH1 = await headerCount(light.page, '主机 公司-pc', 'host-count');
+  assert.equal(hostH1?.text, '2/2', 'host one: both native-done/attention workspaces are effectively waiting and active');
+  assert.equal(hostH1?.spans[0].color, LIGHT_WAITING);
+  const hostH2 = await headerCount(light.page, '主机 家-pc', 'host-count');
+  assert.equal(hostH2?.text, '1/1');
+  assert.equal(hostH2?.spans[0].color, LIGHT_RUNNING);
+  const projectP1 = await headerCount(light.page, '切换项目 侧边栏演示', 'project-count');
+  assert.equal(projectP1?.text, '2/2');
+  assert.equal(projectP1?.spans[0].color, LIGHT_WAITING);
+  const projectP2 = await headerCount(light.page, '切换项目 远端项目', 'project-count');
+  assert.equal(projectP2?.text, '1/1');
+  assert.equal(projectP2?.spans[0].color, LIGHT_RUNNING);
+  assert.ok(Math.abs(pinnedCount.right - hostH1.right) <= 0.5, `390 light: workspace count right ${pinnedCount.right} aligns with host count right ${hostH1.right}`);
+  await shot(light.page, 'r8-pinned-390-light.png');
+  assert.deepEqual(light.errors, []);
+  await light.page.close();
+
+  // --- 1280×900 dark: same scene with the dark host theme tokens ---
+  const dark = await openPage({ width: 1280, height: 900 });
+  await applyTheme(dark.page, 'dark');
+  await seedAndMount(dark.page, {
+    prefs: defaultPrefs({
+      expandedWorkspaceSessions: [scene.pinned.ref.key],
+      collapsedProjects: [scene.p1.ref.key, scene.p2.ref.key],
+    }),
+    data: scene.data,
+  });
+  const darkCount = await workspaceRowCount(dark.page, '杂项');
+  assert.equal(darkCount?.text, '2/4');
+  assert.equal(darkCount?.spans[0].color, DARK_RUNNING, 'dark theme running numerator uses indicatorColor("running") #60A5FA');
+  assert.equal(darkCount?.spans[1].color, DARK_MUTED);
+  const darkVisual = await readWorkspaceVisual(dark.page, '杂项');
+  assert.equal(darkVisual?.icons.find((icon) => icon.name === 'Clock')?.color, DARK_WAITING, 'dark theme waiting Clock uses #22D3EE');
+  assert.equal(darkVisual?.background, 'rgba(34, 211, 238, 0.09)', 'dark waiting row tint');
+  const darkPinnedHeader = await headerCount(dark.page, '切换置顶分组', 'pinned-count');
+  assert.equal(darkPinnedHeader?.text, '1/1');
+  assert.equal(darkPinnedHeader?.spans[0].color, DARK_WAITING);
+  const darkHostH1 = await headerCount(dark.page, '主机 公司-pc', 'host-count');
+  assert.equal(darkHostH1?.text, '2/2');
+  assert.equal(darkHostH1?.spans[0].color, DARK_WAITING);
+  assert.ok(Math.abs(darkCount.right - darkHostH1.right) <= 0.5, `desktop dark: workspace count right ${darkCount.right} aligns with host count right ${darkHostH1.right}`);
+  const darkParent = await readSessionVisual(dark.page, '整理本周计划');
+  assert.equal(darkParent.clockColor, DARK_WAITING, 'dark session Clock uses the dark waiting token');
+  assert.ok(darkParent.aria.includes('，等待中，'));
+  await shot(dark.page, 'r8-desktop-dark.png');
+  assert.deepEqual(dark.errors, []);
+  await dark.page.close();
+
+  // --- status view: native attention + derived waiting is grouped under 等待中, never 待查看 ---
+  const status = await openPage({ width: 1280, height: 900 });
+  await seedAndMount(status.page, {
+    prefs: defaultPrefs({ viewMode: 'status', expandedWorkspaceSessions: [scene.pinned.ref.key, scene.review.ref.key] }),
+    data: scene.data,
+  });
+  await status.page.getByRole('button', { name: '切换状态 等待中', exact: true }).waitFor({ state: 'visible' });
+  assert.ok(await status.page.getByRole('button', { name: '切换状态 运行中', exact: true }).isVisible());
+  assert.equal(await status.page.getByRole('button', { name: '切换状态 待查看', exact: true }).count(), 0, 'the native attention workspace moved to 等待中 instead of staying in 待查看');
+  assert.equal(await status.page.getByRole('button', { name: '切换状态 已完成', exact: true }).count(), 0, 'no native-done workspace remains in 已完成');
+  assert.equal(await status.page.getByRole('button', { name: '切换状态 失败', exact: true }).count(), 0);
+  const reviewVisual = await readWorkspaceVisual(status.page, '资料整理');
+  assert.ok(reviewVisual);
+  assert.ok(reviewVisual.icons.some((icon) => icon.name === 'Clock'), 'native attention + derived waiting shows Clock');
+  assert.equal(reviewVisual.icons.some((icon) => icon.name === 'Check'), false, 'native attention green check is replaced by effective waiting');
+  assert.equal(reviewVisual.background, 'rgba(14, 116, 144, 0.05)');
+  assert.equal(reviewVisual.aria, '打开工作区 资料整理，等待中，2 个活跃，共 2 个会话');
+  const reviewCount = await workspaceRowCount(status.page, '资料整理');
+  assert.equal(reviewCount?.text, '2/2');
+  assert.equal(reviewCount?.spans[0].color, LIGHT_RUNNING, 'the waiting parent + running child lead with running blue');
+  const remoteVisual = await readWorkspaceVisual(status.page, '远端执行');
+  assert.equal(remoteVisual?.spinner, 1, 'native running workspace keeps its spinner');
+  assert.equal(remoteVisual?.background, 'rgba(37, 99, 235, 0.05)');
+  assert.equal((await workspaceRowCount(status.page, '远端执行'))?.text, '1/1');
+  assert.equal((await headerCount(status.page, '切换置顶分组', 'pinned-count'))?.text, '1/1', 'pinned section stays visible in status view with effective waiting');
+  assert.equal((await workspaceRowCount(status.page, '杂项'))?.text, '2/4');
+  const statusTitles = await sessionTitlesInOrder(status.page);
+  assert.deepEqual(statusTitles.slice(0, 4), ['生成发布截图', '整理本周计划', '回顾昨日记录', '归档旧笔记'], 'pinned workspace stays expanded across views with the same order');
+  assert.deepEqual(statusTitles.slice(4), ['校对发布说明', '运行校对子任务'], 'the waiting-group workspace expands with its waiting parent and nested running child');
+  const reviewWaiting = await readSessionVisual(status.page, '校对发布说明');
+  assert.ok(reviewWaiting.icons.includes('Clock') && reviewWaiting.aria.includes('，等待中，'));
+  const reviewRunning = await readSessionVisual(status.page, '运行校对子任务');
+  assert.equal(reviewRunning.spinner, 1);
+  assert.ok(reviewRunning.aria.includes('，运行中，'));
+  await shot(status.page, 'r8-status-view.png');
+  assert.deepEqual(status.errors, []);
+  await status.page.close();
+});
+
+test('R47: R160 工作区活跃数计数口径——全空闲灰总数、未读不计、混合取最紧急颜色、无会话不显示', { timeout: 120000 }, async () => {
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const project = makeProject('p-count', '计数项目');
+  const quiet = makeWorkspace(project, 'w-quiet', 'done', { title: '全空闲工作区' });
+  const unread = makeWorkspace(project, 'w-unread', 'done', { title: '未读不计工作区' });
+  const needs = makeWorkspace(project, 'w-needs', 'needs_input', { title: '需处理最紧急工作区' });
+  const error = makeWorkspace(project, 'w-error', 'failed', { title: '出错最紧急工作区' });
+  const running = makeWorkspace(project, 'w-running', 'running', { title: '运行最紧急工作区' });
+  const waiting = makeWorkspace(project, 'w-waiting', 'waiting', { title: '等待最紧急工作区' });
+  const initializing = makeWorkspace(project, 'w-init', 'done', { title: '仅启动中工作区' });
+  const empty = makeWorkspace(project, 'w-empty', 'done', { title: '无会话工作区' });
+  const agents = [
+    // all quiet: idle + closed
+    makeAgent(quiet, 'c-idle-1', { title: '空闲一', status: 'idle', lastActivityAt: iso(1) }),
+    makeAgent(quiet, 'c-idle-2', { title: '空闲二', status: 'closed', lastActivityAt: iso(2) }),
+    makeAgent(quiet, 'c-idle-3', { title: '空闲三', status: 'idle', lastActivityAt: iso(3) }),
+    // only finished-unread results
+    makeAgent(unread, 'u-1', { title: '完成待看一', status: 'closed', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(4) }),
+    makeAgent(unread, 'u-2', { title: '完成待看二', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(5) }),
+    // needs-attention + running + unread
+    makeAgent(needs, 'n-1', { title: '等待授权', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: iso(6) }),
+    makeAgent(needs, 'n-2', { title: '同时运行', status: 'running', lastActivityAt: iso(7) }),
+    makeAgent(needs, 'n-3', { title: '完成未读', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(8) }),
+    // error + running + waiting + initializing + unread + idle
+    makeAgent(error, 'e-1', { title: '出错会话', status: 'error', lastActivityAt: iso(9) }),
+    makeAgent(error, 'e-2', { title: '出错工作区运行', status: 'running', lastActivityAt: iso(10) }),
+    makeAgent(error, 'e-3', { title: '出错工作区等待', status: 'idle', backgroundWork: { count: 1 }, lastActivityAt: iso(11) }),
+    makeAgent(error, 'e-4', { title: '出错工作区启动', status: 'initializing', lastActivityAt: iso(12) }),
+    makeAgent(error, 'e-5', { title: '出错工作区未读', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(13) }),
+    // running + waiting + initializing + unread + idle
+    makeAgent(running, 'r-1', { title: '运行会话', status: 'running', lastActivityAt: iso(14) }),
+    makeAgent(running, 'r-2', { title: '等待会话', status: 'closed', backgroundWork: { count: 2 }, lastActivityAt: iso(15) }),
+    makeAgent(running, 'r-3', { title: '启动会话', status: 'initializing', lastActivityAt: iso(16) }),
+    makeAgent(running, 'r-4', { title: '运行工作区未读', status: 'closed', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(17) }),
+    makeAgent(running, 'r-5', { title: '运行工作区空闲', status: 'idle', lastActivityAt: iso(18) }),
+    // waiting + initializing + idle
+    makeAgent(waiting, 'w-1', { title: '等待后续', status: 'idle', backgroundWork: { count: 3 }, lastActivityAt: iso(19) }),
+    makeAgent(waiting, 'w-2', { title: '等待时启动', status: 'initializing', lastActivityAt: iso(20) }),
+    makeAgent(waiting, 'w-3', { title: '等待时空闲', status: 'idle', lastActivityAt: iso(21) }),
+    // initializing only + idle
+    makeAgent(initializing, 'i-1', { title: '仅启动会话', status: 'initializing', lastActivityAt: iso(22) }),
+    makeAgent(initializing, 'i-2', { title: '启动时空闲', status: 'idle', lastActivityAt: iso(23) }),
+  ];
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await seedAndMount(page, {
+    data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [project], workspaces: [quiet, unread, needs, error, running, waiting, initializing, empty], agents },
+  });
+  const MUTED = 'rgb(113, 113, 122)';
+  const WARNING = 'rgb(217, 119, 6)';
+  const DANGER = 'rgb(220, 38, 38)';
+  const RUNNING_BLUE = 'rgb(37, 99, 235)';
+  const WAITING_CYAN = 'rgb(14, 116, 144)';
+  const expectCount = async (title, text, color) => {
+    const info = await workspaceRowCount(page, title);
+    assert.ok(info, `${title}: count badge exists`);
+    assert.equal(info.text, text, `${title}: active/total text`);
+    if (text.includes('/')) {
+      assert.equal(info.spans.length, 2, `${title}: active numerator and muted /total denominator`);
+      assert.equal(info.spans[0].color, color, `${title}: numerator colour`);
+      assert.equal(info.spans[0].fontWeight, '600', `${title}: numerator weight`);
+      assert.ok(info.spans[0].width > 0 && info.spans[0].height > 0 && info.spans[0].scrollWidth <= Math.ceil(info.spans[0].clientWidth) + 1, `${title}: numerator fully painted`);
+      assert.equal(info.spans[1].color, MUTED, `${title}: denominator muted`);
+      assert.equal(info.spans[1].fontWeight, '400');
+    } else {
+      assert.equal(info.spans.length, 1, `${title}: zero numerator shows only a grey total without slash`);
+      assert.equal(info.spans[0].color, MUTED, `${title}: zero-active total is muted`);
+    }
+    return info;
+  };
+
+  await expectCount('全空闲工作区', '3', null);
+  await expectCount('未读不计工作区', '2', null);
+  await expectCount('需处理最紧急工作区', '2/3', WARNING);
+  await expectCount('出错最紧急工作区', '4/5', DANGER);
+  await expectCount('运行最紧急工作区', '3/5', RUNNING_BLUE);
+  await expectCount('等待最紧急工作区', '2/3', WAITING_CYAN);
+  await expectCount('仅启动中工作区', '1/2', MUTED);
+
+  assert.equal(await page.getByRole('button', { name: /^打开工作区 无会话工作区，/ }).isVisible(), true, 'the empty workspace row itself stays visible');
+  assert.equal(await workspaceRowCount(page, '无会话工作区'), null, 'no visible sessions → no count badge');
+  assert.equal(await page.getByRole('button', { name: '展开会话 无会话工作区', exact: true }).count(), 0, 'no sessions → no arrow');
+  const emptyVisual = await readWorkspaceVisual(page, '无会话工作区');
+  assert.equal(emptyVisual.innerText.trim(), '无会话工作区', 'no host/project/branch info → no second line and no blank placeholder');
+  assert.equal(await page.getByText(/个会话 · .*运行中/).count(), 0);
+  await shot(page, 'r8-count-states.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: R160 搜索时工作区计数按现有命中口径（标题命中只数命中行，工作区自身命中数全部可见行）', { timeout: 90000 }, async () => {
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const project = makeProject('p-search', '搜索项目');
+  const ws = makeWorkspace(project, 'w-front', 'running', { title: '前端工程' });
+  const agents = [
+    makeAgent(ws, 's-fix', { title: '修复登录超时', status: 'running', lastActivityAt: iso(1) }),
+    makeAgent(ws, 's-deploy', { title: '部署脚本', status: 'running', lastActivityAt: iso(2) }),
+    makeAgent(ws, 's-tidy', { title: '日常整理', status: 'idle', lastActivityAt: iso(3) }),
+  ];
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await seedAndMount(page, { data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [project], workspaces: [ws], agents } });
+  const search = page.getByRole('textbox', { name: '搜索主机与工作区' });
+  assert.equal((await workspaceRowCount(page, '前端工程'))?.text, '2/3', 'idle search: two running of three visible');
+
+  await search.fill('登录');
+  await waitWorkspaceCount(page, '前端工程', '1/1');
+  assert.equal(await sessionOpenCount(page), 1, 'title-only search shows only the matched session');
+  assert.deepEqual(await sessionTitlesInOrder(page), ['修复登录超时']);
+  const loginHit = await workspaceRowCount(page, '前端工程');
+  assert.equal(loginHit?.spans[0].color, 'rgb(37, 99, 235)', 'matched running hit keeps the running blue');
+  assert.equal(loginHit?.aria, '打开工作区 前端工程，运行中，1 个活跃，共 1 个会话');
+  await shot(page, 'r8-search-hit-count.png');
+
+  await search.fill('整理');
+  await waitWorkspaceCount(page, '前端工程', '1');
+  assert.deepEqual(await sessionTitlesInOrder(page), ['日常整理'], 'an idle-only title hit shows just that row');
+  const idleHit = await workspaceRowCount(page, '前端工程');
+  assert.equal(idleHit?.spans.length, 1, 'a hit with zero active sessions shows only the grey matched total');
+  assert.equal(idleHit?.spans[0].color, 'rgb(113, 113, 122)');
+  assert.equal(idleHit?.aria, '打开工作区 前端工程，运行中，0 个活跃，共 1 个会话');
+
+  await search.fill('前端');
+  await waitWorkspaceCount(page, '前端工程', '2/3');
+  assert.equal(await sessionOpenCount(page), 0, 'workspace-own match keeps the saved collapsed state until the arrow is clicked');
+  assert.equal((await workspaceRowCount(page, '前端工程'))?.text, '2/3', 'workspace-own match counts every visible session of the workspace');
+  await page.getByRole('button', { name: '展开会话 前端工程', exact: true }).click();
+  await sessionRow(page, '日常整理').waitFor({ state: 'visible' });
+  assert.equal(await sessionOpenCount(page), 3, 'expanding shows all three visible sessions');
+  assert.equal((await workspaceRowCount(page, '前端工程'))?.text, '2/3', 'and the count still reflects those three rows');
+
+  await page.getByRole('button', { name: '清空搜索', exact: true }).click();
+  await waitWorkspaceCount(page, '前端工程', '2/3');
+  assert.equal(await page.getByRole('button', { name: /^打开工作区 前端工程，/ }).count(), 1);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: R160 1280/300/390 浅色与深色——右侧数字与主机行数字右对齐、长标题不挤掉数字、触屏热区44', { timeout: 180000 }, async () => {
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const longTitle = '超长工作区标题用于验证三百与三百九十宽度下右侧活跃计数不会被长标题挤掉也不会越出侧栏边界';
+  const project = makeProject('p-layout', '布局项目');
+  const ws = makeWorkspace(project, 'w-long', 'running', { title: longTitle, lastPromptAt: iso(1) });
+  const agents = [
+    makeAgent(ws, 'l-run', { title: '布局运行会话', status: 'running', lastActivityAt: iso(1) }),
+    makeAgent(ws, 'l-wait', { title: '布局等待会话', status: 'idle', backgroundWork: { count: 1 }, lastActivityAt: iso(2) }),
+    makeAgent(ws, 'l-init', { title: '布局启动会话', status: 'initializing', lastActivityAt: iso(3) }),
+    makeAgent(ws, 'l-idle', { title: '布局空闲会话', status: 'idle', lastActivityAt: iso(4) }),
+    makeAgent(ws, 'l-unread', { title: '布局未读会话', status: 'closed', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(5) }),
+  ];
+  const data = { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [project], workspaces: [ws], agents };
+  for (const themeName of ['light', 'dark']) {
+    for (const width of [1280, 300, 390]) {
+      const context = `${width}/${themeName}`;
+      const viewport = width === 390 ? { width: 390, height: 844 } : { width: 1280, height: 900 };
+      const { page, errors } = await openPage(viewport);
+      await applyTheme(page, themeName);
+      if (width !== 1280) await setFrameWidth(page, width);
+      await seedAndMount(page, { data });
+      const info = await workspaceRowCount(page, longTitle);
+      assert.ok(info, `${context}: long-title workspace count exists`);
+      assert.equal(info.text, '3/5', `${context}: running + waiting + initializing = 3 active of 5 visible; unread/idle excluded`);
+      assert.equal(info.spans.length, 2);
+      const expectedRunning = themeName === 'dark' ? 'rgb(96, 165, 250)' : 'rgb(37, 99, 235)';
+      const expectedMuted = themeName === 'dark' ? 'rgb(156, 163, 175)' : 'rgb(113, 113, 122)';
+      assert.equal(info.spans[0].color, expectedRunning, `${context}: running numerator colour`);
+      assert.equal(info.spans[1].color, expectedMuted, `${context}: muted denominator colour`);
+      for (const [index, span] of info.spans.entries()) {
+        assert.ok(span.width > 0 && span.height > 0, `${context}: count span ${index} (${span.text}) keeps a painted box`);
+        assert.ok(span.scrollWidth <= Math.ceil(span.clientWidth) + 1, `${context}: count span ${index} is not clipped`);
+      }
+      const paintedDigits = info.spans.reduce((sum, span) => sum + span.width, 0);
+      assert.ok(info.width > 0 && info.width >= paintedDigits - 0.5, `${context}: count badge encloses both painted digit groups (${info.width} >= ${paintedDigits})`);
+      assert.ok(info.right <= (width === 1280 ? 300 : width) + 0.5, `${context}: badge right ${info.right} stays inside the sidebar`);
+      const visual = await readWorkspaceVisual(page, longTitle);
+      assert.ok(visual && visual.titleWidth >= 71.5, `${context}: long title keeps a readable width (${visual?.titleWidth})`);
+      const titleNode = await page.evaluate((target) => {
+        const button = [...document.querySelectorAll('[role="button"]')]
+          .find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${target}，`));
+        const span = [...button.querySelectorAll('span')].find((node) => node.textContent === target);
+        const rect = span.getBoundingClientRect();
+        const overflow = getComputedStyle(span);
+        return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, textOverflow: overflow.textOverflow, overflow: overflow.overflow };
+      }, longTitle);
+      assert.ok(titleNode.right <= info.left + 0.5, `${context}: title box right ${titleNode.right} never overlaps/steals the count area starting at ${info.left}`);
+      assert.ok(info.left >= titleNode.left, `${context}: count sits right of the title origin`);
+      assert.equal(titleNode.textOverflow, 'ellipsis', `${context}: overlong title truncates with ellipsis instead of pushing the digits`);
+      const host = await headerCount(page, '主机 主机一', 'host-count');
+      assert.ok(host, `${context}: host count exists`);
+      assert.ok(Math.abs(info.right - host.right) <= 0.5, `${context}: workspace count right ${info.right} aligns with host count right ${host.right}`);
+      assert.ok(host.spans.length === 2 && host.text === '1/1', `${context}: host count unchanged 1/1`);
+      if ((width === 300 && themeName === 'dark') || (width === 390 && themeName === 'light')) {
+        await shot(page, `r8-align-${width}-${themeName}.png`);
+      }
+      assert.deepEqual(errors, [], `${context}: no page errors`);
+      await page.close();
+    }
+  }
+
+  // Touch/coarse pointer: the row controls this change touches keep a real 44px target.
+  // hasTouch alone reports `(pointer: coarse)` in Chromium; isMobile would
+  // switch the page to a 980px layout viewport because this fixture has no
+  // meta viewport, which would shrink the 390px screenshot instead of testing it.
+  const touch = await openPage({ width: 390, height: 844 }, { hasTouch: true });
+  await setFrameWidth(touch.page, 390);
+  assert.equal(await touch.page.evaluate(() => matchMedia('(pointer: coarse)').matches), true, 'touch emulation reports a coarse pointer');
+  await seedAndMount(touch.page, { prefs: defaultPrefs({ expandedWorkspaceSessions: [ws.ref.key] }), data });
+  await sessionRow(touch.page, '布局运行会话').waitFor({ state: 'visible' });
+  const touchGeometry = await touch.page.evaluate(({ target, sessionTitle }) => {
+    const box = (node) => {
+      if (!node) return null;
+      const rect = node.getBoundingClientRect();
+      return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height };
+    };
+    const byLabel = (label) => [...document.querySelectorAll('[role="button"]')].find((node) => node.getAttribute('aria-label') === label);
+    const openWorkspace = [...document.querySelectorAll('[role="button"]')]
+      .find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${target}，`));
+    const countBadge = openWorkspace?.parentElement?.querySelector('[data-testid="workspace-session-count"]');
+    const hostCount = [...document.querySelectorAll('[role="button"]')]
+      .find((node) => (node.getAttribute('aria-label') ?? '').startsWith('主机 主机一，'))?.querySelector('[data-testid="host-count"]');
+    return {
+      frame: box(document.querySelector('[data-testid="sidebar-view-frame"]')),
+      workspaceOpen: box(openWorkspace),
+      workspaceArrow: box(byLabel(`折叠会话 ${target}`)),
+      workspaceMenu: box(byLabel(`工作区操作 ${target}`)),
+      workspaceCount: box(countBadge),
+      hostCount: box(hostCount),
+      sessionOpen: box([...document.querySelectorAll('[role="button"]')]
+        .find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开会话 ${sessionTitle}，`))),
+      sessionMenu: box(byLabel(`会话操作 ${sessionTitle}`)),
+    };
+  }, { target: longTitle, sessionTitle: '布局运行会话' });
+  for (const key of ['workspaceOpen', 'workspaceArrow', 'workspaceMenu', 'sessionOpen', 'sessionMenu']) {
+    assert.ok(touchGeometry[key], `touch: ${key} exists`);
+    assert.ok(touchGeometry[key].height >= 44 - 0.1, `touch: ${key} hit height >= 44 (${touchGeometry[key].height})`);
+    if (key !== 'workspaceOpen' && key !== 'sessionOpen') {
+      assert.ok(touchGeometry[key].width >= 44 - 0.1, `touch: ${key} hit width >= 44 (${touchGeometry[key].width})`);
+    }
+  }
+  assert.ok(touchGeometry.workspaceOpen.right <= touchGeometry.frame.right + 0.5);
+  assert.ok(touchGeometry.workspaceCount && touchGeometry.workspaceCount.width > 0);
+  assert.ok(Math.abs(touchGeometry.workspaceCount.right - touchGeometry.hostCount.right) <= 0.5, 'touch: the count still right-aligns with the host count');
+  assert.equal((await workspaceRowCount(touch.page, longTitle))?.text, '3/5');
+  await shot(touch.page, 'r8-touch-390.png');
+  assert.deepEqual(touch.errors, []);
+  await touch.page.close();
 });

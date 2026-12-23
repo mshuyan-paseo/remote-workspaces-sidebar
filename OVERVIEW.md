@@ -13,14 +13,14 @@ Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个�
 | 视图切换 | 「按主机」（主机 → 项目 → 工作区）与「按状态」（运行中 / 待确认 / 已完成等）两种分组；搜索时自动展开所有分组 |
 | 顶部置顶区 | 固定在列表最上方展示已置顶的工作区，并汇总活跃数量与状态 |
 | 搜索与排序 | 跨主机搜索主机名、项目名、工作区名、分支名与会话标题；会话标题命中时所属工作区出现并自动展开（不写偏好，清空搜索恢复原折叠）；按最近 / 名称排序并可切换方向；「运行优先」把非完成状态排在前面 |
-| 工作区行 | 状态图标、分支、增删行数、主机名；有可见会话时显示展开箭头与会话汇总（如 `3 个会话 · 1 运行中`），无可见会话时不画箭头但保留同宽、可点击打开工作区的占位；默认折叠，展开状态保存在 device 偏好；点行仍打开工作区，点箭头只展开/折叠。长按或点击「···」打开贴边菜单：置顶 / 取消置顶、重命名、复制路径、复制分支名、归档 |
-| 工作区下的会话 | 状态图标、标题（空标题兜底「未命名会话」）、相对时间；需处理 > 运行中 > 其余按最近活动；`closed` 只表示未载入内存，与 `idle` 一样中性显示为空闲。空闲（含 `closed`）顶层默认只显最近 5 个并用「显示更多」展开余下；需处理、运行中、出错、启动中及含活跃后代的顶层父会话不受上限限制。后台会话默认隐藏。同主机同工作区的子会话缩进挂在父会话下（视觉最多 2 级）；父不可见/已归档/在别的工作区时为顶层；跨主机子会话留在自己的工作区并标「来自 <主机>」。会话菜单：打开、复制会话 ID、归档（二次确认；运行中明确提示会中断；结果未知不自动重发） |
+| 工作区行 | 左侧有效状态图标（如等待中 Clock）、标题、宿主自定义标签；R160 起右侧不再显示「运行中/等待中」等默认状态文字，改为与主机行相同的 `CountBadge`「活跃数/总数」（如 `2/4`：分子为需处理/出错/运行中/等待中/启动中的可见会话数，`有新结果` 与空闲不计；分子 0 只显灰色总数；无可见会话不显示），分子颜色取最紧急活跃状态；第二行只保留主机/项目/分支/增删行数等上下文，没有信息时不渲染第二行；宿主自定义状态标签（与默认名称不同）保留。有可见会话时显示展开箭头，无可见会话时不画箭头但保留同宽、可点击打开工作区的占位；默认折叠，展开状态保存在 device 偏好；点行仍打开工作区，点箭头只展开/折叠。无障碍读作「打开工作区 X，有效状态，N 个活跃，共 M 个会话」。长按或点击「···」打开贴边菜单：置顶 / 取消置顶、重命名、复制路径、复制分支名、归档。粗指针触屏行控件热区 ≥44px |
+| 工作区下的会话 | 状态图标、标题（空标题兜底「未命名会话」）、相对时间；排序 需处理 > 出错 > 运行中 > 等待中 > 启动中 > 有新结果 > 空闲，同桶按最近活动。`closed` 只表示未载入内存，与 `idle` 一样中性显示为空闲；`finished` 未读为低调实心点「有新结果」计入五条上限；公开 `backgroundWork.count>0` 或任一后代仍进行中的空闲/有新结果/启动中父会话显示静态青色 Clock「等待中」且免五条上限（详见下文 R160）。空闲（含 `closed`、未读）顶层默认只显最近 5 个并用「显示更多」展开余下；需处理、出错、运行中、等待中、启动中及含活跃后代的顶层父会话不受上限限制。后台会话默认隐藏。同主机同工作区的子会话缩进挂在父会话下（视觉最多 2 级）；父不可见/已归档/在别的工作区时为顶层；跨主机子会话留在自己的工作区并标「来自 <主机>」。会话菜单：打开、复制会话 ID、归档（二次确认；运行中明确提示会中断；结果未知不自动重发） |
 | 项目菜单 | 复制项目根路径、移除项目（见下文） |
 | 设置页 | 「主机与项目侧边栏」：是否显示后台工作区、是否显示后台会话、文字大小（小 / 标准 / 大 / 特大 / 超大，仅保存在本设备） |
 
-工作区的等待状态（「等待中」）与跨主机子任务造成的等待，直接依托 Paseo 原生 `waiting` 指示器与 `waitingOn` 等待计数呈现，插件不再自行推导或覆写状态。
+工作区状态以 Paseo 原生 `indicator` 为准；公开会话快照的等待信号为 `backgroundWork.count>0`（插件读不到未公开的 `waitingOn`）。R160 起会话侧新增一层**后代推导**：按全量 `useAgents` 快照的 host-qualified `parentAgent` 全局建图，线性迭代算出每个会话的有效状态——自身不是需处理/出错/运行中且任一后代仍进行中（运行中、启动中、等待中、需处理）时为 `waiting`，覆盖空闲/有新结果/启动中，后代出错/有新结果/空闲/归档不算进行中，父自身需处理/出错/运行中不被覆盖。该有效状态是图标、无障碍文字、排序、五条上限豁免、摘要计数的唯一来源，归档确认的「运行中将中断」仍只数原始 `status==="running"`。工作区有效状态只在原生为 `done`/`attention` 且本工作区有有效 `waiting` 会话时改为 `waiting`，原生 `needs_input`/`failed`/`running`/`waiting` 不改；有效状态由根组件同一纯函数算出，左侧图标、行底色/字重、按状态分组、项目/主机/置顶活跃计数与运行优先排序共用。
 
-后台工作区默认隐藏，但只要其下存在未归档的活跃会话仍会强制显示。后台会话（`background: true` 的助手会话）默认隐藏，可在设置页开启；它不改变后台工作区的可见性规则。偏好（视图模式、排序、折叠状态、工作区会话展开状态、是否显示后台会话、文字大小）通过 `defineSettings` 以 `device` 作用域保存。
+后台工作区默认隐藏，但只要其下存在未归档的活跃会话仍会强制显示。后台会话（`background: true` 的助手会话）默认隐藏，可在设置页开启；它不改变后台工作区的可见性规则。隐藏的后台子会话仍参与全局父子状态推导（其活动父会话可显示等待中），但自身不计入工作区可见会话总数与活跃分子；打开开关后计入。偏好（视图模式、排序、折叠状态、工作区会话展开状态、是否显示后台会话、文字大小）通过 `defineSettings` 以 `device` 作用域保存。
 
 ## 架构
 
@@ -29,8 +29,8 @@ index.client.tsx                注册侧边栏、设置页、移除执行器；
 client/host-tree-view.tsx       侧边栏视图与贴边菜单（React Native 跨端组件）
 client/anchor-menu.tsx          基于锚点矩形定位的弹出菜单（有界高度 + 内容滚动 + 固定底部操作行）
 client/anchor-position.ts       菜单定位计算（高度按视口 clamp，顶部永不挤出屏外）
-client/tree-model.ts            分组、搜索、排序与状态聚合（纯函数）
-client/session-model.ts         工作区会话的投影解码、状态/排序/相对时间、空闲上限、父子森林与断环、归档提示与错误分类（纯函数）
+client/tree-model.ts            分组、搜索、排序与状态聚合；R160 有效工作区状态解析、CountBadge 分子颜色（indicatorColor 映射）、自定义标签过滤与 effective 分组/排序（纯函数）
+client/session-model.ts         工作区会话的投影解码、R160 全局父子有效状态推导（rollupSessionStatuses：叶子剥离+环收敛+装饰副本缓存）、状态/排序/相对时间、活跃/总数/最紧急 kind 摘要、空闲上限、父子森林与断环、归档提示与错误分类（纯函数）
 client/text-scale.ts            文字缩放上下文
 client/settings-screen.tsx      设置页
 client/project-removal.ts       移除项目的候选执行器选择、故障转移与重试（纯函数）
@@ -215,6 +215,14 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
   - `RWS-R46-02`（前向兼容）：用户契约不变，显式文档化移除流对宿主 `0.22.2` `COMPAT(workspaceArchiveWarnings)` legacy 分支的依赖与 2027-06-15 到期观察点，写明 COMPAT 移除前必须补「显式声明能力 + warnings/force 两步确认」；本机与隧道内 `hello` 两处注释同步，新增 2 条 hello 契约锁单测。
   - `C1`：`requirements.paseo` `>=0.22.0` → `>=0.22.2`（舰队统一底线）。
   - 母版对齐：`sync-gates --apply` 同步门禁脚本与共享 `server/local-daemon-connection.ts`（137-M 的主目录脱敏 + JSON 引号键脱敏升级），运行时无业务改动。
+
+- 派单 160 / R47 R8（`feat/session-status-rollup`，自 dev `afe62bf` 新建，仅推功能分支，不合 dev、不发版、不升级主机）：**会话“等待中”推导 + 工作区有效状态 + 右侧“活跃数/总数”计数（桌面、移动同一套）**。
+  - **唯一有效状态**：`client/session-model.ts#rollupSessionStatuses(rows)` 对全量 `useAgents` 快照一次线性迭代：按 `sessionKey(hostId,id)` 建全局父子索引（跨主机/跨工作区/多层/隐藏后台行都计入，同裸 ID 不同主机不串），Kahn 叶子剥离自底向上，剩余有向环作为整体收敛；自身基础非需处理/出错/运行中且任一后代有效 kind ∈ {需处理,运行中,等待中,启动中} → `waiting`；错误/有新结果/空闲/已归档后代不驱动；父自身需处理/出错/运行中不覆盖；6000 层链不爆栈，环/自环不死循环。仅被覆盖的行生成冻结副本带 `rollupKind`（WeakMap 缓存，未变行保持身份），`sessionStatusKind` 返回该唯一结果；`sessionStatusLabel`、`sessionIsIdleLimited`、`buildSessionTree` 排序/豁免、摘要计数、UI `SessionRow` 全部消费它；归档 `computeSessionArchiveImpact/sessionArchiveSummary` 仍只数原始 `running`。`buildSessionIndex` 在任何分组前对全量 rows 做一次 rollup。
+  - **工作区有效状态**：`tree-model.ts#resolveWorkspaceEffectiveIndicator(native, hasWaitingSession)`：仅原生 `done`/`attention` 且本工作区有有效 waiting 可见会话时→`waiting`；原生 `needs_input`/`failed`/`running`/`waiting` 原样。根组件从 `sessionViews.visibleRows`（全量可见行，不被搜索命中收窄）算等待工作区集合并传 `hasDerivedWaiting` 给三视图共用的 `WorkspaceRow`；左侧 `StatusGlyph(indicatorVisual(effective))`、行底色/标题字重、按状态分组（`workspaceGroupKeys(ws,effective)`/`encodeProjectGroupMeta(ws,effective)`）、项目/主机/置顶计数与 `runningFirst` 排序（`compareWorkspaceSnapshots(..., resolver)`）共用。原生 done 置顶工作区 + 跨主机运行子会话的父空闲时，工作区 Clock 青色/等待 tint、`2/4`，置顶头/项目/h1 `2/2` 青色与 h2 `1/1` 蓝色一致；原生 attention 非置顶工作区在按状态视图归入「等待中」、不出现「待查看」。
+  - **右侧活跃/总数**：`SessionSummary={total,running,active,leadKind}`；`active` 只数有效 kind 需处理/出错/运行中/等待中/启动中，`running` 只数有效 running，`leadKind` 取最紧急；`formatSessionSummary` 与第二行 `N 个会话 · M 运行中` 退役。`WorkspaceRow` 行尾渲染主机行同款 `CountBadge`（`flexShrink:0`，右内边距与主机头一致 8px）：active>0 显示彩色 `active/total`（分子 600、分母 muted），active=0 只显单个灰色总数，无可见会话不渲染；分子颜色 `sessionCountColor(leadKind, colors)` 映射现有 `indicatorColor`：needs_attention→needs_input 警告色、error→failed 危险色、running→运行蓝（浅 #2563EB/深 #60A5FA）、waiting→等待青（浅 #0E7490/深 #22D3EE）、initializing→indicatorColor("done") muted；new_result/idle 不计入。隐藏后台会话不计分子分母（开关开启后计入）；搜索按现有命中口径——仅标题命中只数命中行（空闲命中只显灰色 `1`），工作区自身命中数全部可见行。第二行只留主机/项目/分支/diff 与 done 宿主自定义标签，无信息不留空白。`resolveWorkspaceStatusDisplay` 只保留与原生默认名称不同的 `indicatorLabel`（active 右侧徽标、done 原 meta 位），默认名/相同名/旧 done fallback 不再显示；`showStatusFallback`/`hideRedundantBadge` 旧行为退役。无障碍有会话读 `打开工作区 X，有效状态，N 个活跃，共 M 个会话`，无会话读标题与状态。
+  - **响应式/主题/触屏**：计数徽标固定不缩，长标题 `flex:1/minWidth:72` 单行 ellipsis 不遮数字；工作区计数右缘与主机行计数右缘在 1280/300/390 × 浅/深共 6 组真实 Chromium 中差 ≤0.5px；RN 主机或 `(pointer: coarse)` 下工作区/会话主按钮、箭头、工作区/会话菜单触发器实际热区 ≥44px，细指针保持原 28/36px。测试替身 `tests/browser/host.jsx` 支持主题/深色框架，`TextInput` 默认透明无浏览器原生框以忠实呈现深色截图（不影响显式样式）。
+  - **先红后绿**：`red-r8-status-rollup.log`（旧码缺新导出）、`red-r8-session-model.log`（22 条 3 红：摘要形状）、`red-r8-tree-model.log`（25 条 2 红：旧默认标签）、`red-r8-ui-structure.log`（4 红：旧等待徽标/旧摘要/旧 done fallback；失败断言跳过卸载致 interval 残留，完整用例结果已记录后终止）、`red-r8-browser.log`（34 条 20 过 14 红：旧等待徽标、旧摘要 8 条、新 R160 4 条）；`red-r8-evidence/` 保留。开发期 `r8-dev-typecheck-1.log` 发现摘要无 `waiting` 字段，改按有效 kind 判定可见行后 `r8-dev-typecheck-2.log` exit0；`r8-dev-status-rollup-1.log` 9/9，session-model+tree-model 47/47，`r8-dev-ui-structure-1.log` 34/34；`r8-dev-browser-r160-1.log` 2 过 2 败为新测试自身漏 await/自设宽度阈值，无产品改动，`-2` 4/4；`r8-dev-browser-full-1.log` 34/34。`r8-dev-browser-touch-1.log` 验证去掉 `isMobile` 仅 `hasTouch` 仍 coarse 且截图正常 390px。测试文件 `tests/status-rollup.test.mjs` 新增 9 条纯模型用例，更新 `tests/session-model.test.mjs`（摘要形状/退役 formatSessionSummary）、`tests/tree-model.test.mjs`（resolve 新契约）、`tests/ui-structure/host-tree-view.test.ts`（旧徽标/摘要/fallback）、`tests/browser/{ui.test.mjs,host.jsx,fixture.jsx}`（旧摘要→CountBadge 断言 + 4 条新 R160 真实浏览器用例）。
+  - **最终门禁（末次改动后，suite-lock）**：`r8-final-npm-test-final.log` exit0 外层105,888ms 等待0s：主单测 **781/781**（4,448.73ms，旧772+9新）、ui-structure **34/34**（1,041.35ms）、真实无头浏览器 **34/34**（97,294.78ms，旧30+4新）；前一轮 `r8-final-npm-test.log` 同内容（触摸夹具投影调整前）也 781/34/34 全绿。性能：最终日志单次 mount 2,782.1ms/update181.9ms；前一轮 1,255.6ms/117.4ms；另单跑 `r8-perf-recheck-1/2.log` 2,106ms/184.7ms 与1,785.8ms/138.2ms（共享机同时有其他派单门禁，墙钟波动大，不宣称更快）；三轮 `useAgents`=1、挂载各组件渲染次数相同、单会话更新仅 sessionOpen/sessionMenu/workspaceOpen/workspaceArrow 各 1、折叠 1000→995 残留 0。纯模型微基准 1000 行全量 rollup≈0.69ms、buildSessionIndex 单会话变化≈0.69ms（单次观测）。其余门禁与证据见 `artifacts/self-check-133/fix-153/report-153-r3.md` R8 节与 `evidence-r8/`（77 PNG、2,522,296 字节）。
 
 ### v0.10.4（2026-12-21）
 

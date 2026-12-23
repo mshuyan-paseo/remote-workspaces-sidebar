@@ -12,6 +12,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import type { HostTreePreferences } from "../shared/preferences.ts";
 import { PROJECTLESS_GROUP_PREFIX, UNASSIGNED_PREFIX } from "../shared/preferences.ts";
+import type { SessionActiveKind } from "./session-model.ts";
 
 export type { WorkspaceIndicator };
 
@@ -124,14 +125,17 @@ export function compareWorkspaceSnapshots(
   left: PluginWorkspaceSnapshot,
   right: PluginWorkspaceSnapshot,
   prefs: Pick<HostTreePreferences, "sort" | "direction" | "runningFirst">,
+  resolveIndicator?: (workspace: PluginWorkspaceSnapshot) => WorkspaceIndicator,
 ): number {
   const leftPinned = Boolean(left.pinnedAt);
   const rightPinned = Boolean(right.pinnedAt);
   if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
 
   if (prefs.runningFirst) {
-    const leftPriority = ACTIVE_PRIORITY[left.indicator] ?? 0;
-    const rightPriority = ACTIVE_PRIORITY[right.indicator] ?? 0;
+    const leftIndicator = resolveIndicator ? resolveIndicator(left) : left.indicator;
+    const rightIndicator = resolveIndicator ? resolveIndicator(right) : right.indicator;
+    const leftPriority = ACTIVE_PRIORITY[leftIndicator] ?? 0;
+    const rightPriority = ACTIVE_PRIORITY[rightIndicator] ?? 0;
     if (leftPriority !== rightPriority) return rightPriority - leftPriority;
   }
 
@@ -186,10 +190,13 @@ type ProjectGroupMetaSource = Pick<
   "hostId" | "indicator" | "lastPromptAt" | "statusEnteredAt" | "createdAt"
 >;
 
-export function encodeProjectGroupMeta(ws: ProjectGroupMetaSource): string {
+export function encodeProjectGroupMeta(
+  ws: ProjectGroupMetaSource,
+  indicatorOverride?: WorkspaceIndicator,
+): string {
   const meta: ProjectGroupSummary = {
     hostId: ws.hostId,
-    indicator: ws.indicator,
+    indicator: indicatorOverride ?? ws.indicator,
     latestAt: workspaceActivityMs(ws),
   };
   return JSON.stringify(meta);
@@ -472,8 +479,12 @@ type GroupKey = string | { readonly key: string; readonly title?: string };
  */
 export function workspaceGroupKeys(
   ws: Pick<PluginWorkspaceSnapshot, "project" | "pinnedAt"> & ProjectGroupMetaSource,
+  indicatorOverride?: WorkspaceIndicator,
 ): GroupKey[] {
-  const indicator = ws.indicator;
+  // R160: status-view grouping, active-project/active-pinned counts and the
+  // project metadata title all read the one effective indicator supplied by
+  // the caller; without an override this is the native indicator unchanged.
+  const indicator = indicatorOverride ?? ws.indicator;
   // Projectless workspaces (Paseo 0.21.4) join one fixed group per host instead
   // of dereferencing a null project ref; never the "__unassigned__" placeholder,
   // which means "project ref still syncing".
@@ -481,7 +492,7 @@ export function workspaceGroupKeys(
   const keys: GroupKey[] = [
     {
       key: WORKSPACE_GROUP_PREFIXES.project + projectKey,
-      title: encodeProjectGroupMeta(ws),
+      title: encodeProjectGroupMeta(ws, indicator),
     },
   ];
   if (ws.pinnedAt) {
@@ -764,32 +775,67 @@ export function indicatorVisual(
   };
 }
 
+/**
+ * R160 effective workspace status. Native indicators are authoritative; only a
+ * native `done` or `attention` workspace that owns at least one derived
+ * `waiting` session is shown as `waiting` so the workspace row never
+ * contradicts its sessions. needs_input/failed/running/waiting are never
+ * rewritten. The result feeds the same indicatorVisual(), status grouping,
+ * active-project/active-pinned counts and runningFirst ordering.
+ */
+export function resolveWorkspaceEffectiveIndicator(
+  indicator: WorkspaceIndicator,
+  hasWaitingSession: boolean,
+): WorkspaceIndicator {
+  if (!hasWaitingSession) return indicator;
+  return indicator === "done" || indicator === "attention" ? "waiting" : indicator;
+}
+
+/**
+ * R160 display labels only: default status names (运行中/等待中/已完成…) are no
+ * longer drawn as text on workspace rows — the right side carries the
+ * active/total CountBadge and the glyph carries the status. A host-provided
+ * custom label that differs from the default name for its native indicator is
+ * preserved: active states keep it as the right-side badge, done keeps its
+ * existing second-line meta placement. Parameters from the retired default
+ * label fallbacks are ignored for backwards compatibility.
+ */
 export function resolveWorkspaceStatusDisplay(input: {
   indicator: WorkspaceIndicator;
   indicatorLabel?: string | null;
   showStatusFallback?: boolean;
   hideRedundantBadge?: boolean;
 }): { badgeLabel: string | null; metaStatusLabel: string | null } {
-  const customLabel = input.indicatorLabel?.trim() || null;
-  if (input.indicator === "done") {
-    return {
-      badgeLabel: null,
-      metaStatusLabel: customLabel ?? (input.showStatusFallback ? STATUS_GROUP_LABELS.done : null),
-    };
-  }
-
+  const custom = input.indicatorLabel?.trim() || null;
   const defaultLabel = STATUS_GROUP_LABELS[input.indicator] ?? "未知状态";
-  const resolved = customLabel ?? defaultLabel;
-  if (input.hideRedundantBadge) {
-    return {
-      badgeLabel: customLabel && customLabel !== defaultLabel ? customLabel : null,
-      metaStatusLabel: null,
-    };
+  const customLabel = custom !== null && custom !== defaultLabel ? custom : null;
+  if (input.indicator === "done") {
+    return { badgeLabel: null, metaStatusLabel: customLabel };
   }
-  return {
-    badgeLabel: resolved,
-    metaStatusLabel: null,
-  };
+  return { badgeLabel: customLabel, metaStatusLabel: null };
+}
+
+const SESSION_COUNT_INDICATOR: Record<SessionActiveKind, WorkspaceIndicator> = {
+  needs_attention: "needs_input",
+  error: "failed",
+  running: "running",
+  waiting: "waiting",
+  // indicatorColor("done") is the muted foreground token; "done" is mapped
+  // directly so the active numerator never borrows the accent-green header rule.
+  initializing: "done",
+};
+
+/**
+ * R160 colour of the active numerator: the most urgent active session kind
+ * rendered through the existing indicatorColor mapping. initializing falls to
+ * the muted foreground (indicatorColor("done")), never accent green.
+ */
+export function sessionCountColor(
+  kind: SessionActiveKind | null,
+  colors: PluginTheme["colors"],
+): string {
+  if (kind === null) return colors.foregroundMuted;
+  return indicatorColor(SESSION_COUNT_INDICATOR[kind], colors);
 }
 
 /** Design-pixel width a workspace title keeps no matter how many badges share its row. */

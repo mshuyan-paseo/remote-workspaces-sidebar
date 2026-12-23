@@ -39,6 +39,14 @@ export interface SessionRowSnapshot {
   readonly lastActivityAt: string;
   readonly requiresAttention: boolean;
   readonly attentionReason: SessionAttentionReason | null;
+  /**
+   * R160: effective status computed once by `rollupSessionStatuses` over the
+   * full host-qualified parent/child forest. Present only when a passive base
+   * kind is overridden to `waiting` because a descendant is still in progress;
+   * absent means the base mapping already is the effective kind. Every
+   * consumer goes through `sessionStatusKind`.
+   */
+  readonly rollupKind?: SessionStatusKind;
 }
 
 export interface SessionGroupDescriptor {
@@ -200,7 +208,9 @@ export function sessionDisplayTitle(session: Pick<SessionRowSnapshot, "title">):
 
 export type SessionStatusKind = "needs_attention" | "error" | "running" | "waiting" | "initializing" | "new_result" | "idle";
 
-type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason" | "backgroundWork">;
+type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason" | "backgroundWork"> & {
+  readonly rollupKind?: SessionStatusKind;
+};
 
 /**
  * Single status mapping for icons, labels, ordering, row budget and summary.
@@ -227,7 +237,7 @@ type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttentio
  * unread error `failed`, and other attention (`finished`) the generic
  * `attention` bucket rendered as "Ready to review" — not a failure/warning.
  */
-export function sessionStatusKind(session: SessionStatusSource): SessionStatusKind {
+function baseSessionStatusKind(session: SessionStatusSource): SessionStatusKind {
   const reason: string | null = typeof session.attentionReason === "string" ? session.attentionReason : null;
   // Permission/input requests are warning-level. Unknown reasons are never
   // swallowed: they fall here as needs-attention as well.
@@ -252,6 +262,171 @@ export function sessionStatusKind(session: SessionStatusSource): SessionStatusKi
   if (reason === "finished") return session.requiresAttention ? "new_result" : "idle";
   if (session.requiresAttention) return "needs_attention";
   return "idle";
+}
+
+/**
+ * R160 single status result for every consumer (icon, label, ordering, budget,
+ * summary, count). A row decorated by `rollupSessionStatuses` exposes its
+ * effective kind; every other input is mapped from its own public fields.
+ */
+export function sessionStatusKind(session: SessionStatusSource): SessionStatusKind {
+  return session.rollupKind ?? baseSessionStatusKind(session);
+}
+
+/** Effective kinds that mean live work is still going on (R160). Error is not in progress. */
+const IN_PROGRESS_KINDS: ReadonlySet<SessionStatusKind> = new Set<SessionStatusKind>([
+  "needs_attention",
+  "running",
+  "waiting",
+  "initializing",
+]);
+
+export interface SessionStatusRollup {
+  /** Effective kind per host-qualified `sessionKey(hostId, id)` for every input row. */
+  readonly kindByKey: ReadonlyMap<string, SessionStatusKind>;
+  /** Same rows in the same order; only rows whose effective kind differs from their base are decorated copies. */
+  readonly rows: readonly SessionRowSnapshot[];
+}
+
+interface DecoratedRowCacheEntry {
+  readonly base: SessionStatusKind;
+  readonly effective: SessionStatusKind;
+  readonly row: SessionRowSnapshot;
+}
+
+const decoratedRowCache = new WeakMap<SessionRowSnapshot, DecoratedRowCacheEntry>();
+
+function decorateSessionRow(
+  row: SessionRowSnapshot,
+  base: SessionStatusKind,
+  effective: SessionStatusKind,
+): SessionRowSnapshot {
+  const previous = decoratedRowCache.get(row);
+  if (previous && previous.base === base && previous.effective === effective) return previous.row;
+  let result: SessionRowSnapshot;
+  if (effective === base) {
+    if (row.rollupKind === undefined) {
+      result = row;
+    } else {
+      const { rollupKind: _dropped, ...plain } = row;
+      result = Object.freeze(plain as SessionRowSnapshot);
+    }
+  } else if (row.rollupKind === effective) {
+    result = row;
+  } else {
+    result = Object.freeze({ ...row, rollupKind: effective });
+  }
+  decoratedRowCache.set(row, { base, effective, row: result });
+  return result;
+}
+
+/**
+ * R160: derives every session's effective status in one linear, iterative pass
+ * over the complete host-qualified parent/child graph.
+ *
+ * - The index covers all rows given here: every host, every workspace, and
+ *   hidden background rows. Callers pass the full `useAgents` projection, never
+ *   one workspace's visible subset.
+ * - A session keeps `needs_attention`, `error` or `running` even when it has
+ *   live descendants. Any other base kind (idle, new_result, initializing, or
+ *   already waiting on public background work) becomes `waiting` when any
+ *   descendant is still in progress: effective `running`, `initializing`,
+ *   `waiting` or `needs_attention`. Descendants that are error, new_result,
+ *   idle/closed or archived do not count.
+ * - Parent pointers may form cycles (including a self-parent). Leaf peeling
+ *   finalizes every acyclic subtree bottom-up; each remaining directed cycle is
+ *   then resolved as one unit, so no traversal can loop and no recursion grows
+ *   with depth.
+ * - The returned decorated rows are cached per input row object: unchanged
+ *   rows keep their identity and memoized components do not re-render.
+ */
+export function rollupSessionStatuses(rows: readonly SessionRowSnapshot[]): SessionStatusRollup {
+  const count = rows.length;
+  const kindByKey = new Map<string, SessionStatusKind>();
+  if (count === 0) return { kindByKey, rows: Object.freeze([]) };
+
+  const keys = new Array<string>(count);
+  const indexByKey = new Map<string, number>();
+  const base = new Array<SessionStatusKind>(count);
+  for (let index = 0; index < count; index += 1) {
+    const row = rows[index]!;
+    keys[index] = sessionKey(row.hostId, row.id);
+    indexByKey.set(keys[index]!, index);
+    base[index] = baseSessionStatusKind(row);
+  }
+
+  // Every row has at most one parent edge; parent addresses are host-qualified.
+  const parentIndex = new Int32Array(count).fill(-1);
+  const pendingChildren = new Int32Array(count);
+  for (let index = 0; index < count; index += 1) {
+    const parent = rows[index]!.parentAgent;
+    if (!parent) continue;
+    const parentAt = indexByKey.get(sessionKey(parent.hostId, parent.id));
+    if (parentAt === undefined) continue;
+    parentIndex[index] = parentAt;
+    pendingChildren[parentAt] += 1;
+  }
+
+  const effective = new Array<SessionStatusKind>(count);
+  const subtreeActive = new Uint8Array(count);
+  // OR of finalized children's subtreeActive, accumulated before a parent resolves.
+  const childActive = new Uint8Array(count);
+  const finalize = (index: number, hasActiveDescendant: boolean): void => {
+    const own = base[index]!;
+    const override =
+      hasActiveDescendant && (own === "idle" || own === "new_result" || own === "initializing");
+    const kind: SessionStatusKind = override ? "waiting" : own;
+    effective[index] = kind;
+    subtreeActive[index] = IN_PROGRESS_KINDS.has(kind) || hasActiveDescendant ? 1 : 0;
+  };
+
+  // Kahn leaf peeling from children up to parents. Rows left with pending
+  // children afterwards are exactly the members of directed parent cycles.
+  const queue: number[] = [];
+  for (let index = 0; index < count; index += 1) {
+    if (pendingChildren[index] === 0) queue.push(index);
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const index = queue[head++]!;
+    finalize(index, childActive[index] === 1);
+    const parentAt = parentIndex[index]!;
+    if (parentAt === -1) continue;
+    if (subtreeActive[index] === 1) childActive[parentAt] = 1;
+    pendingChildren[parentAt] -= 1;
+    if (pendingChildren[parentAt] === 0) queue.push(parentAt);
+  }
+
+  const cycleSeen = new Uint8Array(count);
+  for (let start = 0; start < count; start += 1) {
+    if (pendingChildren[start] === 0 || cycleSeen[start] === 1) continue;
+    const members: number[] = [];
+    let current = start;
+    while (current !== -1 && cycleSeen[current] === 0) {
+      cycleSeen[current] = 1;
+      members.push(current);
+      current = parentIndex[current]!;
+    }
+    // Either an external active subtree feeds the cycle, or one member is
+    // itself in progress. In both cases every member has a live descendant
+    // (possibly through another member); otherwise none of them does.
+    let cycleActive = false;
+    for (const member of members) {
+      if (childActive[member] === 1 || IN_PROGRESS_KINDS.has(base[member]!)) {
+        cycleActive = true;
+        break;
+      }
+    }
+    for (const member of members) finalize(member, cycleActive);
+  }
+
+  const decorated = new Array<SessionRowSnapshot>(count);
+  for (let index = 0; index < count; index += 1) {
+    const kind = effective[index]!;
+    kindByKey.set(keys[index]!, kind);
+    decorated[index] = decorateSessionRow(rows[index]!, base[index]!, kind);
+  }
+  return { kindByKey, rows: Object.freeze(decorated) };
 }
 
 const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {
@@ -309,24 +484,49 @@ export function formatRelativeTime(
   return `${Math.floor(days / 365)} 年前`;
 }
 
+/** Kinds that fill the active numerator of a workspace's active/total count. */
+export type SessionActiveKind = "needs_attention" | "error" | "running" | "waiting" | "initializing";
+
+const SESSION_ACTIVE_KINDS: ReadonlySet<SessionStatusKind> = new Set<SessionStatusKind>([
+  "needs_attention",
+  "error",
+  "running",
+  "waiting",
+  "initializing",
+]);
+
+export function sessionIsActiveKind(kind: SessionStatusKind): kind is SessionActiveKind {
+  return SESSION_ACTIVE_KINDS.has(kind);
+}
+
 export interface SessionSummary {
   readonly total: number;
+  /** Effective kind === "running" only (a waiting parent is never counted as running). */
   readonly running: number;
+  /** needs_attention + error + running + waiting + initializing; new_result and idle never count. */
+  readonly active: number;
+  /** Most urgent active kind present (same priority as ordering), or null when active === 0. */
+  readonly leadKind: SessionActiveKind | null;
 }
 
 type SessionActivitySource = SessionStatusSource;
 
+/**
+ * R160 summary behind the workspace right-side CountBadge. It consumes the
+ * same effective kinds as icons, labels, ordering and the idle budget.
+ */
 export function summarizeSessions(rows: readonly SessionActivitySource[]): SessionSummary {
   let running = 0;
-  for (const row of rows) if (sessionStatusKind(row) === "running") running += 1;
-  return { total: rows.length, running };
-}
-
-export function formatSessionSummary(summary: SessionSummary): string {
-  if (summary.total <= 0) return "";
-  return summary.running > 0
-    ? `${summary.total} 个会话 · ${summary.running} 运行中`
-    : `${summary.total} 个会话`;
+  let active = 0;
+  let leadKind: SessionActiveKind | null = null;
+  for (const row of rows) {
+    const kind = sessionStatusKind(row);
+    if (kind === "running") running += 1;
+    if (!sessionIsActiveKind(kind)) continue;
+    active += 1;
+    if (leadKind === null || SESSION_KIND_PRIORITY[kind] < SESSION_KIND_PRIORITY[leadKind]) leadKind = kind;
+  }
+  return { total: rows.length, running, active, leadKind };
 }
 
 /** Total display order derived only from the one status mapping. */
@@ -663,8 +863,12 @@ export function buildSessionIndex(
   const optionsKey = `${options.showBackgroundSessions ? "1" : "0"}\u0000${terms.join("\u0000")}`;
   const previousViews = previous && previous.optionsKey === optionsKey ? previous.views : null;
 
+  // R160: one global rollup over every host's complete session snapshot before
+  // any per-workspace grouping. Hidden background rows, other workspaces and
+  // other hosts therefore all contribute to an ancestor's waiting state.
+  const rolledRows = rollupSessionStatuses(rows).rows;
   const grouped = new Map<string, SessionRowSnapshot[]>();
-  for (const row of rows) {
+  for (const row of rolledRows) {
     if (row.background && !options.showBackgroundSessions) continue;
     const key = row.workspace.key;
     const bucket = grouped.get(key);

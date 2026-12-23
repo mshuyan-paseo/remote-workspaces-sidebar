@@ -181,7 +181,7 @@ test("ui-structure: project header renders ProjectIcon with the project ref, dis
   await unmountStructure(renderer);
 });
 
-test("ui-structure: waiting workspace renders a static Clock glyph and the 等待中 badge, never a spinner", async () => {
+test("ui-structure: waiting workspace renders a static Clock glyph and no default status label, never a spinner", async () => {
   resetHarness();
   seedHarness([makeWorkspace(makeProject("p1", "演示项目"), "等待工作区", "waiting")]);
   const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
@@ -191,8 +191,13 @@ test("ui-structure: waiting workspace renders a static Clock glyph and the 等�
   );
   assert.ok(clocks.length >= 1, "waiting row glyph uses the static Clock icon");
   assert.equal(renderer.root.findAllByType("ActivityIndicator" as any).length, 0);
-  assert.ok(textNodes(renderer, "等待中").length >= 1, "waiting badge label renders");
+  assert.equal(textNodes(renderer, "等待中").length, 0, "R160: the default 等待中 text badge is removed from the workspace row; the Clock glyph carries the state");
   assert.ok(textNodes(renderer, "等待工作区").length >= 1, "waiting workspace title renders");
+  assert.equal(
+    renderer.root.findAll((node) => node.props.accessibilityLabel === "打开工作区 等待工作区，等待中").length,
+    1,
+    "without visible sessions the accessible name still reads the effective waiting state",
+  );
   await unmountStructure(renderer);
 });
 
@@ -330,7 +335,12 @@ test("ui-structure: a cross-host running child never overrides the parent's nati
   const spinners = renderer.root.findAllByType("ActivityIndicator" as any);
   assert.equal(spinners.length, 2, "only the running remote child still spins");
 
-  assert.ok(textNodes(renderer, "等待中").length >= 1, "the parent keeps its 等待中 badge");
+  assert.equal(textNodes(renderer, "等待中").length, 0, "R160: the parent keeps its native waiting indicator and Clock, without the removed default text badge");
+  assert.equal(
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 父工作区，等待中，0 个活跃，共 1 个会话").length,
+    1,
+    "the parent row reads its native waiting state plus the visible session count",
+  );
   for (const legacyLabel of ["跨主机运行中", "跨主机待确认"]) {
     assert.equal(
       textNodes(renderer, legacyLabel).length,
@@ -501,10 +511,8 @@ test("ui-structure: a pinned projectless row shows host context without a null p
 
   const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
   assertCleanStructure(renderer.toJSON());
-  assert.ok(
-    textNodes(renderer, "主机一 · 已完成").length >= 1,
-    "the pinned row meta joins host and status only — no project segment",
-  );
+  assert.ok(textNodes(renderer, "主机一").length >= 1, "R160: the pinned projectless row keeps its host context only — no project segment");
+  assert.equal(textNodes(renderer, "已完成").length, 0, "R160: the default done fallback text is no longer shown in the second line");
   assert.equal(textNodes(renderer, "主机一 · null").length, 0);
   const trailingSeparator = renderer.root.findAll(
     (node) =>
@@ -789,7 +797,12 @@ test("ui-structure: REQ-07 workspace arrow toggles only sessions and session row
   });
   const renderer = await renderStructure(h(HostTreeSidebarView, props));
   assertCleanStructure(renderer.toJSON());
-  assert.ok(textNodes(renderer, "3 个会话 · 1 运行中").length >= 1, "visible sessions are summarised on the workspace row");
+  assert.equal(textNodes(renderer, "个会话 ·").length, 0, "R160: the old second-line summary text is gone");
+  assert.equal(
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 运行工作区，运行中，1 个活跃，共 3 个会话").length,
+    1,
+    "R160: visible sessions are counted as active/total on the workspace row (running 1 of 3 visible; hidden background helper excluded)",
+  );
   assert.ok(!textNodes(renderer, "后台会话").length, "background sessions are hidden by default");
   assert.equal(
     renderer.root.findAll((node) => typeof node.props.accessibilityLabel === "string" && node.props.accessibilityLabel.startsWith("打开会话 ")).length,

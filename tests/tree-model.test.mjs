@@ -685,10 +685,10 @@ test("waiting indicator: severity order, runningFirst sort, status sections and 
   assert.ok(unknownVisual.badgeBackground.startsWith("rgba("));
   assert.ok(unknownVisual.rowTint.startsWith("rgba("));
   assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "waiting" }), {
-    badgeLabel: "等待中",
+    badgeLabel: null,
     metaStatusLabel: null,
-  });
-  assert.equal(resolveWorkspaceStatusDisplay({ indicator: "future_state" }).badgeLabel, "未知状态");
+  }, "R160: the default 等待中 text badge gives way to the Clock glyph and session counts");
+  assert.equal(resolveWorkspaceStatusDisplay({ indicator: "future_state" }).badgeLabel, null);
 
   // Native waiting sits between running and attention in the severity order,
   // without any client-side projection to elevate or downgrade it.
@@ -697,25 +697,26 @@ test("waiting indicator: severity order, runningFirst sort, status sections and 
   assert.equal(Math.sign(compareIndicatorSeverity("waiting", "done")), -1);
 });
 
-test("resolveWorkspaceStatusDisplay avoids duplicate meta labels and handles status-group redundancy", () => {
+test("resolveWorkspaceStatusDisplay keeps only host custom labels and drops default status text (R160)", () => {
   assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "running" }), {
-    badgeLabel: "运行中",
+    badgeLabel: null,
     metaStatusLabel: null,
-  });
+  }, "default status labels are removed from the workspace row right side in favour of active/total counts");
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "running", indicatorLabel: "正在执行构建", showStatusFallback: true }),
+    resolveWorkspaceStatusDisplay({ indicator: "running", indicatorLabel: "正在执行构建" }),
     { badgeLabel: "正在执行构建", metaStatusLabel: null },
   );
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "needs_input", hideRedundantBadge: true }),
+    resolveWorkspaceStatusDisplay({ indicator: "needs_input" }),
     { badgeLabel: null, metaStatusLabel: null },
   );
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "等待输入", hideRedundantBadge: true }),
+    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "等待输入" }),
     { badgeLabel: null, metaStatusLabel: null },
+    "a host label identical to the default name is not a custom label",
   );
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "待审批命令", hideRedundantBadge: true }),
+    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "待审批命令" }),
     { badgeLabel: "待审批命令", metaStatusLabel: null },
   );
   assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "done" }), {
@@ -724,11 +725,15 @@ test("resolveWorkspaceStatusDisplay avoids duplicate meta labels and handles sta
   });
   assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "done", showStatusFallback: true }), {
     badgeLabel: null,
-    metaStatusLabel: "已完成",
-  });
+    metaStatusLabel: null,
+  }, "the old done fallback 已完成 text is no longer rendered; done stays on the glyph");
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "done", indicatorLabel: "已停止", showStatusFallback: false }),
+    resolveWorkspaceStatusDisplay({ indicator: "done", indicatorLabel: "已停止" }),
     { badgeLabel: null, metaStatusLabel: "已停止" },
+  );
+  assert.deepEqual(
+    resolveWorkspaceStatusDisplay({ indicator: "done", indicatorLabel: "已完成" }),
+    { badgeLabel: null, metaStatusLabel: null },
   );
 });
 

@@ -47,6 +47,11 @@ export const controls = window.fixture = {
   agentArchiveCalls: [],
   agentArchiveImpl: null,
   useAgentsCalls: 0,
+  // R160: optional theme/frame overrides used by the light+dark layout test.
+  // They are read by the fixture host at mount time; existing tests leave them null.
+  theme: null,
+  frameBackground: null,
+  frameBorderColor: null,
   // Test-only render probe: when non-null, every host primitive invocation
   // records its accessibilityLabel. Memoized rows that skip rendering invoke
   // no primitives, so the log measures the real re-render scope.
@@ -414,7 +419,10 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
 export function TextInput({ value, defaultValue, onChangeText, placeholder, accessibilityLabel, editable, style }) {
   return (
     <input aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false}
-      style={{ boxSizing: 'border-box', ...rnStyle(style) }}
+      // RN-web TextInput has no browser-default frame or white background: the
+      // host theme paints the surrounding surface (needed for faithful dark
+      // theme screenshots). Explicit border/background props in style still win.
+      style={{ boxSizing: 'border-box', border: 'none', outline: 'none', backgroundColor: 'transparent', ...rnStyle(style) }}
       {...(value !== undefined ? { value } : { defaultValue })}
       onChange={(event) => onChangeText?.(event.target.value)} />
   );
@@ -535,7 +543,7 @@ export function SettingsSelect({ label, value, options, onValueChange, disabled 
 export function SidebarViewFrame({ children }) {
   return (
     <div data-testid="sidebar-view-frame"
-      style={{ height: '100vh', width: 300, display: 'flex', flexDirection: 'column', boxSizing: 'border-box', borderRight: '1px solid #d4d4d8', background: '#ffffff' }}>
+      style={{ height: '100vh', width: 300, display: 'flex', flexDirection: 'column', boxSizing: 'border-box', borderRight: `1px solid ${controls.frameBorderColor ?? '#d4d4d8'}`, background: controls.frameBackground ?? '#ffffff' }}>
       {children}
     </div>
   );
