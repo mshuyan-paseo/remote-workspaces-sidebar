@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.12.6（2026-12-24）
 
 ### 派单 186：R73 紧凑微折叠空闲行 + R50 侧边栏统一橙色待确认（基于 `v0.12.5` `a5d246a`，功能分支 `feat/r50-pending-and-r73-idle-row`，待验收发版 `v0.12.6`）
 
