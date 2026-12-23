@@ -206,6 +206,252 @@ test('I1: 多主机分组保留空主机与离线主机，等待态静态 Clock 
 });
 
 // ---------------------------------------------------------------------------
+// R47 follow-up (master review): geometry derived from the real workspace row,
+// reserved arrow slot, archive cascade counts, expanded-key hygiene.
+// ---------------------------------------------------------------------------
+test('R47: 会话图标与标题均在所属工作区右侧并逐级右移，三种视图无会话占位同宽且可点', { timeout: 120000 }, async () => {
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const old = new Date(now - 60_000).toISOString();
+  const p1 = makeProject('p1', '对齐项目');
+  const pinnedWith = makeWorkspace(p1, 'w-pin-with', 'running', { title: '置顶有会话', pinnedAt: nowIso, lastPromptAt: nowIso });
+  const pinnedWithout = makeWorkspace(p1, 'w-pin-empty', 'done', { title: '置顶无会话', pinnedAt: nowIso });
+  const waitingWith = makeWorkspace(p1, 'w-wait-with', 'waiting', { title: '等待有会话', lastActivityAt: nowIso });
+  const waitingWithout = makeWorkspace(p1, 'w-wait-empty', 'waiting', { title: '等待无会话', lastActivityAt: nowIso });
+  const pinAgent = makeAgent(pinnedWith, 'pin-1', { title: '置顶唯一会话', status: 'running', lastActivityAt: nowIso });
+  const parent = makeAgent(waitingWith, 'align-parent', { title: '对齐父会话', status: 'idle', lastActivityAt: nowIso });
+  const child = makeAgent(waitingWith, 'align-child', { title: '对齐子会话', status: 'idle', parentAgent: parent.ref, lastActivityAt: old });
+  const grandchild = makeAgent(waitingWith, 'align-grandchild', { title: '对齐孙会话', status: 'idle', parentAgent: child.ref, lastActivityAt: old });
+  await seedAndMount(page, {
+    data: {
+      hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }],
+      projects: [p1],
+      workspaces: [pinnedWith, pinnedWithout, waitingWith, waitingWithout],
+      agents: [pinAgent, parent, child, grandchild],
+    },
+  });
+
+  const workspaceGeometry = (title) => page.evaluate((target) => {
+    const button = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${target}，`));
+    if (!button) return null;
+    const titleNode = [...button.querySelectorAll('span')].find((node) => node.textContent === target);
+    const rect = button.getBoundingClientRect();
+    const iconRect = button.firstElementChild.getBoundingClientRect();
+    const titleRect = titleNode.getBoundingClientRect();
+    return {
+      buttonLeft: rect.left, buttonTop: rect.top, buttonWidth: rect.width, buttonHeight: rect.height,
+      iconLeft: iconRect.left, iconRight: iconRect.right, iconWidth: iconRect.width,
+      titleLeft: titleRect.left, titleRight: titleRect.right, titleWidth: titleRect.width,
+    };
+  }, title);
+  const sessionGeometry = (title) => page.evaluate((target) => {
+    const button = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开会话 ${target}，`));
+    if (!button) return null;
+    const titleNode = [...button.querySelectorAll('span')].find((node) => node.textContent === target);
+    const iconRect = button.firstElementChild.getBoundingClientRect();
+    const titleRect = titleNode.getBoundingClientRect();
+    return { iconLeft: iconRect.left, iconRight: iconRect.right, titleLeft: titleRect.left, titleRight: titleRect.right, titleWidth: titleRect.width };
+  }, title);
+
+  // Host view / project section: an arrow-less workspace keeps the exact slot of one with an arrow.
+  assert.equal(await page.getByRole('button', { name: '展开会话 等待有会话', exact: true }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: '展开会话 等待无会话', exact: true }).count(), 0, 'the arrow is not drawn when no session is visible');
+  const hostWith = await workspaceGeometry('等待有会话');
+  const hostWithout = await workspaceGeometry('等待无会话');
+  assert.ok(hostWith && hostWithout);
+  assert.equal(Math.round(hostWithout.iconLeft), Math.round(hostWith.iconLeft), 'host view: workspace icons align with or without an arrow');
+  assert.equal(Math.round(hostWithout.titleLeft), Math.round(hostWith.titleLeft), 'host view: workspace titles align with or without an arrow');
+  assert.ok(hostWithout.titleLeft > hostWithout.iconLeft && hostWithout.titleWidth > 40);
+
+  // Pinned section pair.
+  const pinnedWithGeo = await workspaceGeometry('置顶有会话');
+  const pinnedWithoutGeo = await workspaceGeometry('置顶无会话');
+  assert.ok(pinnedWithGeo && pinnedWithoutGeo);
+  assert.equal(Math.round(pinnedWithoutGeo.iconLeft), Math.round(pinnedWithGeo.iconLeft), 'pinned: icons align with or without an arrow');
+  assert.equal(Math.round(pinnedWithoutGeo.titleLeft), Math.round(pinnedWithGeo.titleLeft), 'pinned: titles align with or without an arrow');
+  assert.equal(await page.getByRole('button', { name: '展开会话 置顶无会话', exact: true }).count(), 0);
+  // A pinned workspace prefixes its title with a Pin glyph; the session must clear even that title.
+  await page.getByRole('button', { name: '展开会话 置顶有会话', exact: true }).first().click();
+  await sessionRow(page, '置顶唯一会话').waitFor({ state: 'visible' });
+  const pinnedSessionGeo = await sessionGeometry('置顶唯一会话');
+  assert.ok(pinnedSessionGeo.iconLeft > pinnedWithGeo.iconLeft, `pinned session glyph is right of its workspace glyph: ${JSON.stringify({ pinnedWithGeo, pinnedSessionGeo })}`);
+  assert.ok(pinnedSessionGeo.titleLeft > pinnedWithGeo.titleLeft, `pinned session title is right of the Pin-prefixed workspace title: ${JSON.stringify({ pinnedWithGeo, pinnedSessionGeo })}`);
+  assert.equal(Math.round(pinnedSessionGeo.iconLeft - pinnedWithGeo.iconLeft), 18);
+  assert.equal(Math.round(pinnedSessionGeo.titleLeft - pinnedWithGeo.titleLeft), 2, 'one level step clears the Pin glyph and its leading gap');
+
+  // Expand the waiting workspace and measure real glyph/title origins.
+  await page.getByRole('button', { name: '展开会话 等待有会话', exact: true }).click();
+  await sessionRow(page, '对齐父会话').waitFor({ state: 'visible' });
+  const wsGeo = await workspaceGeometry('等待有会话');
+  const pGeo = await sessionGeometry('对齐父会话');
+  const cGeo = await sessionGeometry('对齐子会话');
+  const gGeo = await sessionGeometry('对齐孙会话');
+  assert.ok(wsGeo && pGeo && cGeo && gGeo);
+  assert.ok(pGeo.iconLeft >= wsGeo.iconLeft + 17.5, `parent session glyph starts right of workspace glyph: ${JSON.stringify({ wsGeo, pGeo })}`);
+  assert.ok(pGeo.titleLeft >= wsGeo.titleLeft + 17.5, `parent session title starts right of workspace title: ${JSON.stringify({ wsGeo, pGeo })}`);
+  assert.equal(Math.round(pGeo.iconLeft - wsGeo.iconLeft), 18, 'parent session glyph is one shared step right of the workspace glyph');
+  assert.equal(Math.round(pGeo.titleLeft - wsGeo.titleLeft), 18, 'parent session title is one shared step right of the workspace title');
+  assert.equal(Math.round(cGeo.iconLeft - pGeo.iconLeft), 18, 'child glyph shifts one level right of its parent');
+  assert.equal(Math.round(cGeo.titleLeft - pGeo.titleLeft), 18, 'child title shifts one level right of its parent');
+  assert.equal(Math.round(gGeo.iconLeft - cGeo.iconLeft), 18, 'grandchild glyph shifts one level right again');
+  assert.equal(Math.round(gGeo.titleLeft - cGeo.titleLeft), 18, 'grandchild title shifts one level right again');
+  assert.ok(gGeo.titleWidth >= 48, `nested titles stay readable: ${JSON.stringify(gGeo)}`);
+  await shot(page, 'r47-r2-alignment-host.png');
+
+  // The arrow-less placeholder is a real click area of the workspace action.
+  const placeholder = await page.evaluate(() => {
+    const button = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 等待无会话，'));
+    const icon = button.firstElementChild.getBoundingClientRect();
+    const rect = button.getBoundingClientRect();
+    return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, iconLeft: icon.left, height: rect.height };
+  });
+  assert.equal(Math.round(placeholder.iconLeft - placeholder.left), 28, 'without an arrow the workspace action reserves the full 28px arrow slot before its glyph');
+  await page.mouse.click((placeholder.left + placeholder.iconLeft) / 2, (placeholder.top + placeholder.bottom) / 2);
+  await page.waitForFunction(() => window.fixture.openedWorkspaces.some((ref) => ref.key === '["h1","w-wait-empty"]'));
+
+  // Status view: pinned pair and waiting-group pair keep the same alignment.
+  await page.getByRole('button', { name: '按状态', exact: true }).click();
+  await page.getByRole('button', { name: '切换状态 等待中', exact: true }).waitFor({ state: 'visible' });
+  const statusWith = await workspaceGeometry('等待有会话');
+  const statusWithout = await workspaceGeometry('等待无会话');
+  assert.ok(statusWith && statusWithout);
+  assert.equal(Math.round(statusWithout.iconLeft), Math.round(statusWith.iconLeft), 'status view: workspace icons align with or without an arrow');
+  assert.equal(Math.round(statusWithout.titleLeft), Math.round(statusWith.titleLeft), 'status view: workspace titles align with or without an arrow');
+  const statusPinnedWith = await workspaceGeometry('置顶有会话');
+  const statusPinnedWithout = await workspaceGeometry('置顶无会话');
+  assert.equal(Math.round(statusPinnedWithout.iconLeft), Math.round(statusPinnedWith.iconLeft), 'status view pinned: icons align');
+  assert.equal(Math.round(statusPinnedWithout.titleLeft), Math.round(statusPinnedWith.titleLeft), 'status view pinned: titles align');
+  // Clicking the arrow-less placeholder in the status view still opens that workspace.
+  const beforeOpen = await page.evaluate(() => window.fixture.openedWorkspaces.length);
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 等待无会话，'));
+    const rect = button.getBoundingClientRect();
+    const iconLeft = button.firstElementChild.getBoundingClientRect().left;
+    return { x: (rect.left + iconLeft) / 2, y: (rect.top + rect.bottom) / 2 };
+  }).then(({ x, y }) => page.mouse.click(x, y));
+  await page.waitForFunction((count) => window.fixture.openedWorkspaces.length > count, beforeOpen);
+  await shot(page, 'r47-r2-alignment-status.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 归档父会话确认框写明一并归档与运行中子会话数，含隐藏后台并披露跨主机', { timeout: 120000 }, async () => {
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  const nowIso = new Date().toISOString();
+  const p1 = makeProject('p1', '级联项目');
+  const p2 = makeProject('p2', '远端项目', 'h2');
+  const cascadeWs = makeWorkspace(p1, 'w-cascade', 'running', { title: '级联工作区', lastPromptAt: nowIso });
+  const otherWs = makeWorkspace(p1, 'w-other', 'done', { title: '同主机其他工作区' });
+  const remoteWs = makeWorkspace(p2, 'w-remote-cascade', 'done', { title: '远端工作区' });
+  const parent = makeAgent(cascadeWs, 'cascade-parent', { title: '父编排会话', status: 'idle', lastActivityAt: nowIso });
+  const runningChild = makeAgent(cascadeWs, 'cascade-running', { title: '运行中的子会话', status: 'running', parentAgent: parent.ref, lastActivityAt: nowIso });
+  const idleChild = makeAgent(cascadeWs, 'cascade-idle', { title: '空闲的子会话', status: 'idle', parentAgent: parent.ref, lastActivityAt: nowIso });
+  const backgroundChild = makeAgent(cascadeWs, 'cascade-bg', { title: '后台运行的子会话', status: 'running', background: true, parentAgent: parent.ref, lastActivityAt: nowIso });
+  const openTabChild = makeAgent(cascadeWs, 'cascade-open-tab', { title: '固定标签页的子会话', status: 'running', parentAgent: parent.ref, labels: { 'paseo.open-agent-tab.client-x': 'true' }, lastActivityAt: nowIso });
+  const grandchild = makeAgent(cascadeWs, 'cascade-grandchild', { title: '运行中的孙会话', status: 'running', parentAgent: runningChild.ref, lastActivityAt: nowIso });
+  const otherWorkspaceChild = makeAgent(otherWs, 'cascade-other-ws', { title: '跨工作区子会话', status: 'running', parentAgent: parent.ref, lastActivityAt: nowIso });
+  const crossHostChild = makeAgent(remoteWs, 'cascade-cross-host', { title: '跨主机子会话', status: 'running', parentAgent: parent.ref, lastActivityAt: nowIso });
+  const detachedHandoff = makeAgent(cascadeWs, 'cascade-detached', { title: '已分离交接会话', status: 'running', parentAgent: null, lastActivityAt: nowIso });
+  await seedAndMount(page, {
+    data: {
+      hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'online' }],
+      projects: [p1, p2],
+      workspaces: [cascadeWs, otherWs, remoteWs],
+      agents: [parent, runningChild, idleChild, backgroundChild, openTabChild, grandchild, otherWorkspaceChild, crossHostChild, detachedHandoff],
+    },
+  });
+  // Parent, workspace and every child are still collapsed; the background child is not rendered at all.
+  assert.equal(await page.getByText('后台运行的子会话', { exact: true }).count(), 0);
+  assert.equal(await sessionRow(page, '父编排会话').count(), 0);
+  await page.getByRole('button', { name: '展开会话 级联工作区', exact: true }).click();
+  await sessionRow(page, '父编排会话').waitFor({ state: 'visible' });
+  assert.equal(await page.getByText('后台运行的子会话', { exact: true }).count(), 0, 'background child stays hidden under the default preference');
+  await page.getByRole('button', { name: '会话操作 父编排会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+  await page.getByText('归档会话「父编排会话」？', { exact: true }).waitFor({ state: 'visible' });
+  assert.equal(await page.getByText('该会话正在运行，归档会中断当前轮次。', { exact: true }).count(), 0, 'the idle parent has no parent-level interruption warning');
+  assert.ok(await page.getByText('将一并归档 4 个子会话，其中 3 个正在运行。', { exact: true }).isVisible(), 'hidden, collapsed, grandchild and background children are all counted from the snapshot');
+  assert.ok(await page.getByText('另有 1 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).isVisible(), 'cross-host child is disclosed, never counted in the local cascade number');
+  assert.ok(await page.getByText('同主机上位于其他工作区或已打开独立标签页的 2 个子会话会被分离，不随本次归档。', { exact: true }).isVisible(), 'children the host detaches are disclosed as not archived');
+  assert.equal(await page.getByRole('button', { name: '确认归档并中断', exact: true }).count(), 1, 'running descendants upgrade the confirm action to an explicit interruption');
+  assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0);
+  await shot(page, 'r47-r2-archive-cascade-confirm.png');
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByText('归档会话「父编排会话」？', { exact: true }).waitFor({ state: 'detached' });
+  assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 展开键随已就绪主机的保存清理，离线与未就绪主机的键保留', { timeout: 120000 }, async () => {
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  const nowIso = new Date().toISOString();
+  const p1 = makeProject('p1', '主机一项目');
+  const p2 = makeProject('p2', '主机二项目', 'h2');
+  const keepWs = makeWorkspace(p1, 'w-keep', 'done', { title: '保留的展开工作区' });
+  const dropWs = makeWorkspace(p1, 'w-drop', 'done', { title: '将被删除的工作区' });
+  const offlineWs = makeWorkspace(p2, 'w-offline', 'done', { title: '离线主机工作区' });
+  const keepAgent = makeAgent(keepWs, 'keep-agent', { title: '保留会话', status: 'idle', lastActivityAt: nowIso });
+  const dropAgent = makeAgent(dropWs, 'drop-agent', { title: '待删会话', status: 'idle', lastActivityAt: nowIso });
+  const offlineAgent = makeAgent(offlineWs, 'offline-agent', { title: '离线会话', status: 'idle', lastActivityAt: nowIso });
+  const loadingKey = JSON.stringify(['h_load', 'w-old']);
+  const initialExpanded = [keepWs.ref.key, dropWs.ref.key, offlineWs.ref.key, loadingKey];
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ expandedWorkspaceSessions: initialExpanded }),
+    data: {
+      hosts: [
+        { serverId: 'h1', label: '主机一', status: 'online' },
+        { serverId: 'h2', label: '主机二', status: 'offline' },
+        { serverId: 'h_load', label: '加载中主机', status: 'online' },
+      ],
+      projects: [p1, p2],
+      workspaces: [keepWs, dropWs, offlineWs],
+      agents: [keepAgent, dropAgent, offlineAgent],
+    },
+  });
+  await sessionRow(page, '待删会话').waitFor({ state: 'visible' });
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), initialExpanded);
+
+  // Remove a workspace on the ready online host. The next ordinary preference save prunes its expansion key.
+  await page.evaluate((dropKey) => {
+    const controls = window.fixture;
+    controls.seed({
+      workspaces: controls.workspaces.filter((ws) => ws.ref.key !== dropKey),
+      agents: controls.agents.filter((agent) => agent.workspace?.key !== dropKey),
+    });
+  }, dropWs.ref.key);
+  await page.getByText('将被删除的工作区', { exact: true }).waitFor({ state: 'detached' });
+  const savesBefore = await page.evaluate(() => window.fixture.saveCalls.length);
+  await page.getByRole('button', { name: '名称', exact: true }).click();
+  await page.waitForFunction((count) => window.fixture.saveCalls.length > count && !window.fixture.settings.values.expandedWorkspaceSessions.includes('["h1","w-drop"]'), savesBefore);
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [keepWs.ref.key, offlineWs.ref.key, loadingKey], 'only the stale key of the ready host is pruned; offline and not-yet-loaded hosts keep theirs');
+  assert.ok(await sessionRow(page, '离线会话').isVisible(), 'offline host expansion state is still in effect');
+
+  // Now remove the last workspace on h1 while h1 is offline: its key must survive, as must the loading host key.
+  await page.evaluate(({ keepKey, dropKey }) => {
+    const controls = window.fixture;
+    controls.seed({
+      hosts: controls.hosts.map((host) => host.serverId === 'h1' ? { ...host, status: 'offline' } : host),
+      workspaces: controls.workspaces.filter((ws) => ws.ref.key !== keepKey),
+      agents: controls.agents.filter((agent) => agent.workspace?.key !== keepKey),
+    });
+    void dropKey;
+  }, { keepKey: keepWs.ref.key, dropKey: dropWs.ref.key });
+  await page.getByText('保留的展开工作区', { exact: true }).waitFor({ state: 'detached' });
+  const savesBeforeOffline = await page.evaluate(() => window.fixture.saveCalls.length);
+  await page.getByRole('button', { name: '最近', exact: true }).click();
+  await page.waitForFunction((count) => window.fixture.saveCalls.length > count, savesBeforeOffline);
+  const afterOfflineSave = await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions);
+  assert.ok(afterOfflineSave.includes(keepWs.ref.key), 'a host that went offline keeps its expansion key even after its last workspace disappears');
+  assert.ok(afterOfflineSave.includes(offlineWs.ref.key), 'an already-offline host always keeps its expansion key');
+  assert.ok(afterOfflineSave.includes(loadingKey), 'an online host whose workspace inventory has not arrived keeps persisted expansion keys');
+  await shot(page, 'r47-r2-expanded-key-hygiene.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+// ---------------------------------------------------------------------------
 // R47 (dispatch 153) — sessions under the workspace row.
 // ---------------------------------------------------------------------------
 const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -334,6 +580,8 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
   await page.getByText('归档会话「正在修复登录」？', { exact: true }).waitFor({ state: 'visible' });
   assert.ok(await page.getByText('该会话正在运行，归档会中断当前轮次。', { exact: true }).isVisible());
+  assert.ok(await page.getByText('将一并归档 0 个子会话，其中 0 个正在运行。', { exact: true }).isVisible(), 'a leaf parent states its zero child impact explicitly');
+  assert.ok(await page.getByText('另有 1 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).isVisible(), 'the cross-host child is disclosed as outside the local cascade, never counted as archived');
   assert.equal(await page.getByRole('button', { name: '确认归档并中断', exact: true }).count(), 1);
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0, 'opening the confirm panel sends nothing');
   await shot(page, 'r47-desktop-running-archive-confirm.png');
@@ -413,6 +661,20 @@ test('R47: 390 宽度标题不被挤没、点击区不小于现有行、展开�
   const sessionTitle = await titleRect(longSession);
   assert.ok(sessionTitle && sessionTitle.width >= 60 && sessionTitle.height > 0, `session title keeps width: ${JSON.stringify(sessionTitle)}`);
   assert.ok(sessionTitle.right <= frame.x + frame.width + 0.5, 'session title never overflows the frame');
+  const mobileGeometry = await page.evaluate(({ workspaceTitle, sessionTitle: sessionText }) => {
+    const button = (prefix) => [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(prefix));
+    const workspaceButton = button(`打开工作区 ${workspaceTitle}，`);
+    const sessionButton = button(`打开会话 ${sessionText}，`);
+    const titleSpan = (root, text) => [...root.querySelectorAll('span')].find((node) => node.textContent === text);
+    return {
+      workspaceIcon: workspaceButton.firstElementChild.getBoundingClientRect().left,
+      workspaceTitle: titleSpan(workspaceButton, workspaceTitle).getBoundingClientRect().left,
+      sessionIcon: sessionButton.firstElementChild.getBoundingClientRect().left,
+      sessionTitle: titleSpan(sessionButton, sessionText).getBoundingClientRect().left,
+    };
+  }, { workspaceTitle: longTitle, sessionTitle: longSession });
+  assert.ok(mobileGeometry.sessionIcon >= mobileGeometry.workspaceIcon + 17.5, `390: session status icon starts right of the workspace icon: ${JSON.stringify(mobileGeometry)}`);
+  assert.ok(mobileGeometry.sessionTitle >= mobileGeometry.workspaceTitle + 17.5, `390: session title starts right of the workspace title: ${JSON.stringify(mobileGeometry)}`);
   const blankTitle = await titleRect('未命名会话');
   assert.ok(blankTitle && blankTitle.width > 0, 'blank title fallback is visible at 390');
   const sessionRowRect = await page.evaluate(() => {
@@ -528,8 +790,8 @@ test('R47: 子会话缩进最多两级，跨主机子会话标注来自父主机
   const leftChild = await leftOf('子会话');
   const leftGrand = await leftOf('孙会话');
   const leftGreat = await leftOf('曾孙会话');
-  assert.equal(Math.round(leftChild - leftParent), 12, 'direct child indents one step');
-  assert.equal(Math.round(leftGrand - leftChild), 12, 'grandchild indents a second step');
+    assert.equal(Math.round(leftChild - leftParent), 18, 'direct child indents one step');
+    assert.equal(Math.round(leftGrand - leftChild), 18, 'grandchild indents a second step');
   assert.equal(Math.round(leftGreat - leftGrand), 0, 'deeper descendants stay capped at two visual levels');
   assert.equal(await leftOf('其他会话'), leftParent, 'top-level rows share the base indent');
   const bgChildLeft = await leftOf('后台父之子');
@@ -1010,6 +1272,7 @@ test('R47: 搜索命中会话标题自动展开所属工作区，清空恢复原
   assert.equal(await sessionRow(page, '日常任务 1').count(), 0);
   const savesBefore = await page.evaluate(() => window.fixture.saveCalls.length);
   const search = page.getByRole('textbox', { name: '搜索主机与工作区' });
+  assert.equal(await search.getAttribute('placeholder'), '搜索主机、项目、工作区、分支或会话', 'the search placeholder names sessions too');
   await search.fill('登录');
   await sessionRow(page, '修复登录超时').waitFor({ state: 'visible' });
   assert.ok(await page.getByText('前端工程', { exact: true }).isVisible(), 'the owning workspace appears for a title-only hit');

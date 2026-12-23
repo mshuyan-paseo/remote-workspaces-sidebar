@@ -13,6 +13,7 @@ import {
   buildSessionIndex,
   buildSessionTree,
   classifySessionArchiveError,
+  computeSessionArchiveImpact,
   decodeSessionSnapshot,
   encodeSessionGroup,
   formatRelativeTime,
@@ -28,6 +29,7 @@ import {
   applyPreferenceChange,
   defaultHostTreePreferences,
   hostTreePreferencesSchema,
+  MAX_RETAINED_STALE_PROJECT_KEYS,
   pruneCollapsedKeys,
 } from "../shared/preferences.ts";
 
@@ -45,6 +47,7 @@ function makeRow(id, extra = {}) {
     hostId,
     workspace: wsRef(hostId, workspaceId),
     parentAgent: null,
+    openAgentTab: false,
     id,
     workspaceId,
     status: "idle",
@@ -93,7 +96,7 @@ test("session-model: encoded group round-trips every list field and rejects malf
     requiresAttention: true,
     attentionReason: "permission",
     parentAgentId: "parent-1",
-    labels: { parentAddress: "h1:parent-1" },
+    labels: { parentAddress: "h1:parent-1", "paseo.open-agent-tab.client-1": "true" },
     metadata: { ignored: true },
   };
   const encoded = encodeSessionGroup(agent);
@@ -115,6 +118,7 @@ test("session-model: encoded group round-trips every list field and rejects malf
   assert.equal(decoded.lastActivityAt, agent.lastActivityAt);
   assert.equal(decoded.requiresAttention, true);
   assert.equal(decoded.attentionReason, "permission");
+  assert.equal(decoded.openAgentTab, true);
   for (const malformed of [null, undefined, "", "{", "{}", "[]", JSON.stringify({ id: 1 })]) {
     assert.equal(decodeSessionSnapshot(malformed), null, `malformed title ${String(malformed)} is ignored`);
   }
@@ -417,6 +421,58 @@ test("session-model: archive warning names interruption only for live work", () 
   assert.equal(sessionArchiveWarning(makeRow("attention", { requiresAttention: true, attentionReason: "finished" })), null);
 });
 
+test("session-model: archive impact counts every descendant the host cascades, including background helpers", () => {
+  const parent = makeRow("parent", { title: "父会话", status: "running" });
+  const runningChild = makeRow("running-child", { title: "运行中子会话", status: "running", parentAgent: parent.ref });
+  const backgroundChild = makeRow("background-child", { title: "后台子会话", status: "idle", background: true, parentAgent: parent.ref });
+  const backgroundWorkChild = makeRow("bg-work-child", { title: "有后台工作的子会话", status: "idle", backgroundWork: { count: 2 }, parentAgent: parent.ref });
+  const runningGrandchild = makeRow("running-grandchild", { title: "运行中孙会话", status: "running", parentAgent: runningChild.ref });
+  const idleGrandchild = makeRow("idle-grandchild", { title: "空闲孙会话", status: "idle", parentAgent: backgroundWorkChild.ref });
+  const rows = [parent, runningChild, backgroundChild, backgroundWorkChild, runningGrandchild, idleGrandchild];
+  assert.deepEqual(computeSessionArchiveImpact(rows, parent), {
+    children: 5,
+    running: 2,
+    crossHost: 0,
+    detached: 0,
+  });
+  // A leaf has an explicit zero impact rather than an omitted count.
+  assert.deepEqual(computeSessionArchiveImpact(rows, idleGrandchild), {
+    children: 0,
+    running: 0,
+    crossHost: 0,
+    detached: 0,
+  });
+});
+
+test("session-model: archive impact excludes cross-host, other-workspace, open-tab and detached children", () => {
+  const parent = makeRow("parent", { title: "父会话", hostId: "h1", workspaceId: "w1" });
+  const crossHostChild = makeRow("cross-host-child", { title: "跨主机子会话", hostId: "h2", workspaceId: "w1", parentAgent: parent.ref, status: "running" });
+  const crossHostGrandchild = makeRow("cross-host-grandchild", { title: "跨主机孙会话", hostId: "h2", workspaceId: "w1", parentAgent: crossHostChild.ref, status: "running" });
+  const otherWorkspaceChild = makeRow("other-workspace-child", { title: "跨工作区子会话", hostId: "h1", workspaceId: "w2", parentAgent: parent.ref, status: "running" });
+  const otherWorkspaceGrandchild = makeRow("other-workspace-grandchild", { title: "跨工作区孙会话", hostId: "h1", workspaceId: "w2", parentAgent: otherWorkspaceChild.ref, status: "running" });
+  const openTabChild = makeRow("open-tab-child", { title: "已固定标签页的子会话", hostId: "h1", workspaceId: "w1", parentAgent: parent.ref, status: "running", openAgentTab: true });
+  const openTabGrandchild = makeRow("open-tab-grandchild", { title: "已固定标签页的孙会话", hostId: "h1", workspaceId: "w1", parentAgent: openTabChild.ref, status: "idle" });
+  const detachedHandoff = makeRow("detached-handoff", { title: "已分离交接会话", hostId: "h1", workspaceId: "w1", parentAgent: null, status: "running" });
+  const archivedChild = makeRow("archived-child", { title: "会一并归档的子会话", hostId: "h1", workspaceId: "w1", parentAgent: parent.ref, status: "idle", background: true });
+  const rows = [
+    parent, crossHostChild, crossHostGrandchild, otherWorkspaceChild, otherWorkspaceGrandchild,
+    openTabChild, openTabGrandchild, detachedHandoff, archivedChild,
+  ];
+  assert.deepEqual(computeSessionArchiveImpact(rows, parent), {
+    children: 1,
+    running: 0,
+    crossHost: 2,
+    detached: 4,
+  });
+  // Detached handoffs have no parent link in snapshots, so they are never counted for any parent.
+  assert.deepEqual(computeSessionArchiveImpact(rows, detachedHandoff), {
+    children: 0,
+    running: 0,
+    crossHost: 0,
+    detached: 0,
+  });
+});
+
 test("session-model: archive error classification separates known failures from unknown outcomes", () => {
   assert.equal(SESSION_ARCHIVE_UNKNOWN_MESSAGE, "归档结果未知，未自动重发，请刷新核对会话状态。");
   for (const message of [
@@ -481,4 +537,64 @@ test("session-model: preferences default, toggle and legacy-document parsing kee
   assert.deepEqual(pruned.expandedWorkspaceSessions, [key], "collapse pruning never drops expansion keys");
   assert.deepEqual(pruned.collapsedHosts, []);
   assert.deepEqual(hostTreePreferencesSchema.parse(pruned), pruned);
+});
+
+test("session-model: expanded workspace keys are pruned only for ready hosts and keep recent-use order", () => {
+  const readyStale = wsKey("h1", "gone");
+  const readyKnown = wsKey("h1", "alive");
+  const readyOtherKnown = wsKey("h_off", "kept-offline");
+  const offlineStale = wsKey("h_off", "old-offline");
+  const loadingStale = wsKey("h_load", "old-loading");
+  const unknownOwner = "not-a-workspace-ref";
+  const values = {
+    ...defaultHostTreePreferences(),
+    expandedWorkspaceSessions: [readyStale, readyKnown, offlineStale, loadingStale, unknownOwner],
+  };
+  const scope = {
+    hostIds: ["h1", "h_off", "h_load"],
+    projectKeys: [],
+    groupKeys: [],
+    readyHostIds: ["h1"],
+    prunable: true,
+    workspaceKeys: [readyKnown, readyOtherKnown],
+    readyWorkspaceHostIds: ["h1"],
+  };
+  const pruned = pruneCollapsedKeys(values, scope);
+  assert.deepEqual(
+    pruned.expandedWorkspaceSessions,
+    [readyKnown, offlineStale, loadingStale, unknownOwner],
+    "only the stale key of a ready host is dropped; offline, loading and unattributable keys survive",
+  );
+  assert.deepEqual(values.expandedWorkspaceSessions.length, 5, "input document is not mutated");
+
+  // Known keys of a ready host survive even when the same host also loses stale keys.
+  const knownOnly = { ...defaultHostTreePreferences(), expandedWorkspaceSessions: [readyKnown, readyOtherKnown] };
+  const unchanged = pruneCollapsedKeys(knownOnly, scope);
+  assert.equal(unchanged, knownOnly, "unchanged expansion keys return the same document");
+
+  // Before the host directory has answered, nothing is pruned even if a caller supplies a ready list.
+  const unprunable = pruneCollapsedKeys(values, { ...scope, prunable: false });
+  assert.equal(unprunable, values, "no expanded key is pruned before the directory is prunable");
+
+  // Definitely stale keys (owner removed from the directory or unattributable) reuse the existing
+  // bounded stale-key cap once the directory is prunable; the oldest entries at the front go first.
+  const manyStale = Array.from({ length: MAX_RETAINED_STALE_PROJECT_KEYS + 5 }, (_, index) => wsKey("h_removed", `gone-${index}`));
+  const capped = pruneCollapsedKeys(
+    { ...defaultHostTreePreferences(), expandedWorkspaceSessions: manyStale },
+    { hostIds: ["h1"], projectKeys: [], groupKeys: [], readyHostIds: [], prunable: true, workspaceKeys: [], readyWorkspaceHostIds: [] },
+  );
+  assert.equal(capped.expandedWorkspaceSessions.length, MAX_RETAINED_STALE_PROJECT_KEYS);
+  assert.deepEqual(capped.expandedWorkspaceSessions, manyStale.slice(5), "oldest definitely-stale expansion keys are evicted first");
+
+  // Expanding is an LRU-like append: re-expanding after collapse moves the key to the recent end.
+  const a = wsKey("h1", "a");
+  const b = wsKey("h1", "b");
+  const c = wsKey("h1", "c");
+  let recent = defaultHostTreePreferences();
+  for (const key of [a, b, c]) recent = applyPreferenceChange(recent, { type: "toggleWorkspaceSessions", workspaceKey: key });
+  assert.deepEqual(recent.expandedWorkspaceSessions, [a, b, c]);
+  recent = applyPreferenceChange(recent, { type: "toggleWorkspaceSessions", workspaceKey: a });
+  assert.deepEqual(recent.expandedWorkspaceSessions, [b, c]);
+  recent = applyPreferenceChange(recent, { type: "toggleWorkspaceSessions", workspaceKey: a });
+  assert.deepEqual(recent.expandedWorkspaceSessions, [b, c, a], "the most recently expanded key is last");
 });

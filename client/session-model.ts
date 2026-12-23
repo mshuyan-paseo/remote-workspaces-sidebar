@@ -28,6 +28,8 @@ export interface SessionRowSnapshot {
   readonly hostId: string;
   readonly workspace: WorkspaceRef;
   readonly parentAgent: AgentRef | null;
+  /** Host label `paseo.open-agent-tab.* === "true"`: archiving the parent detaches instead of cascading. */
+  readonly openAgentTab: boolean;
   readonly id: string;
   readonly workspaceId: string;
   readonly status: SessionStatus;
@@ -50,6 +52,7 @@ interface EncodedSessionWire {
   readonly hostId: string;
   readonly workspace: WorkspaceRef;
   readonly parentAgent: AgentRef | null;
+  readonly openAgentTab: boolean;
   readonly id: string;
   readonly workspaceId: string;
   readonly status: string;
@@ -80,6 +83,14 @@ function refOf(value: unknown, kind: "agent" | "workspace"): AgentRef | Workspac
 }
 
 const encodedTitleCache = new WeakMap<object, string>();
+const OPEN_AGENT_TAB_LABEL_PREFIX = "paseo.open-agent-tab.";
+
+/** Host protocol `hasOpenAgentTab`: a pinned child tab survives its parent's archive. */
+function hasOpenAgentTabLabel(labels: PluginAgentSnapshot["labels"]): boolean {
+  return Object.entries(labels ?? {}).some(
+    ([label, value]) => label.startsWith(OPEN_AGENT_TAB_LABEL_PREFIX) && value === "true",
+  );
+}
 
 /**
  * One agent -> one stable group: the key is the agent identity and the title
@@ -113,6 +124,7 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
             id: agent.parentAgent.id,
           }
         : null,
+      openAgentTab: hasOpenAgentTabLabel(agent.labels),
       id: agent.id,
       workspaceId: agent.workspaceId,
       status: agent.status,
@@ -152,6 +164,7 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     typeof parsed.backgroundWork !== "number" ||
     !Number.isFinite(parsed.backgroundWork) ||
     typeof parsed.background !== "boolean" ||
+    typeof parsed.openAgentTab !== "boolean" ||
     (parsed.title !== null && typeof parsed.title !== "string") ||
     typeof parsed.lastActivityAt !== "string" ||
     typeof parsed.requiresAttention !== "boolean" ||
@@ -166,6 +179,7 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     parentAgent: parentAgent
       ? { kind: "agent", key: parentAgent.key, hostId: parentAgent.hostId, id: parentAgent.id }
       : null,
+    openAgentTab: parsed.openAgentTab,
     id: parsed.id,
     workspaceId: parsed.workspaceId,
     status: parsed.status as SessionStatus,
@@ -592,6 +606,69 @@ export function buildSessionIndex(
 }
 
 type ArchiveWorkSource = Pick<SessionRowSnapshot, "status" | "backgroundWork">;
+
+export interface SessionArchiveImpact {
+  /** Same-host same-workspace children (recursively) the daemon archives together with the parent. */
+  readonly children: number;
+  /** How many of those `children` have a running turn right now. */
+  readonly running: number;
+  /** Descendants on another host: outside this host's local cascade, so never counted in `children`. */
+  readonly crossHost: number;
+  /** Same-host descendants the daemon detaches instead of archiving (other workspace or pinned tab). */
+  readonly detached: number;
+}
+
+/**
+ * Predicts the daemon's parent archive cascade from the complete session
+ * snapshot. 0.22.3 `AgentManager.cascadeArchiveChildren` scans only this
+ * host's active registry by direct `parent-agent-id`, recursively archives a
+ * child only when it is in the same workspace and has no open-agent-tab label,
+ * and otherwise detaches that child's subtree. Cross-host rows live in another
+ * host's registry and are not reached. `rows` must be the unfiltered snapshot
+ * (background and hidden rows included), not a workspace's visible rows.
+ */
+export function computeSessionArchiveImpact(
+  rows: readonly SessionRowSnapshot[],
+  parent: Pick<SessionRowSnapshot, "hostId" | "id" | "workspaceId">,
+): SessionArchiveImpact {
+  const childrenByParent = new Map<string, SessionRowSnapshot[]>();
+  for (const row of rows) {
+    if (!row.parentAgent) continue;
+    const bucket = childrenByParent.get(row.parentAgent.id);
+    if (bucket) bucket.push(row);
+    else childrenByParent.set(row.parentAgent.id, [row]);
+  }
+  const visited = new Set<string>([parent.id]);
+  const countSubtree = (root: SessionRowSnapshot): number => {
+    if (visited.has(root.id)) return 0;
+    visited.add(root.id);
+    let count = 1;
+    for (const child of childrenByParent.get(root.id) ?? []) count += countSubtree(child);
+    return count;
+  };
+  const impact = { children: 0, running: 0, crossHost: 0, detached: 0 };
+  const walk = (parentId: string, parentHostId: string, parentWorkspaceId: string): void => {
+    for (const child of childrenByParent.get(parentId) ?? []) {
+      if (visited.has(child.id)) continue;
+      // The host's registry is per daemon: a child living on another host is never scanned.
+      if (child.hostId !== parentHostId) {
+        impact.crossHost += countSubtree(child);
+        continue;
+      }
+      // `shouldDetachFromArchivedParent`: a different workspace or an open agent tab detaches the child.
+      if (child.workspaceId !== parentWorkspaceId || child.openAgentTab) {
+        impact.detached += countSubtree(child);
+        continue;
+      }
+      visited.add(child.id);
+      impact.children += 1;
+      if (child.status === "running") impact.running += 1;
+      walk(child.id, child.hostId, child.workspaceId);
+    }
+  };
+  walk(parent.id, parent.hostId, parent.workspaceId);
+  return impact;
+}
 
 /** Explicit interruption warning for the session archive confirmation, or null. */
 export function sessionArchiveWarning(session: ArchiveWorkSource): string | null {

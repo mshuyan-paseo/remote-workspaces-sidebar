@@ -105,6 +105,19 @@ export interface CollapseKeyScope {
    * conservatively as "not answered".
    */
   prunable?: boolean;
+  /**
+   * Every workspace ref still present in the unfiltered host snapshots. Used
+   * only for `expandedWorkspaceSessions`; omitted by legacy callers, which
+   * therefore never prune expansion keys.
+   */
+  workspaceKeys?: Iterable<string>;
+  /**
+   * Online hosts whose workspace inventory has positively arrived in this
+   * session (at least one unfiltered workspace ref). Only stale expansion keys
+   * owned by these hosts are pruned. Offline, still-loading or empty-first
+   * snapshots are never treated as "deleted".
+   */
+  readyWorkspaceHostIds?: Iterable<string>;
 }
 
 /**
@@ -200,6 +213,9 @@ export const MAX_RETAINED_STALE_PROJECT_KEYS = 200;
  * host directory has answered (`scope.prunable === true`). Keys of hosts still
  * registered in the directory are never evicted by the cap. Known keys
  * (projects that still exist) are never evicted and keep their relative order.
+ * Expanded workspace session keys reuse the same conservative rule against
+ * `scope.workspaceKeys` / `scope.readyWorkspaceHostIds`, plus the same cap for
+ * definitely-stale owners once the directory is prunable.
  */
 export function pruneCollapsedKeys(
   values: HostTreePreferences,
@@ -211,6 +227,8 @@ export function pruneCollapsedKeys(
   };
   const knownProjects = new Set(scope.projectKeys);
   const readyHosts = new Set(scope.readyHostIds);
+  const knownWorkspaces = new Set(scope.workspaceKeys);
+  const readyWorkspaceHosts = new Set(scope.readyWorkspaceHostIds);
   const collapsedHosts = keepKnown(values.collapsedHosts, new Set(scope.hostIds));
   let collapsedProjects = values.collapsedProjects.filter((key) => {
     if (knownProjects.has(key)) return true;
@@ -247,17 +265,47 @@ export function pruneCollapsedKeys(
     }
   }
   const collapsedGroups = keepKnown(values.collapsedGroups, new Set(scope.groupKeys));
+  let expandedWorkspaceSessions = [...values.expandedWorkspaceSessions];
+  if (scope.prunable === true) {
+    expandedWorkspaceSessions = expandedWorkspaceSessions.filter((key) => {
+      if (knownWorkspaces.has(key)) return true;
+      const owner = hostIdOfProjectKey(key);
+      return owner === null || !readyWorkspaceHosts.has(owner);
+    });
+    const directoryHosts = new Set(scope.hostIds);
+    const definitelyStaleExpanded = (key: string): boolean => {
+      if (knownWorkspaces.has(key)) return false;
+      const owner = hostIdOfProjectKey(key);
+      return owner === null || !directoryHosts.has(owner);
+    };
+    let staleExpanded = 0;
+    for (const key of expandedWorkspaceSessions) if (definitelyStaleExpanded(key)) staleExpanded += 1;
+    if (staleExpanded > MAX_RETAINED_STALE_PROJECT_KEYS) {
+      let toDrop = staleExpanded - MAX_RETAINED_STALE_PROJECT_KEYS;
+      const bounded: string[] = [];
+      for (const key of expandedWorkspaceSessions) {
+        if (toDrop > 0 && definitelyStaleExpanded(key)) {
+          toDrop -= 1;
+          continue;
+        }
+        bounded.push(key);
+      }
+      expandedWorkspaceSessions = bounded;
+    }
+  }
   if (
     collapsedHosts.length === values.collapsedHosts.length &&
     collapsedProjects.length === values.collapsedProjects.length &&
     collapsedGroups.length === values.collapsedGroups.length &&
+    expandedWorkspaceSessions.length === values.expandedWorkspaceSessions.length &&
     collapsedHosts.every((key, index) => key === values.collapsedHosts[index]) &&
     collapsedProjects.every((key, index) => key === values.collapsedProjects[index]) &&
-    collapsedGroups.every((key, index) => key === values.collapsedGroups[index])
+    collapsedGroups.every((key, index) => key === values.collapsedGroups[index]) &&
+    expandedWorkspaceSessions.every((key, index) => key === values.expandedWorkspaceSessions[index])
   ) {
     return values;
   }
-  return { ...values, collapsedHosts, collapsedProjects, collapsedGroups };
+  return { ...values, collapsedHosts, collapsedProjects, collapsedGroups, expandedWorkspaceSessions };
 }
 
 export interface CollapseScopeHost {
@@ -299,6 +347,10 @@ export function buildCollapseKeyScope(input: {
   groupKeys: Iterable<string>;
   /** Online hosts whose project list was authoritatively confirmed empty this session. */
   confirmedEmptyHostIds?: Iterable<string>;
+  /** Unfiltered workspace inventory for expandedWorkspaceSessions cleanup (optional, legacy callers omit it). */
+  workspaceKeys?: Iterable<string>;
+  /** Online hosts observed with a non-empty workspace inventory for expanded-key cleanup. */
+  readyWorkspaceHostIds?: Iterable<string>;
 }): CollapseKeyScope & { prunable: boolean } {
   const hostIdByProjectKey = new Map<string, string>();
   const arrivedHostIds = new Set<string>();
@@ -335,6 +387,8 @@ export function buildCollapseKeyScope(input: {
     projectKeys,
     readyHostIds,
     groupKeys: input.groupKeys,
+    ...(input.workspaceKeys ? { workspaceKeys: input.workspaceKeys } : {}),
+    ...(input.readyWorkspaceHostIds ? { readyWorkspaceHostIds: input.readyWorkspaceHostIds } : {}),
   };
 }
 

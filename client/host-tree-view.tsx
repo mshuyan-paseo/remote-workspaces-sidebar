@@ -51,6 +51,7 @@ import {
   allocateVisibleRoots,
   buildSessionIndex,
   classifySessionArchiveError,
+  computeSessionArchiveImpact,
   decodeSessionSnapshot,
   encodeSessionGroup,
   formatRelativeTime,
@@ -174,7 +175,7 @@ function StatusGlyph({
 }) {
   const fs = useScaleSize();
   const visual = indicatorVisual(indicator, theme.colors);
-  const boxSize = size === "row" ? Math.max(16, fs(16)) : Math.max(14, fs(14));
+  const boxSize = size === "row" ? rowGlyphBoxSize(fs) : Math.max(14, fs(14));
   const iconSize = size === "row" ? Math.max(13, fs(13)) : Math.max(11, fs(11));
 
   let content;
@@ -357,8 +358,48 @@ function shallowEqualSelection(
   return true;
 }
 
-const SESSION_BASE_INDENT = 22;
-const SESSION_INDENT_STEP = 12;
+// Shared row geometry. Session indentation is derived from the workspace row's
+// real layout: outer padding + the arrow slot + one shared child step. Workspace
+// rows without an arrow reserve that same slot as clickable padding, and session
+// rows reuse the same glyph box and gap tokens, so both glyph origins and title
+// origins move right by one shared, text-scale-aware level step.
+const WORKSPACE_ROW_PADDING_LEFT = 10;
+const WORKSPACE_ROW_PADDING_RIGHT = 6;
+const WORKSPACE_ROW_GAP = 7;
+const WORKSPACE_ARROW_SLOT_REGULAR = 28;
+const WORKSPACE_ARROW_SLOT_COMPACT = 36;
+const ROW_GLYPH_MIN_SIZE = 16;
+const WORKSPACE_PIN_ICON_SIZE = 11;
+const WORKSPACE_TITLE_LEADING_GAP = 4;
+// The session title must clear even a pinned workspace title, whose Pin glyph
+// and leading gap precede the title text. Both terms come from WorkspaceRow.
+const SESSION_TREE_LEVEL_MARGIN = 2;
+
+function workspaceArrowSlotWidth(compact: boolean): number {
+  return compact ? WORKSPACE_ARROW_SLOT_COMPACT : WORKSPACE_ARROW_SLOT_REGULAR;
+}
+
+function workspaceRowContentStart(compact: boolean): number {
+  return WORKSPACE_ROW_PADDING_LEFT + workspaceArrowSlotWidth(compact);
+}
+
+function rowGlyphBoxSize(fs: (size: number) => number): number {
+  return Math.max(ROW_GLYPH_MIN_SIZE, fs(ROW_GLYPH_MIN_SIZE));
+}
+
+function sessionTreeLevelIndent(fs: (size: number) => number): number {
+  return fs(WORKSPACE_PIN_ICON_SIZE) + WORKSPACE_TITLE_LEADING_GAP + SESSION_TREE_LEVEL_MARGIN;
+}
+
+/** Top-level sessions sit one shared step right of the workspace glyph/title origin; children add one step per level. */
+function sessionTreePaddingLeft(fs: (size: number) => number, compact: boolean, depth: number): number {
+  const visualDepth = Math.min(depth, MAX_SESSION_INDENT_DEPTH);
+  return workspaceRowContentStart(compact) + sessionTreeLevelIndent(fs) * (1 + visualDepth);
+}
+
+function sessionTopLevelPaddingLeft(fs: (size: number) => number, compact: boolean): number {
+  return sessionTreePaddingLeft(fs, compact, 0);
+}
 
 function SessionStatusIcon({
   kind,
@@ -371,7 +412,7 @@ function SessionStatusIcon({
   if (kind === "running") return <StatusGlyph indicator="running" theme={theme} size="row" />;
   if (kind === "needs_attention") return <StatusGlyph indicator="needs_input" theme={theme} size="row" />;
   if (kind === "error") return <StatusGlyph indicator="failed" theme={theme} size="row" />;
-  const boxSize = Math.max(16, fs(16));
+  const boxSize = rowGlyphBoxSize(fs);
   if (kind === "initializing") {
     const scale = Math.min(0.85, Math.max(0.64, fs(14) / 20));
     return (
@@ -429,8 +470,7 @@ const SessionRow = memo(function SessionRow({
     `${session.background ? "，后台" : ""}` +
     `${backgroundWorkCount > 0 ? `，后台工作 ${backgroundWorkCount} 项` : ""}` +
     `，${relative}`;
-  const visualDepth = Math.min(depth, MAX_SESSION_INDENT_DEPTH);
-  const paddingLeft = SESSION_BASE_INDENT + visualDepth * SESSION_INDENT_STEP;
+  const paddingLeft = sessionTreePaddingLeft(fs, compact, depth);
 
   return (
     <View
@@ -439,7 +479,7 @@ const SessionRow = memo(function SessionRow({
         alignItems: "center",
         minHeight: compact ? 36 : 28,
         paddingLeft,
-        paddingRight: 6,
+        paddingRight: WORKSPACE_ROW_PADDING_RIGHT,
         borderRadius: 6,
         backgroundColor: "transparent",
       }}
@@ -452,7 +492,7 @@ const SessionRow = memo(function SessionRow({
           flex: 1,
           flexDirection: "row",
           alignItems: "center",
-          gap: 7,
+          gap: WORKSPACE_ROW_GAP,
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
           minHeight: compact ? 36 : 28,
@@ -637,7 +677,7 @@ function SessionList({
             alignSelf: "flex-start",
             justifyContent: "center",
             minHeight: compact ? 36 : 28,
-            paddingLeft: SESSION_BASE_INDENT,
+            paddingLeft: sessionTopLevelPaddingLeft(fs, compact),
             paddingRight: 8,
             paddingVertical: 4,
             borderRadius: 6,
@@ -754,8 +794,8 @@ const WorkspaceRow = memo(function WorkspaceRow({
         flexDirection: "row",
         alignItems: "center",
         minHeight: compact ? 36 : 28,
-        paddingLeft: 10,
-        paddingRight: 6,
+        paddingLeft: WORKSPACE_ROW_PADDING_LEFT,
+        paddingRight: WORKSPACE_ROW_PADDING_RIGHT,
         borderRadius: 6,
         backgroundColor: active ? theme.colors.surface2 : visual.rowTint,
       }}
@@ -770,8 +810,8 @@ const WorkspaceRow = memo(function WorkspaceRow({
             alignSelf: "stretch",
             justifyContent: "center",
             alignItems: "center",
-            width: compact ? 36 : 28,
-            minWidth: compact ? 36 : 28,
+            width: workspaceArrowSlotWidth(compact),
+            minWidth: workspaceArrowSlotWidth(compact),
             minHeight: compact ? 36 : 28,
             flexShrink: 0,
           }}
@@ -796,16 +836,19 @@ const WorkspaceRow = memo(function WorkspaceRow({
           flex: 1,
           flexDirection: "row",
           alignItems: "center",
-          gap: 7,
+          gap: WORKSPACE_ROW_GAP,
+          // Without an arrow the reserved slot stays inside this Pressable, so
+          // its blank area still opens the workspace and titles stay aligned.
+          paddingLeft: hasVisibleSessions ? 0 : workspaceArrowSlotWidth(compact),
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
         }}
       >
         <StatusGlyph indicator={workspace.indicator} theme={theme} size="row" />
         <View style={{ flex: 1, minWidth: 0 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: WORKSPACE_TITLE_LEADING_GAP }}>
             {Boolean(workspace.pinnedAt) && (
-              <Icon name="Pin" size={fs(11)} color={theme.colors.accent} />
+              <Icon name="Pin" size={fs(WORKSPACE_PIN_ICON_SIZE)} color={theme.colors.accent} />
             )}
             <Text
               numberOfLines={1}
@@ -1446,12 +1489,14 @@ function HostHeader({
 
 function AnchoredActionMenu({
   action,
+  allSessions,
   theme,
   navigation,
   onChangeAction,
   onClose,
 }: {
   action: MenuAction;
+  allSessions: readonly SessionRowSnapshot[];
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   onChangeAction: (next: MenuAction) => void;
@@ -1461,6 +1506,7 @@ function AnchoredActionMenu({
     return (
       <SessionPopoverMenu
         action={action}
+        allSessions={allSessions}
         theme={theme}
         navigation={navigation}
         onChangeAction={onChangeAction}
@@ -1814,12 +1860,14 @@ function WorkspacePopoverMenu({
 
 function SessionPopoverMenu({
   action,
+  allSessions,
   theme,
   navigation,
   onChangeAction,
   onClose,
 }: {
   action: Extract<MenuAction, { target: "session" }>;
+  allSessions: readonly SessionRowSnapshot[];
   theme: PluginSidebarViewProps["theme"];
   navigation: PluginSidebarViewProps["navigation"];
   onChangeAction: (next: MenuAction) => void;
@@ -1836,6 +1884,9 @@ function SessionPopoverMenu({
 
   const title = sessionDisplayTitle(session);
   const warning = sessionArchiveWarning(session);
+  // Counts come from the whole unfiltered snapshot (including collapsed,
+  // hidden-by-limit and background children), never from rendered rows.
+  const archiveImpact = computeSessionArchiveImpact(allSessions, session);
 
   const handleOpen = () => {
     if (busy) return;
@@ -1893,16 +1944,13 @@ function SessionPopoverMenu({
   };
 
   const width = action.kind === "archive" ? 244 : 190;
-  const estimatedHeight =
-    action.kind === "menu"
-      ? 158
-      : errorMessage
-        ? warning
-          ? 230
-          : 200
-        : warning
-          ? 196
-          : 160;
+  const estimatedHeight = action.kind === "menu"
+    ? 158
+    : 194 +
+      (warning ? 34 : 0) +
+      (archiveImpact.crossHost > 0 ? 36 : 0) +
+      (archiveImpact.detached > 0 ? 36 : 0) +
+      (errorMessage ? 34 : 0);
   const footerRowStyle = {
     flexDirection: "row" as const,
     justifyContent: "flex-end" as const,
@@ -1915,7 +1963,7 @@ function SessionPopoverMenu({
     ? "归档中..."
     : outcomeUnknown
       ? "结果未知"
-      : warning
+      : warning || archiveImpact.running > 0
         ? "确认归档并中断"
         : "确认归档";
   const archiveFooter = (
@@ -1994,6 +2042,19 @@ function SessionPopoverMenu({
           <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
             归档后此会话将从侧边栏隐藏。
           </Text>
+          <Text style={{ fontSize: fs(11), lineHeight: fs(15), fontWeight: "600", color: theme.colors.foreground }}>
+            将一并归档 {archiveImpact.children} 个子会话，其中 {archiveImpact.running} 个正在运行。
+          </Text>
+          {archiveImpact.crossHost > 0 && (
+            <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
+              另有 {archiveImpact.crossHost} 个跨主机子会话未计入；它们是否随之归档由所在主机决定。
+            </Text>
+          )}
+          {archiveImpact.detached > 0 && (
+            <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
+              同主机上位于其他工作区或已打开独立标签页的 {archiveImpact.detached} 个子会话会被分离，不随本次归档。
+            </Text>
+          )}
           {warning && (
             <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}>
               {warning}
@@ -2306,6 +2367,9 @@ export function HostTreeSidebarView({
   }, []);
   const sessionDecodeCacheRef = useRef(new Map<string, { title: string; row: SessionRowSnapshot }>());
   const sessionIndexCacheRef = useRef<SessionIndexCache | null>(null);
+  // Online hosts observed with a non-empty workspace inventory this session.
+  // Used only for pruning stale expandedWorkspaceSessions on save.
+  const workspaceReadyHostIdsRef = useRef(new Set<string>());
 
   // Preferences go through a serializing controller: the view shows its
   // optimistic document, and changes made while a save is in flight are merged
@@ -2319,6 +2383,8 @@ export function HostTreeSidebarView({
     projectKeys: [],
     groupKeys: [],
     readyHostIds: [],
+    workspaceKeys: [],
+    readyWorkspaceHostIds: [],
     prunable: false,
   });
   const [prefValues, setPrefValues] = useState<HostTreePreferences>(() =>
@@ -2449,6 +2515,12 @@ export function HostTreeSidebarView({
     orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
     groupBy: (ws) => workspaceGroupKeys(ws),
   });
+  // Unfiltered workspace inventory for expanded-key cleanup only: a running
+  // search, hidden background workspace or archived-by-preference view must
+  // never make an existing workspace look deleted. Readiness requires the
+  // host be online AND have positively delivered workspace refs in this online
+  // session; empty/loading/offline snapshots never prune expansion state.
+  const allWorkspaceRefs = useWorkspaces({});
   const {
     pinnedRefs,
     workspaceGroups,
@@ -2520,6 +2592,14 @@ export function HostTreeSidebarView({
     [navigation],
   );
 
+  const onlineHostIds = new Set(hosts.filter((host) => isHostOnline(host)).map((host) => host.serverId));
+  for (const hostId of [...workspaceReadyHostIdsRef.current]) {
+    if (!onlineHostIds.has(hostId)) workspaceReadyHostIdsRef.current.delete(hostId);
+  }
+  for (const ref of allWorkspaceRefs) {
+    if (onlineHostIds.has(ref.hostId)) workspaceReadyHostIdsRef.current.add(ref.hostId);
+  }
+
   // Collapse keys of hosts and projects that no longer exist are dropped from
   // the next save — but project keys only for hosts that are online and whose
   // project list is known complete, so an offline or still-loading host keeps
@@ -2538,6 +2618,8 @@ export function HostTreeSidebarView({
     })),
     // Status group keys are a fixed, small set and never go stale.
     groupKeys: [...STATUS_GROUP_ORDER.map((indicator) => `status:${indicator}`), "pinned"],
+    workspaceKeys: allWorkspaceRefs.map((ref) => ref.key),
+    readyWorkspaceHostIds: [...workspaceReadyHostIdsRef.current],
     confirmedEmptyHostIds: readiness.confirmedEmptyHostIds(),
   });
 
@@ -2596,7 +2678,7 @@ export function HostTreeSidebarView({
           <TextInput
             value={searchQuery}
             onChangeText={setSearchQuery}
-            placeholder="搜索主机、项目、工作区或分支"
+        placeholder="搜索主机、项目、工作区、分支或会话"
             placeholderTextColor={theme.colors.foregroundMuted}
             accessibilityLabel="搜索主机与工作区"
             style={{
@@ -2833,6 +2915,7 @@ export function HostTreeSidebarView({
       {menuAction && (
         <AnchoredActionMenu
           action={menuAction}
+          allSessions={sessionRows}
           theme={theme}
           navigation={navigation}
           onChangeAction={setMenuAction}

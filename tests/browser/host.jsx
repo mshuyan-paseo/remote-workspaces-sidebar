@@ -385,8 +385,9 @@ export function TextInput({ value, defaultValue, onChangeText, placeholder, acce
   );
 }
 
-export function ActivityIndicator({ size }) {
-  return <span data-activity-indicator="true" role="progressbar" style={{ display: 'inline-block', width: size === 'small' ? 14 : 20, height: size === 'small' ? 14 : 20, flexShrink: 0 }} />;
+export function ActivityIndicator({ size, color }) {
+  const pixels = size === 'small' ? 14 : 20;
+  return <span data-activity-indicator="true" role="progressbar" style={{ display: 'inline-block', width: pixels, height: pixels, flexShrink: 0, boxSizing: 'border-box', borderRadius: '50%', border: `2px solid ${color ?? 'currentColor'}`, borderRightColor: 'transparent', opacity: 0.9 }} />;
 }
 
 /** RN Modal: transparent full-screen overlay host (Android back is device-only). */
@@ -422,11 +423,56 @@ export const Dimensions = { get: () => ({ width: window.innerWidth, height: wind
 // ---------------------------------------------------------------------------
 // @getpaseo/plugin/client/ui doubles
 // ---------------------------------------------------------------------------
-export function Icon({ name, size }) {
-  return <span data-icon={name} style={{ display: 'inline-block', width: size ?? 16, height: size ?? 16, flexShrink: 0 }} />;
+/**
+ * Visible stand-in for Lucide icons. The real host renders an SVG at the
+ * requested pixel size with `stroke="currentColor"`; the test double now draws
+ * recognizable vector placeholders at that same box size so screenshots and
+ * getBoundingClientRect geometry reflect real icon dimensions instead of a
+ * blank inline box.
+ */
+function IconShape({ name }) {
+  switch (name) {
+    case 'ChevronDown': return <path d="m6 9 6 6 6-6" />;
+    case 'ChevronRight': return <path d="m9 6 6 6-6 6" />;
+    case 'ChevronLeft': return <path d="m15 6-6 6 6 6" />;
+    case 'Circle': return <circle cx="12" cy="12" r="8.5" />;
+    case 'AlertCircle': return <><circle cx="12" cy="12" r="9" /><path d="M12 7.5v5.5" /><circle cx="12" cy="16.4" r="0.9" fill="currentColor" stroke="none" /></>;
+    case 'X': return <path d="M6 6l12 12M18 6 6 18" />;
+    case 'Check': return <path d="m5 12 4.5 4.5L19 7" />;
+    case 'Clock': return <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>;
+    case 'Pin': return <><path d="M12 15v6" /><path d="M9 3h6l-1 6 3 3H7l3-3-1-6Z" /></>;
+    case 'PinOff': return <><path d="M12 15v6" /><path d="M9 3h6l-1 6 3 3H7l3-3-1-6Z" /><path d="M4 4l16 16" /></>;
+    case 'MoreHorizontal': return <><circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none" /></>;
+    case 'Search': return <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.6-3.6" /></>;
+    case 'Plus': return <path d="M12 5v14M5 12h14" />;
+    case 'Copy': return <><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5h10" /></>;
+    case 'Archive': return <><rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v11h14V8M9 12h6" /></>;
+    case 'ExternalLink': return <><path d="M14 4h6v6M20 4l-9 9" /><path d="M19 14v6H4V5h6" /></>;
+    case 'GitBranch': return <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="7" r="2" /><path d="M6 7v10M18 9c0 4-6 3-12 5" /></>;
+    case 'Pencil': return <><path d="m4 20 4.5-1 10-10-3.5-3.5-10 10L4 20Z" /><path d="m13.5 6.5 3.5 3.5" /></>;
+    case 'Trash2': return <><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5" /></>;
+    default: return <><rect x="4" y="4" width="16" height="16" rx="4" /><path d="M8 12h8" /></>;
+  }
+}
+export function Icon({ name, size, color }) {
+  const pixels = size ?? 16;
+  return (
+    <span data-icon={name} data-icon-size={pixels} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: pixels, height: pixels, flexShrink: 0, color: color ?? 'currentColor', lineHeight: 0 }}>
+      <svg width={pixels} height={pixels} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <IconShape name={name} />
+      </svg>
+    </span>
+  );
 }
 export function ProjectIcon({ project, size, displayName }) {
-  return <span data-project-icon={displayName ?? project?.id ?? ''} style={{ display: 'inline-block', width: size ?? 16, height: size ?? 16, flexShrink: 0 }} />;
+  const pixels = size ?? 16;
+  const label = (displayName ?? project?.id ?? '?').trim();
+  const initial = [...(label || '?')][0]?.toUpperCase() ?? '?';
+  return (
+    <span data-project-icon={label} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: pixels, height: pixels, flexShrink: 0, borderRadius: 4, backgroundColor: '#e4e4e7', color: '#3f3f46', fontSize: Math.max(9, Math.round(pixels * 0.62)), fontWeight: 700, lineHeight: 1 }}>
+      {initial}
+    </span>
+  );
 }
 export async function copyText(text) { controls.copied.push(text); }
 export function useToast() {
