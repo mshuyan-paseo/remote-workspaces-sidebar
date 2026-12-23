@@ -171,7 +171,7 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ## 版本说明
 
-### Unreleased
+### v0.11.0（2026-12-23）
 
 - 派单 152-A（SDK 精确对齐 Paseo 0.22.3，仅推 dev 不发版、不改版本号/tag）：`@getpaseo/protocol`（dependencies）与 `@getpaseo/client`、`@getpaseo/plugin`（devDependencies）由精确 `0.22.2` 升精确 `0.22.3` 并同步 `package-lock.json`（连带锁定的 relay 同为 0.22.3）；`requirements.paseo` 保持 `>=0.22.2`。OVERVIEW 现时态 SDK 叙述同步为 0.22.3，宿主 COMPAT/下限语义与历史记录保留；未改业务代码/版本号/母版。
 - 派单 153 / R47（`feat/workspace-sessions` 分支，仅推该分支、不合入 dev、不发版、不改版本号）：侧边栏在每个工作区行下一级显示会话。
