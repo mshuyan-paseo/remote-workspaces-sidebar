@@ -60,10 +60,10 @@ import {
   decodeSessionSnapshot,
   encodeSessionGroup,
   formatRelativeTime,
+  isChildSession,
   sessionArchiveSummary,
   sessionDisplayTitle,
   sessionKey,
-  sessionOriginHostId,
   sessionStateBucket,
   sessionStatusLabel,
   mergeSessionSummaries,
@@ -379,11 +379,11 @@ function shallowEqualSelection(
   return true;
 }
 
-// Shared row geometry. Session indentation is derived from the workspace row's
-// real layout: outer padding + the arrow slot + one shared child step. Workspace
-// rows without an arrow reserve that same slot as clickable padding, and session
-// rows reuse the same glyph box and gap tokens, so both glyph origins and title
-// origins move right by one shared, text-scale-aware level step.
+// Shared row geometry. R72: only top-level sessions are listed, so session rows
+// always use the workspace row's real top-level layout (outer padding + arrow
+// slot). Workspace rows without an arrow reserve that same slot as clickable
+// padding, and session rows reuse the glyph box and gap tokens, so both glyph
+// origins and title origins share one text-scale-aware alignment.
 const WORKSPACE_ROW_PADDING_LEFT = 10;
 // R160: the workspace row's active/total badge is the last element on the
 // right and shares the host header's 8px right padding, so both numbers end at
@@ -434,7 +434,9 @@ function sessionTreeLevelIndent(fs: (size: number) => number): number {
 /**
  * R160 addendum 1: a top-level session's status glyph shares the workspace
  * status glyph column (the arrow column stays empty as the hierarchy cue);
- * each nested level adds one existing step, capped at MAX_SESSION_INDENT_DEPTH.
+ * R72: the display index sends only top-level rows, so every rendered session
+ * uses depth 0 and no indentation step. The capped step is kept only for the
+ * generic raw-forest primitive, never for a listed child.
  */
 function sessionTreePaddingLeft(fs: (size: number) => number, compact: boolean, depth: number, coarse = false): number {
   const visualDepth = Math.min(depth, MAX_SESSION_INDENT_DEPTH);
@@ -448,8 +450,8 @@ function sessionTopLevelPaddingLeft(fs: (size: number) => number, compact: boole
 /**
  * Left edge of top-level session text: the same x as the workspace title and
  * its second-line text (glyph box + shared row gap after the arrow slot).
- * "显示更多", the empty state and cross-host "来自 …" sub-lines follow this
- * one text boundary.
+ * "显示更多" and the empty state follow this one text boundary. R72 renders
+ * no child rows and no cross-host "来自 …" origin sub-line.
  */
 function sessionContentLeft(fs: (size: number) => number, compact: boolean, coarse = false): number {
   return sessionTopLevelPaddingLeft(fs, compact, coarse) + rowGlyphBoxSize(fs) + WORKSPACE_ROW_GAP;
@@ -494,7 +496,6 @@ interface SessionRowProps {
   compact: boolean;
   theme: PluginSidebarViewProps["theme"];
   onOpenSession: (ref: AgentRef) => void;
-  hostLabels: ReadonlyMap<string, string>;
   nowMs: number;
   onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
   /** R160 addendum 2: keyboard focus recovery when the focused row leaves the list. */
@@ -515,7 +516,6 @@ const SessionRow = memo(function SessionRow({
   compact,
   theme,
   onOpenSession,
-  hostLabels,
   nowMs,
   onOpenMenu,
   workspaceFocusRef,
@@ -535,13 +535,10 @@ const SessionRow = memo(function SessionRow({
   const title = sessionDisplayTitle(session);
   const kind = sessionStateBucket(session);
   const statusLabel = sessionStatusLabel(session);
-  const originHostId = sessionOriginHostId(session);
-  const originLabel = originHostId ? (hostLabels.get(originHostId) ?? originHostId) : null;
   const relative = formatRelativeTime(session.lastActivityAt, nowMs);
   const backgroundWorkCount = Math.max(0, Number(session.backgroundWork?.count ?? 0) || 0);
   const accessibilityLabel =
     `打开会话 ${title}，${statusLabel}` +
-    `${originLabel ? `，来自 ${originLabel}` : ""}` +
     `${session.background ? "，后台" : ""}` +
     `${backgroundWorkCount > 0 ? `，后台工作 ${backgroundWorkCount} 项` : ""}` +
     `，${relative}`;
@@ -625,18 +622,6 @@ const SessionRow = memo(function SessionRow({
               </View>
             )}
           </View>
-          {originLabel && (
-            <Text
-              numberOfLines={1}
-              style={{
-                fontSize: fs(10),
-                lineHeight: fs(13),
-                color: theme.colors.foregroundMuted,
-              }}
-            >
-              来自 {originLabel}
-            </Text>
-          )}
         </View>
         <Text
           numberOfLines={1}
@@ -678,7 +663,6 @@ function SessionTreeNodes({
   theme,
   compact,
   onOpenSession,
-  hostLabels,
   nowMs,
   onOpenMenu,
   workspaceFocusRef,
@@ -690,7 +674,6 @@ function SessionTreeNodes({
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
   onOpenSession: (ref: AgentRef) => void;
-  hostLabels: ReadonlyMap<string, string>;
   nowMs: number;
   onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
   workspaceFocusRef?: { readonly current: View | null };
@@ -703,9 +686,9 @@ function SessionTreeNodes({
   ) => void;
   onBlurSession?: (key: string) => void;
 }) {
-  // Flatten pre-order with an explicit stack. Node.depth is already capped at
-  // two visual levels, and an arbitrarily deep logical chain stays a flat list
-  // of row elements instead of recursing through SessionTreeNodes.
+  // Flatten pre-order with an explicit stack. R72: the display index feeds
+  // only top-level rows, so nodes have no children and depth stays 0; the
+  // explicit stack keeps the generic primitive safe for deep raw forests.
   const flattened: SessionNode[] = [];
   const pending: SessionNode[] = [];
   for (let index = nodes.length - 1; index >= 0; index -= 1) pending.push(nodes[index]!);
@@ -726,7 +709,6 @@ function SessionTreeNodes({
               theme={theme}
               compact={compact}
               onOpenSession={onOpenSession}
-              hostLabels={hostLabels}
               nowMs={nowMs}
               onOpenMenu={onOpenMenu}
               workspaceFocusRef={workspaceFocusRef}
@@ -815,7 +797,6 @@ function SessionList({
   theme,
   compact,
   onOpenSession,
-  hostLabels,
   nowMs,
   autoExpanded,
   onOpenMenu,
@@ -834,7 +815,6 @@ function SessionList({
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
   onOpenSession: (ref: AgentRef) => void;
-  hostLabels: ReadonlyMap<string, string>;
   nowMs: number;
   autoExpanded: boolean;
   onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
@@ -869,7 +849,6 @@ function SessionList({
         theme={theme}
         compact={compact}
         onOpenSession={onOpenSession}
-        hostLabels={hostLabels}
         nowMs={nowMs}
         onOpenMenu={onOpenMenu}
         workspaceFocusRef={workspaceFocusRef}
@@ -1284,7 +1263,6 @@ const WorkspaceRow = memo(function WorkspaceRow({
           theme={theme}
           compact={compact}
           onOpenSession={onOpenSession}
-          hostLabels={hostLabels}
           nowMs={nowMs}
           autoExpanded={autoExpandSessions && !temporarilyCollapsedBySearch}
           onOpenMenu={onOpenSessionMenu}
@@ -3049,7 +3027,9 @@ export function HostTreeSidebarView({
   // own `background: true` helpers must not be forced visible.
   const workspacesWithAgents = new Set<string>();
   for (const row of sessionRows) {
-    if (!row.background) workspacesWithAgents.add(row.workspace.key);
+    // R72: only top-level workspace sessions can force a hidden background
+    // workspace visible; a child/sub-session is never a workspace session.
+    if (!isChildSession(row) && !row.background) workspacesWithAgents.add(row.workspace.key);
   }
   const sessionIndexResult = buildSessionIndex(
     sessionRows,

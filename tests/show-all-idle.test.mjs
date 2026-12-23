@@ -58,19 +58,19 @@ test("R-ShowAllIdle model: default listedTree stays non-idle; additive withIdleT
   assert.equal(quiet.unlistedIdle, 3);
 });
 
-test("R-ShowAllIdle model: withIdleTree preserves real parent/child indentation, and search-matched done rows remain in existing matched/search trees while additive view never duplicates them", () => {
+test("R-ShowAllIdle model: R72 withIdleTree lists only top-level sessions (no child indentation), and search-matched done rows remain in existing matched/search trees while additive view never duplicates them", () => {
   const doneParent = makeRow("done-parent", { status: "idle", lastActivityAt: at(50) });
   const runningChild = makeRow("running-child", { status: "running", parentAgent: doneParent.ref, lastActivityAt: at(1) });
   const doneChild = makeRow("done-child", { status: "closed", parentAgent: doneParent.ref, lastActivityAt: at(3) });
   const view = buildSessionIndex([doneParent, runningChild, doneChild], NO_BG).views.get(W1);
-  assert.deepEqual(ids(view.listedTree.roots), ["running-child"]);
-  assert.equal(view.listedTree.roots[0].depth, 0, "default promotes a running child of hidden done parent");
+  assert.deepEqual(view.visibleRows.map((row) => row.id), ["done-parent"], "R72: both child rows are skipped at the source before any tree is built");
+  assert.deepEqual(ids(view.listedTree.roots), [], "default lists nothing: the done parent is hidden and the running child is never promoted");
   assert.deepEqual(ids(view.withIdleTree.roots), ["done-parent"], "with idle shown the real done parent becomes the root once");
   assert.equal(view.withIdleTree.roots[0].depth, 0);
-  assert.deepEqual(ids(view.withIdleTree.roots[0].children), ["running-child", "done-child"], "running and done children stay under their parent, sorted naturally");
-  assert.equal(view.withIdleTree.roots[0].children[0].depth, 1);
-  assert.equal(view.withIdleTree.roots[0].children[1].depth, 1);
-  assert.equal(flatten(view.withIdleTree.roots).length, 3, "child is not duplicated as both promoted and nested row");
+  assert.deepEqual(view.withIdleTree.roots[0].children, [], "查看全部 never reveals or nests running/done sub-sessions");
+  assert.equal(flatten(view.withIdleTree.roots).length, 1, "only the top-level session is reachable; children are not duplicated as promoted or nested rows");
+  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 }, "counts/totals exclude both children; running child never adds an active numerator");
+  assert.equal(view.unlistedIdle, 1);
 
   const searching = buildSessionIndex([makeRow("idle-hit", { title: "发布检查空闲" }), makeRow("idle-other", { title: "普通空闲" })], { ...NO_BG, searchTerms: ["发布"] }).views.get(W1);
   assert.deepEqual(ids(searching.matchedTree.roots), ["idle-hit"], "title-only search keeps listing matched official done rows without any click");

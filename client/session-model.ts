@@ -6,6 +6,9 @@
  * `PluginAgentSnapshot` (refs only on the group). R160 addendum 4 joins that
  * projection with the official complete-snapshot directory in
  * `official-agent-state.ts`; status is only `deriveAgentStateBucket`'s result.
+ * R72: child/sub-session rows are tagged at encode time with the same triple
+ * signal as paseo-island-reporter and unconditionally dropped at the source of
+ * `buildSessionIndex`; only top-level workspace sessions are listed or counted.
  *
  * No DOM, React Native or Paseo runtime import: this module is safe in the
  * client bundle, React Native and plain `node --test`.
@@ -36,6 +39,13 @@ export interface SessionRowSnapshot {
   readonly hostId: string;
   readonly workspace: WorkspaceRef;
   readonly parentAgent: AgentRef | null;
+  /**
+   * R72: true when the source snapshot was identified as a child/sub-session
+   * (parent pointer, non-empty parentAgentId, or an own `paseo.parent-agent-id`
+   * / `paseo.parent-server-id` label). Never listed or counted; still visible
+   * to the parent archive cascade through the unfiltered snapshot.
+   */
+  readonly isChild?: boolean;
   /** Host label `paseo.open-agent-tab.* === "true"`: archiving the parent detaches instead of cascading. */
   readonly openAgentTab: boolean;
   readonly id: string;
@@ -69,6 +79,7 @@ interface EncodedSessionWire {
   readonly hostId: string;
   readonly workspace: WorkspaceRef;
   readonly parentAgent: AgentRef | null;
+  readonly isChild: boolean;
   readonly openAgentTab: boolean;
   readonly id: string;
   readonly workspaceId: string;
@@ -102,12 +113,34 @@ function refOf(value: unknown, kind: "agent" | "workspace"): AgentRef | Workspac
 
 const encodedTitleCache = new WeakMap<object, string>();
 const OPEN_AGENT_TAB_LABEL_PREFIX = "paseo.open-agent-tab.";
+// Same own-label keys and semantics as paseo-island-reporter/server/filter.ts.
+const PARENT_AGENT_LABEL = "paseo.parent-agent-id";
+const PARENT_SERVER_LABEL = "paseo.parent-server-id";
 
 /** Host protocol `hasOpenAgentTab`: a pinned child tab survives its parent's archive. */
 function hasOpenAgentTabLabel(labels: PluginAgentSnapshot["labels"]): boolean {
   return Object.entries(labels ?? {}).some(
     ([label, value]) => label.startsWith(OPEN_AGENT_TAB_LABEL_PREFIX) && value === "true",
   );
+}
+
+/**
+ * R72 unified child/sub-session criterion (identical to
+ * paseo-island-reporter/server/filter.ts): a session is a child when ANY of
+ * the three signals holds —
+ *   1. the snapshot parent field is non-empty (`parentAgent` ref /
+ *      `parentAgentId` string);
+ *   2. labels own `paseo.parent-agent-id` (value irrelevant, hasOwn only);
+ *   3. labels own `paseo.parent-server-id` (value irrelevant, hasOwn only).
+ * Inherited prototype labels never count.
+ */
+function snapshotIsChild(agent: PluginAgentSnapshot): boolean {
+  if (agent.parentAgent) return true;
+  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.length > 0) return true;
+  const labels = agent.labels ?? {};
+  if (Object.hasOwn(labels, PARENT_AGENT_LABEL)) return true;
+  if (Object.hasOwn(labels, PARENT_SERVER_LABEL)) return true;
+  return false;
 }
 
 /**
@@ -142,6 +175,7 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
             id: agent.parentAgent.id,
           }
         : null,
+      isChild: snapshotIsChild(agent),
       openAgentTab: hasOpenAgentTabLabel(agent.labels),
       id: agent.id,
       workspaceId: agent.workspaceId,
@@ -184,6 +218,7 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     !Number.isFinite(parsed.backgroundWork) ||
     typeof parsed.background !== "boolean" ||
     typeof parsed.openAgentTab !== "boolean" ||
+    (parsed.isChild !== undefined && typeof parsed.isChild !== "boolean") ||
     (parsed.title !== null && typeof parsed.title !== "string") ||
     typeof parsed.lastActivityAt !== "string" ||
     typeof parsed.requiresAttention !== "boolean" ||
@@ -198,6 +233,10 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     parentAgent: parentAgent
       ? { kind: "agent", key: parentAgent.key, hostId: parentAgent.hostId, id: parentAgent.id }
       : null,
+    // R72 backward tolerance: a v1 wire written before isChild existed falls
+    // back to its parent pointer. A parent pointer always wins over a stale
+    // explicit false so contradictory legacy rows can never be promoted.
+    isChild: parsed.isChild === true || parentAgent !== null,
     openAgentTab: parsed.openAgentTab,
     id: parsed.id,
     workspaceId: parsed.workspaceId,
@@ -210,6 +249,16 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     requiresAttention: parsed.requiresAttention,
     attentionReason: parsed.attentionReason as SessionAttentionReason | null,
   };
+}
+
+/**
+ * R72 pure display-exclusion predicate: `Boolean(row.isChild || row.parentAgent)`.
+ * The encoded label/parentAgentId-derived flag and the parent pointer are both
+ * authoritative. `buildSessionIndex` skips every row for which this is true,
+ * regardless of `showBackgroundSessions`; nothing downstream can list or count it.
+ */
+export function isChildSession(row: Pick<SessionRowSnapshot, "isChild" | "parentAgent">): boolean {
+  return Boolean(row.isChild || row.parentAgent);
 }
 
 /** Trimmed non-empty title, or the fixed fallback for blank/missing titles. */
@@ -533,11 +582,13 @@ function reusableNode(
 }
 
 /**
- * Builds one workspace's session forest.
+ * Generic raw-row forest primitive. R72: production display no longer passes
+ * child rows here — `buildSessionIndex` drops them at the source — so this
+ * function receives only top-level sessions and every node stays at depth 0.
+ * Called directly with raw rows it keeps its original deterministic nesting:
  *
  * - Only same-host parents in the same visible workspace set can own a child.
- *   A cross-host parent never owns a node here (the child stays top-level in
- *   its own workspace and `sessionOriginHostId` reports where it came from).
+ *   A cross-host parent never owns a node here.
  * - Parent cycles are broken once, deterministically, at the earliest node in
  *   sorted order inside the cycle. Every visible row becomes exactly one node.
  * - Children reuse cached node objects when their row and subtree are
@@ -680,17 +731,6 @@ export function allocateVisibleRoots(tree: SessionTree, showAll: boolean): Visib
   return { roots: Object.freeze(visible), hiddenCount };
 }
 
-/**
- * Cross-host origin of a child session, or null when it has no cross-host
- * parent. Same-host parents are either nested (same workspace) or simply
- * promoted without an origin badge.
- */
-export function sessionOriginHostId(session: Pick<SessionRowSnapshot, "hostId" | "parentAgent">): string | null {
-  const parent = session.parentAgent;
-  if (!parent) return null;
-  return parent.hostId !== session.hostId ? parent.hostId : null;
-}
-
 /** Whether a session's display title contains every search term. */
 export function sessionMatchesTitle(
   session: Pick<SessionRowSnapshot, "title">,
@@ -717,7 +757,7 @@ export interface SessionIndexOptions {
 export interface WorkspaceSessionsView {
   readonly workspaceKey: string;
   readonly optionsKey: string;
-  /** Every session visible after the background-session preference, idle included (row order). */
+  /** R72: every top-level session visible after the background-session preference, idle included (row order). Child/sub-session rows never appear here. */
   readonly visibleRows: readonly SessionRowSnapshot[];
   /** Visible rows whose display title matches every search term. */
   readonly titleMatches: readonly SessionRowSnapshot[];
@@ -726,8 +766,8 @@ export interface WorkspaceSessionsView {
   /** R160 addendum 2: normal expanded list — visible non-idle rows only. */
   readonly listedTree: SessionTree;
   /**
-   * Explicit user-expanded idle view: every visible row (official non-done
-   * plus done), preserving real parent/child structure and the normal sort.
+   * Explicit user-expanded idle view: every visible top-level row (official
+   * non-done plus done) in the normal sort. R72 never includes child rows.
    * Never selected by default; only when the user clicks the idle toggle.
    */
   readonly withIdleTree: SessionTree;
@@ -735,7 +775,7 @@ export interface WorkspaceSessionsView {
   readonly matchedTree: SessionTree;
   /** Workspace-own search result: every visible non-idle row plus idle rows whose title matches. */
   readonly searchListedTree: SessionTree;
-  /** Counts over every visible session (denominator includes idle rows that are not listed). */
+  /** Counts over every visible top-level session (denominator includes idle rows that are not listed). */
   readonly summaryAll: SessionSummary;
   /** Counts over titleMatches for the title-only search口径. */
   readonly summaryMatched: SessionSummary;
@@ -780,6 +820,12 @@ export function buildSessionIndex(
   const decoratedRows = decorateSessionStates(rows, options.fullAgentStates, options.liveAgentHostIds);
   const grouped = new Map<string, SessionRowSnapshot[]>();
   for (const row of decoratedRows) {
+    // R72 single source exclusion: a child/sub-session is never a workspace
+    // session, independent of any preference. Dropping it here means every
+    // downstream tree, search result, summary, badge, group sum and arrow
+    // decision automatically sees top-level rows only. The unfiltered raw
+    // snapshot still serves the parent archive cascade prediction.
+    if (isChildSession(row)) continue;
     if (row.background && !options.showBackgroundSessions) continue;
     const key = row.workspace.key;
     const bucket = grouped.get(key);
@@ -855,8 +901,8 @@ export interface SessionArchiveImpact {
  * of them are `running`; the removed cross-host/detached disclosures no longer
  * consume any counts. Cross-host rows live in another host's registry and are
  * not reached. `rows` must be the unfiltered
- * snapshot (background and hidden rows included), not a workspace's visible
- * rows. Rows and parent addresses use the same host-qualified `sessionKey` and
+ * snapshot (background and hidden child rows included), not the R72-filtered
+ * display rows. Rows and parent addresses use the same host-qualified `sessionKey` and
  * shared `indexSessionRelations` as the display forest, so equal bare ids on
  * different hosts never share a bucket or visited entry. Both traversals use
  * explicit stacks, so minified chains cannot overflow the call stack;

@@ -298,7 +298,7 @@ test("ui-structure: empty directory renders the empty state without crashing", a
   await unmountStructure(renderer);
 });
 
-test("ui-structure: native workspace waiting stays authoritative; an official-done parent is hidden while the remote running child stays listed", async () => {
+test("ui-structure: native workspace waiting stays authoritative; an official-done parent is counted alone while the remote running child session is excluded from lists and counts (R72)", async () => {
   resetHarness();
   const parentProject = makeProject("p1", "演示项目");
   const childProject = makeProject("p2", "远端项目", "h2");
@@ -326,6 +326,7 @@ test("ui-structure: native workspace waiting stays authoritative; an official-do
   const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
   assertCleanStructure(renderer.toJSON());
 
+  try {
   // Both the parent project header and the parent row show the static Clock;
   // the remote running child contributes the only two spinners (its header and row).
   const clocks = renderer.root.findAll(
@@ -355,7 +356,31 @@ test("ui-structure: native workspace waiting stays authoritative; an official-do
       `no ${badgeLabel} badge may appear anywhere in the tree`,
     );
   }
-  await unmountStructure(renderer);
+  // R72: the remote child is identified by parentAgentId and both parent
+  // labels; it is excluded before grouping, so its workspace has zero sessions:
+  // no session count in the accessible name, no expand arrow and no session row.
+  const childWorkspaceButtons = renderer.root.findAll(
+    (node) => String(node.type) === "Pressable" && String(node.props.accessibilityLabel ?? "").startsWith("打开工作区 子工作区，"),
+  );
+  assert.equal(childWorkspaceButtons.length, 1, "the remote workspace row itself stays visible with its native running indicator");
+  assert.equal(
+    childWorkspaceButtons[0]!.props.accessibilityLabel,
+    "打开工作区 子工作区，运行中",
+    "R72: a workspace whose only agent is a child session exposes no session counts at all",
+  );
+  assert.equal(
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "展开会话 子工作区").length,
+    0,
+    "R72: the child-only workspace draws no expand arrow",
+  );
+  assert.equal(
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && String(node.props.accessibilityLabel ?? "").startsWith("打开会话 ")).length,
+    0,
+    "R72: no child session row is rendered anywhere",
+  );
+  } finally {
+    await unmountStructure(renderer);
+  }
 });
 
 test("ui-structure: a background workspace with an unarchived agent stays visible when the switch is off", async () => {

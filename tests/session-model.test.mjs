@@ -17,11 +17,11 @@ import {
   decodeSessionSnapshot,
   encodeSessionGroup,
   formatRelativeTime,
+  isChildSession,
   sessionArchiveSummary,
   sessionDisplayTitle,
   sessionIsListed,
   sessionIsUnreadLimited,
-  sessionOriginHostId,
   sessionStateBucket,
   sessionStatusLabel,
   summarizeSessions,
@@ -124,6 +124,8 @@ test("session-model: encoded group round-trips every list field and rejects malf
   assert.equal(decoded.requiresAttention, true);
   assert.equal(decoded.attentionReason, "permission");
   assert.equal(decoded.openAgentTab, true);
+  assert.equal(decoded.isChild, true, "a snapshot with a parent pointer encodes the R72 child flag");
+  assert.equal(isChildSession(decoded), true);
   for (const malformed of [null, undefined, "", "{", "{}", "[]", JSON.stringify({ id: 1 })]) {
     assert.equal(decodeSessionSnapshot(malformed), null, `malformed title ${String(malformed)} is ignored`);
   }
@@ -243,11 +245,13 @@ test("session-model: reduced public backgroundWork waiting follows official prec
   assert.deepEqual(ids(capped.roots), expectedListed);
   assert.equal(capped.hiddenCount, 0, "only one attention root, under the five-slot threshold");
   const waitingParent = makeRow("waitingParent", { status: "idle", lastActivityAt: at(300) });
-  const waitingChild = makeRow("waitingChild", { status: "idle", backgroundWork: { count: 1 }, parentAgent: waitingParent.ref, lastActivityAt: at(500) });
-  const familyRows = [waitingParent, waitingChild];
+  // R72: the reduced-waiting row is exercised as a top-level session; a child
+  // row would be dropped by the index before any bucket is shown.
+  const waitingSolo = makeRow("waitingSolo", { status: "idle", backgroundWork: { count: 1 }, lastActivityAt: at(500) });
+  const familyRows = [waitingParent, waitingSolo];
   for (let i = 1; i <= 6; i += 1) familyRows.push(makeRow(`familyIdle${i}`, { lastActivityAt: at(i) }));
   const familyTree = buildSessionIndex(familyRows, { showBackgroundSessions: false, searchTerms: [] }).views.get(wsKey("h1", "w1")).listedTree;
-  assert.deepEqual(ids(familyTree.roots), ["waitingChild"], "official waiting is its own backgroundWork; the idle parent is not derived waiting and is promoted away");
+  assert.deepEqual(ids(familyTree.roots), ["waitingSolo"], "official waiting is its own backgroundWork; the idle parent is not derived waiting and stays an unlisted done row");
   assert.equal(familyTree.roots[0].depth, 0);
   assert.equal(familyTree.roots[0].exempt, true);
   assert.deepEqual(summarizeSessions(rows), { total: 18, running: 2, active: 7, leadKind: "needs_input", idle: 10 });
@@ -332,22 +336,27 @@ test("session-model: twenty closed finished-unread results stay inside the five-
   assert.equal(actionableView.unlistedIdle, 7);
 });
 
-test("session-model: an idle parent of a running child is official done and hidden while the child is promoted", () => {
+test("session-model: R72 excludes a running child of an idle parent from lists and counts; the generic raw-row forest primitive still nests pointers", () => {
   const parent = makeRow("parent", { lastActivityAt: at(100) });
   const child = makeRow("child", { status: "running", parentAgent: parent.ref, lastActivityAt: at(1) });
   const rows = [parent, child];
   for (let i = 1; i <= 6; i += 1) rows.push(makeRow(`other${i}`, { lastActivityAt: at(i) }));
   const view = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [] }).views.get(wsKey("h1", "w1"));
-  assert.deepEqual(ids(view.listedTree.roots), ["child"], "no parent/child status derivation: only the official running child is listed, at depth 0");
-  assert.equal(view.listedTree.roots[0].depth, 0);
-  assert.equal(view.listedTree.roots[0].children.length, 0);
+  assert.deepEqual(view.visibleRows.map((row) => row.id), ["parent", "other1", "other2", "other3", "other4", "other5", "other6"], "the child row is skipped at the source; only top-level rows belong to the workspace view");
+  assert.equal(view.visibleRows.some((row) => row.id === "child"), false, "the running child is absent from every visible row");
+  assert.deepEqual(ids(view.listedTree.roots), [], "the parent is official done and hidden; the running child is never promoted into its place or listed");
+  assert.deepEqual(ids(view.withIdleTree.roots), ["other1", "other2", "other3", "other4", "other5", "other6", "parent"], "查看全部 reveals only top-level done rows, most recent first, with no nested child nodes");
+  for (const root of view.withIdleTree.roots) {
+    assert.equal(root.depth, 0);
+    assert.equal(root.children.length, 0);
+  }
   assert.equal(sessionStateBucket(parent), "done");
-  assert.equal(sessionStateBucket(view.listedTree.roots[0].row), "running");
-  assert.deepEqual(view.summaryAll, { total: 8, running: 1, active: 1, leadKind: "running", idle: 7 });
+  assert.equal(sessionStateBucket(child), "running", "official status of the raw child row itself is unchanged");
+  assert.deepEqual(view.summaryAll, { total: 7, running: 0, active: 0, leadKind: null, idle: 7 }, "the running child adds neither active nor total; the 7 top-level done rows remain");
   assert.equal(view.unlistedIdle, 7);
   const all = buildSessionTree(rows);
   const forestParent = all.roots.find((node) => node.row.id === "parent");
-  assert.ok(forestParent, "generic forest builder without listing filter still nests by parent pointers only");
+  assert.ok(forestParent, "generic forest builder without the display index filter still nests raw rows by parent pointers only");
   assert.deepEqual(ids(forestParent.children), ["child"]);
   assert.deepEqual(all.summary, { total: 8, running: 1, active: 1, leadKind: "running", idle: 7 });
 });
@@ -372,7 +381,7 @@ test("session-model: blank titles fall back to 未命名会话 and relative time
   assert.equal(formatRelativeTime(null, NOW), "时间未知");
 });
 
-test("session-model: same-host same-workspace children nest with visual depth capped at two", () => {
+test("session-model: generic buildSessionTree raw-row primitive nests same-workspace children with visual depth capped at two (display index never passes child rows after R72)", () => {
   assert.equal(MAX_SESSION_INDENT_DEPTH, 2);
   const a = makeRow("a", { lastActivityAt: at(1) });
   const b = makeRow("b", { parentAgent: a.ref, lastActivityAt: at(2) });
@@ -389,10 +398,9 @@ test("session-model: same-host same-workspace children nest with visual depth ca
   const depth = Object.fromEntries(flat.map((node) => [node.row.id, node.depth]));
   assert.deepEqual(depth, { a: 0, b: 1, c: 2, d: 2, e: 2, sibling: 1 });
   assert.deepEqual(ids(tree.roots[0].children[0].children), ["c"]);
-  assert.equal(sessionOriginHostId(b), null, "a nested same-host child carries no cross-host origin");
 });
 
-test("session-model: invisible, archived, other-workspace and cross-host parents promote the child", () => {
+test("session-model: R72 drops children of hidden, archived, other-workspace and cross-host parents from the index; showBackgroundSessions never promotes a child", () => {
   // Background parent hidden by default.
   const hiddenParent = makeRow("hiddenParent", { background: true, status: "running", lastActivityAt: at(1) });
   const hiddenChild = makeRow("hiddenChild", { status: "running", parentAgent: hiddenParent.ref, lastActivityAt: at(2) });
@@ -412,26 +420,21 @@ test("session-model: invisible, archived, other-workspace and cross-host parents
   const crossChild = makeRow("crossChild", { status: "running", parentAgent: remoteParentRef, lastActivityAt: at(6) });
   const rows = [hiddenParent, hiddenChild, otherWsParent, otherWsChild, archivedChild, crossChild];
   const index = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [] });
-  const w1 = index.views.get(wsKey("h1", "w1"));
-  assert.ok(w1);
-  assert.deepEqual(ids(w1.listedTree.roots).sort(), ["archivedChild", "crossChild", "hiddenChild", "otherWsChild"].sort());
-  for (const root of w1.listedTree.roots) assert.equal(root.depth, 0);
-  assert.equal(w1.listedTree.roots.find((node) => node.row.id === "hiddenChild").children.length, 0);
-  assert.equal(sessionOriginHostId(archivedChild), null);
-  assert.equal(sessionOriginHostId(hiddenChild), null);
-  assert.equal(sessionOriginHostId(otherWsChild), null);
-  assert.equal(sessionOriginHostId(crossChild), "h2");
-  assert.equal(w1.listedTree.roots.find((node) => node.row.id === "crossChild").row.hostId, "h1");
-  assert.equal(w1.listedTree.roots.find((node) => node.row.id === "crossChild").row.workspace.key, wsKey("h1", "w1"));
+  assert.equal(index.views.has(wsKey("h1", "w1")), false, "w1 has only a hidden background parent and children; no child is promoted into a visible view");
   const w2 = index.views.get(wsKey("h1", "w2"));
   assert.deepEqual(ids(w2.listedTree.roots), ["otherWsParent"]);
-  // Turning background on makes the hidden parent visible again, so the child nests under it.
+  assert.deepEqual(w2.visibleRows.map((row) => row.id), ["otherWsParent"], "the child living in w1 is not listed in its own w1 view either");
+  // Turning background on reveals the top-level parent; its child still never appears or nests.
   const shown = buildSessionIndex(rows, { showBackgroundSessions: true, searchTerms: [] });
   const shownW1 = shown.views.get(wsKey("h1", "w1"));
-  const shownParent = shownW1.listedTree.roots.find((node) => node.row.id === "hiddenParent");
-  assert.ok(shownParent);
-  assert.deepEqual(ids(shownParent.children), ["hiddenChild"]);
-  assert.ok(!ids(shownW1.listedTree.roots).includes("hiddenChild"));
+  assert.ok(shownW1);
+  assert.deepEqual(shownW1.visibleRows.map((row) => row.id), ["hiddenParent"]);
+  assert.deepEqual(ids(shownW1.listedTree.roots), ["hiddenParent"]);
+  assert.deepEqual(shownW1.listedTree.roots[0].children, []);
+  assert.deepEqual(shownW1.summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", idle: 0 });
+  for (const childId of ["hiddenChild", "otherWsChild", "archivedChild", "crossChild"]) {
+    assert.ok(!shownW1.visibleRows.some((row) => row.id === childId), `${childId} never becomes a visible row even with background sessions on`);
+  }
 });
 
 test("session-model: parent cycles break deterministically without losing a row", () => {

@@ -778,7 +778,7 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   const localCount = await workspaceRowCount(page, '桌面工作区');
   assert.equal(localCount?.text, '3/5', 'local count: needs-attention + error + running = 3 active of 5 visible (hidden background helper excluded)');
   const remoteCount = await workspaceRowCount(page, '远端工作区');
-  assert.equal(remoteCount?.text, '1/2', 'remote count includes the cross-host child in its own visible total: 1 running of 2');
+  assert.equal(remoteCount?.text, '1/1', 'R72: remote count includes only its own top-level running session; the cross-host child adds neither active nor total');
   assert.equal(await page.getByText(/个会话 · .*运行中/).count(), 0, 'the old second-line summary text is gone');
   assert.equal(await sessionOpenCount(page), 0, 'every workspace starts collapsed without rendering session rows');
   assert.ok(await page.getByText('后台助手', { exact: true }).count() === 0, 'background sessions are hidden by default');
@@ -867,18 +867,19 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   await waitWorkspaceCount(page, '桌面工作区', '3/4');
   assert.deepEqual(await lastSaved(page), savedAfterExpand, 'archiving a session never rewrites expansion preferences');
 
-  // Cross-host: remote workspace keeps its own nested rows and labels the child's origin.
+  // R72: the cross-host child is excluded from the remote workspace; only its
+  // own top-level session is listed and there is no origin sub-line anymore.
   await page.getByRole('button', { name: '展开会话 远端工作区', exact: true }).click();
-  await sessionRow(page, '跨主机子任务').waitFor({ state: 'visible' });
-  const crossRow = sessionRow(page, '跨主机子任务');
-  assert.ok((await crossRow.innerText()).includes('来自 主机一'), 'cross-host child names its parent host');
-  assert.ok((await crossRow.innerText()).includes('跨主机子任务'));
-  await crossRow.click();
-  await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.key === '["h2","b-cross"]'));
-  const crossRef = await page.evaluate(() => window.fixture.openedAgents.find((ref) => ref.key === '["h2","b-cross"]'));
-  assert.equal(crossRef.hostId, 'h2');
-  assert.equal(crossRef.id, 'b-cross');
-  assert.ok(await page.getByText('来自 主机一', { exact: true }).isVisible());
+  await sessionRow(page, '远端运行任务').waitFor({ state: 'visible' });
+  assert.equal(await sessionRow(page, '跨主机子任务').count(), 0, 'the cross-host child of the local running session is never listed in the remote workspace');
+  assert.equal(await page.getByText(/^来自 /).count(), 0, 'no cross-host origin sub-line is rendered for excluded children');
+  const remoteRow = sessionRow(page, '远端运行任务');
+  assert.ok((await remoteRow.innerText()).includes('远端运行任务'));
+  await remoteRow.click();
+  await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.key === '["h2","b-run"]'));
+  const remoteRef = await page.evaluate(() => window.fixture.openedAgents.find((ref) => ref.key === '["h2","b-run"]'));
+  assert.equal(remoteRef.hostId, 'h2');
+  assert.equal(remoteRef.id, 'b-run');
   await shot(page, 'r47-desktop-expanded.png');
   assert.deepEqual(errors, []);
   await page.close();
@@ -1014,66 +1015,207 @@ test('R47: 显示更多只用于完成未读超过5个；需处理/出错/运行
   assert.deepEqual(errors, []);
   await page.close();
 });
-test('R47: 子会话缩进最多两级，跨主机子会话标注来自父主机并留在自己的主机', { timeout: 90000 }, async () => {
-  const { page, errors } = await openPage();
-  const now = Date.now();
-  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
-  const p1 = makeProject('p1', '演示项目');
-  const p2 = makeProject('p2', '远端项目', 'h2');
-  const local = makeWorkspace(p1, 'w-tree', 'done', { title: '树形工作区' });
-  const remote = makeWorkspace(p2, 'w-remote-tree', 'done', { title: '远端树工作区' });
-  // Official attention rows are listable (raw status idle + finished unread).
-  const unread = { status: 'idle', requiresAttention: true, attentionReason: 'finished' };
-  const parent = makeAgent(local, 'parent', { ...unread, title: '父会话', lastActivityAt: iso(1) });
-  const child = makeAgent(local, 'child', { ...unread, title: '子会话', parentAgent: parent.ref, lastActivityAt: iso(2) });
-  const grandchild = makeAgent(local, 'grandchild', { ...unread, title: '孙会话', parentAgent: child.ref, lastActivityAt: iso(3) });
-  const great = makeAgent(local, 'great', { ...unread, title: '曾孙会话', parentAgent: grandchild.ref, lastActivityAt: iso(4) });
-  const other = makeAgent(local, 'other', { ...unread, title: '其他会话', lastActivityAt: iso(5) });
-  const bgParent = makeAgent(local, 'bg-parent', { title: '后台父会话', status: 'idle', background: true, lastActivityAt: iso(6) });
-  const bgChild = makeAgent(local, 'bg-child', { ...unread, title: '后台父之子', parentAgent: bgParent.ref, lastActivityAt: iso(7) });
-  const remoteParent = makeAgent(remote, 'remote-parent', { ...unread, title: '远端父会话', lastActivityAt: iso(8) });
-  const crossChild = makeAgent(remote, 'remote-cross', { ...unread, title: '跨主机留守子会话', parentAgent: parent.ref, lastActivityAt: iso(9) });
-  await seedAndMount(page, {
-    data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'online' }], projects: [p1, p2], workspaces: [local, remote], agents: [parent, child, grandchild, great, other, bgParent, bgChild, remoteParent, crossChild] },
-  });
-  await page.getByRole('button', { name: '展开会话 树形工作区', exact: true }).click();
-  await sessionRow(page, '父会话').waitFor({ state: 'visible' });
-  await page.getByRole('button', { name: '展开会话 远端树工作区', exact: true }).click();
-  await sessionRow(page, '跨主机留守子会话').waitFor({ state: 'visible' });
-  const order = await sessionTitlesInOrder(page);
-  assert.deepEqual(order.slice(0, 4), ['父会话', '子会话', '孙会话', '曾孙会话'], `nested depth-first order: ${order.join(',')}`);
-  assert.ok(order.includes('其他会话'));
-  assert.ok(order.includes('后台父之子'), 'a child of the hidden background parent is promoted to top level');
-  assert.ok(!order.includes('后台父会话'), 'the background parent stays hidden');
-  const leftOf = async (title) => {
-    const box = await page.evaluate((t) => {
-      const el = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开会话 ${t}，`));
-      return el ? el.getBoundingClientRect().left : null;
-    }, title);
-    assert.ok(box !== null, `row ${title} present`);
-    return box;
-  };
-  const leftParent = await leftOf('父会话');
-  const leftChild = await leftOf('子会话');
-  const leftGrand = await leftOf('孙会话');
-  const leftGreat = await leftOf('曾孙会话');
-    assert.equal(Math.round(leftChild - leftParent), 18, 'direct child indents one step');
-    assert.equal(Math.round(leftGrand - leftChild), 18, 'grandchild indents a second step');
-  assert.equal(Math.round(leftGreat - leftGrand), 0, 'deeper descendants stay capped at two visual levels');
-  assert.equal(await leftOf('其他会话'), leftParent, 'top-level rows share the base indent');
-  const bgChildLeft = await leftOf('后台父之子');
-  assert.equal(bgChildLeft, leftParent, 'a child of an invisible parent is rendered as top-level');
-  const remoteBox = await page.evaluate(() => {
-    const el = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 跨主机留守子会话，'));
-    return el ? { left: el.getBoundingClientRect().left, text: el.innerText } : null;
-  });
-  assert.ok(remoteBox && remoteBox.text.includes('来自 主机一'), 'cross-host child is labelled with the parent host label');
-  const remoteParentLeft = await leftOf('远端父会话');
-  assert.equal(remoteBox.left, remoteParentLeft, 'cross-host child stays top-level in its own workspace');
-  assert.equal(await page.getByRole('button', { name: /^打开会话 跨主机留守子会话，有新结果，来自 主机一/ }).count(), 1);
-  await shot(page, 'r47-nesting.png');
-  assert.deepEqual(errors, []);
-  await page.close();
+test('R72: 工作区只列顶层会话——同工作区/多层/跨工作区/跨主机/标签子会话不列出不计数，工作区/项目/主机/置顶计数、箭头、查看全部、搜索与归档级联预警保持（1280/390）', { timeout: 240000 }, async () => {
+  for (const entry of [
+    { width: 1280, height: 900, tag: 'desktop' },
+    { width: 390, height: 844, tag: 'mobile-390' },
+  ]) {
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height });
+    if (entry.width === 390) await setFrameWidth(page, 390);
+    const now = Date.now();
+    const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+    const h1Project = makeProject('p1', '核心项目', 'h1');
+    const h2Project = makeProject('p2', '家庭项目', 'h2');
+    const wCore = makeWorkspace(h1Project, 'w-core', 'running', { title: '主工作区', lastPromptAt: iso(1) });
+    const wCross = makeWorkspace(h1Project, 'w-cross', 'done', { title: '跨工作区落地', lastPromptAt: iso(2) });
+    const wPinned = makeWorkspace(h1Project, 'w-pinned', 'running', { title: '置顶工作区', pinnedAt: iso(1), lastPromptAt: iso(1) });
+    const wRemote = makeWorkspace(h2Project, 'w-remote', 'running', { title: '远端工作区', lastPromptAt: iso(1) });
+
+    // Top-level workspace sessions: one official attention parent (raw idle,
+    // finished unread), one running session, one done session hidden by default.
+    const parent = makeAgent(wCore, 'r72-parent', { title: '顶层父会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(10) });
+    const runningTop = makeAgent(wCore, 'r72-run', { title: '顶层运行会话', status: 'running', lastActivityAt: iso(2) });
+    const doneTop = makeAgent(wCore, 'r72-done', { title: '顶层休眠文档', status: 'idle', lastActivityAt: iso(50) });
+    // Every child shape from the dispatch, including a grandchild and a great-grandchild.
+    const child = makeAgent(wCore, 'r72-child', { title: '隐藏子会话甲', status: 'running', parentAgent: parent.ref, lastActivityAt: iso(3) });
+    const grandchild = makeAgent(wCore, 'r72-grand', { title: '隐藏孙会话乙', status: 'running', parentAgent: child.ref, lastActivityAt: iso(4) });
+    const greatGrandchild = makeAgent(wCore, 'r72-great', { title: '隐藏曾孙会话丙', status: 'error', requiresAttention: true, attentionReason: 'error', parentAgent: grandchild.ref, lastActivityAt: iso(5) });
+    const backgroundChild = makeAgent(wCore, 'r72-bg-child', { title: '隐藏后台子会话丁', status: 'running', background: true, parentAgent: parent.ref, lastActivityAt: iso(6) });
+    const labelParentChild = makeAgent(wCore, 'r72-label-child', { title: '隐藏标签父标识戊', status: 'running', labels: { 'paseo.parent-agent-id': parent.id }, lastActivityAt: iso(7) });
+    const labelServerChild = makeAgent(wCore, 'r72-server-label', { title: '隐藏标签父主机己', status: 'running', labels: { 'paseo.parent-server-id': 'h2' }, lastActivityAt: iso(8) });
+    const parentIdChild = makeAgent(wCore, 'r72-id-child', { title: '隐藏父ID字段庚', status: 'running', parentAgentId: parent.id, lastActivityAt: iso(9) });
+    const crossWorkspaceChild = makeAgent(wCross, 'r72-cross-ws', { title: '隐藏跨区子会话辛', status: 'running', parentAgent: parent.ref, lastActivityAt: iso(11) });
+    const crossHostChild = makeAgent(wRemote, 'r72-cross-host', { title: '隐藏跨主子会话壬', status: 'running', parentAgent: parent.ref, lastActivityAt: iso(12) });
+    const crossHostGrandchild = makeAgent(wRemote, 'r72-cross-host-grand', { title: '隐藏跨主孙会话癸', status: 'running', parentAgent: crossHostChild.ref, lastActivityAt: iso(13) });
+    const remoteTop = makeAgent(wRemote, 'r72-remote-top', { title: '远端顶层会话', status: 'running', lastActivityAt: iso(14) });
+    const pinnedRoot = makeAgent(wPinned, 'r72-pin-root', { title: '置顶顶层会话', status: 'running', lastActivityAt: iso(1) });
+    const pinnedChild = makeAgent(wPinned, 'r72-pin-child', { title: '隐藏置顶子会话子', status: 'running', parentAgent: pinnedRoot.ref, lastActivityAt: iso(15) });
+    const hiddenTitles = [
+      '隐藏子会话甲', '隐藏孙会话乙', '隐藏曾孙会话丙', '隐藏后台子会话丁', '隐藏标签父标识戊',
+      '隐藏标签父主机己', '隐藏父ID字段庚', '隐藏跨区子会话辛', '隐藏跨主子会话壬', '隐藏跨主孙会话癸', '隐藏置顶子会话子',
+    ];
+    const context = entry.tag;
+    await seedAndMount(page, {
+      data: {
+        hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }, { serverId: 'h2', label: '家-pc', status: 'online' }],
+        projects: [h1Project, h2Project],
+        workspaces: [wCore, wCross, wPinned, wRemote],
+        agents: [
+          parent, runningTop, doneTop, child, grandchild, greatGrandchild, backgroundChild,
+          labelParentChild, labelServerChild, parentIdChild, crossWorkspaceChild,
+          crossHostChild, crossHostGrandchild, remoteTop, pinnedRoot, pinnedChild,
+        ],
+      },
+    });
+    await page.getByRole('button', { name: /^打开工作区 主工作区，/ }).waitFor({ state: 'visible' });
+    const assertNoHiddenRendered = async (stage) => {
+      for (const title of hiddenTitles) {
+        assert.equal(await sessionRow(page, title).count(), 0, `${context} ${stage}: sub-session ${title} is never rendered`);
+        assert.equal(await page.getByText(title, { exact: true }).count(), 0, `${context} ${stage}: sub-session title ${title} is absent from the DOM`);
+      }
+      assert.equal(await page.getByText(/^来自 /).count(), 0, `${context} ${stage}: no cross-host origin sub-line exists for excluded children`);
+    };
+
+    // Workspace counts: only top-level workspace sessions count. 主工作区 =
+    // running(top active) + attention parent + done top = 1/3; 置顶/远端 = 1/1;
+    // the only-child workspace has no badge and no arrow.
+    assert.equal((await workspaceRowCount(page, '主工作区'))?.text, '1/3', `${context}: 主工作区 counts only its 3 top-level sessions`);
+    assert.equal((await workspaceRowCount(page, '置顶工作区'))?.text, '1/1', `${context}: 置顶工作区 excludes its child from active/total`);
+    assert.equal((await workspaceRowCount(page, '远端工作区'))?.text, '1/1', `${context}: 远端工作区 excludes the cross-host child and grandchild`);
+    assert.equal(await workspaceRowCount(page, '跨工作区落地'), null, `${context}: a workspace containing only a cross-workspace child has no session badge`);
+    const crossWorkspaceAria = await page.getByRole('button', { name: /^打开工作区 跨工作区落地，/ }).getAttribute('aria-label');
+    assert.ok(crossWorkspaceAria && !crossWorkspaceAria.includes('个会话') && !crossWorkspaceAria.includes('个活跃'), `${context}: only-child workspace accessibility has zero session counts (${crossWorkspaceAria})`);
+    assert.equal(await page.getByRole('button', { name: '展开会话 跨工作区落地', exact: true }).count(), 0, `${context}: only-child workspace draws no expand arrow`);
+    const coreAria = await page.getByRole('button', { name: /^打开工作区 主工作区，/ }).getAttribute('aria-label');
+    assert.ok(coreAria.includes('1 个活跃，共 3 个会话') && coreAria.includes('另有 1 个空闲未列出'), `${context}: workspace aria reports only top-level counts (${coreAria})`);
+
+    // Group headers sum the very same top-level workspace summaries.
+    const pinnedHeader = await headerCount(page, '切换置顶分组', 'pinned-count');
+    assert.equal(pinnedHeader?.text, '1/1', `${context}: pinned header counts only the pinned workspace top-level session`);
+    assert.ok(pinnedHeader.aria.includes('1 个活跃，共 1 个会话'));
+    const projectHeader = await headerCount(page, '切换项目 核心项目', 'project-count');
+    assert.equal(projectHeader?.text, '2/4', `${context}: 核心项目 = 主工作区 1/3 + 置顶工作区 1/1 + only-child workspace 0`);
+    assert.ok(projectHeader.aria.includes('2 个活跃，共 4 个会话'));
+    const h1Header = await headerCount(page, '主机 公司-pc', 'host-count');
+    assert.equal(h1Header?.text, '2/4', `${context}: 公司-pc host header counts the same top-level sessions only`);
+    const h2Header = await headerCount(page, '主机 家-pc', 'host-count');
+    assert.equal(h2Header?.text, '1/1', `${context}: 家-pc host header counts only 远端顶层会话`);
+
+    // Default collapsed: no session row exists; every workspace with top-level
+    // sessions has an arrow (pinned workspace renders in both pinned/project sections).
+    assert.equal(await sessionOpenCount(page), 0, `${context}: default view renders no session rows`);
+    assert.equal(await page.getByRole('button', { name: '展开会话 主工作区', exact: true }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: '展开会话 远端工作区', exact: true }).count(), 1);
+    const pinnedExpanders = page.getByRole('button', { name: '展开会话 置顶工作区', exact: true });
+    assert.equal(await pinnedExpanders.count(), 2, `${context}: pinned top-level sessions give both pinned and project copies an arrow`);
+    await pinnedExpanders.first().click();
+    await sessionRow(page, '置顶顶层会话').waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['置顶顶层会话', '置顶顶层会话'], `${context}: pinned section and project copy list only the top-level pinned session`);
+    assert.equal(await sessionRow(page, '隐藏置顶子会话子').count(), 0, `${context}: pinned workspace child is never listed`);
+    await page.getByRole('button', { name: '折叠会话 置顶工作区', exact: true }).first().click();
+    await page.waitForFunction(() => document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length === 0);
+
+    // Default expanded list of 主工作区: running then attention; no child, no indentation.
+    await page.getByRole('button', { name: '展开会话 主工作区', exact: true }).click();
+    await sessionRow(page, '顶层运行会话').waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['顶层运行会话', '顶层父会话'], `${context}: default expanded list lists only top-level non-done sessions`);
+    assert.equal(await page.getByRole('button', { name: '查看全部 (1 个空闲)', exact: true }).count(), 1, `${context}: hidden idle count is only the top-level done row`);
+    await assertNoHiddenRendered('default-list');
+    await shot(page, `r72-${context}-core-default.png`);
+
+    // 查看全部 (N 个空闲) reveals only the top-level done session, still no child rows.
+    await page.getByRole('button', { name: '查看全部 (1 个空闲)', exact: true }).click();
+    await sessionRow(page, '顶层休眠文档').waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['顶层运行会话', '顶层父会话', '顶层休眠文档'], `${context}: 查看全部 adds the top-level done session only`);
+    assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1);
+    await assertNoHiddenRendered('all-idle');
+    const expandedGeometry = await page.evaluate(() => [...document.querySelectorAll('[role="button"][aria-label^="打开会话 "]')].map((button) => {
+      const outer = button.parentElement;
+      const rect = button.getBoundingClientRect();
+      const label = button.getAttribute('aria-label') ?? '';
+      return {
+        title: label.slice('打开会话 '.length).split('，')[0],
+        left: rect.left,
+        paddingLeft: Number.parseFloat(getComputedStyle(outer).paddingLeft),
+        originLine: [...button.querySelectorAll('span')].some((span) => (span.textContent ?? '').startsWith('来自 ')),
+      };
+    }));
+    assert.equal(expandedGeometry.length, 3);
+    for (const row of expandedGeometry) {
+      assert.equal(row.paddingLeft, expandedGeometry[0].paddingLeft, `${context} ${row.title}: every listed session is top-level with the same left padding`);
+      assert.ok(Math.abs(row.left - expandedGeometry[0].left) <= 0.5, `${context} ${row.title}: no child indentation offset exists`);
+      assert.equal(row.originLine, false, `${context} ${row.title}: no origin sub-line is rendered`);
+    }
+    await shot(page, `r72-${context}-core-all-idle.png`);
+    assert.equal((await workspaceRowCount(page, '主工作区'))?.text, '1/3', `${context}: revealing idle rows never changes counts`);
+    await page.getByRole('button', { name: '收起空闲', exact: true }).click();
+    await sessionRow(page, '顶层休眠文档').waitFor({ state: 'detached' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['顶层运行会话', '顶层父会话']);
+    await page.getByRole('button', { name: '折叠会话 主工作区', exact: true }).click();
+    await sessionRow(page, '顶层父会话').waitFor({ state: 'detached' });
+
+    // 远端工作区: its own top-level running session only; cross-host child and grandchild stay absent.
+    await page.getByRole('button', { name: '展开会话 远端工作区', exact: true }).click();
+    await sessionRow(page, '远端顶层会话').waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['远端顶层会话'], `${context}: remote workspace lists only its own top-level session`);
+    assert.equal(await page.getByRole('button', { name: '查看全部', exact: true }).count(), 0, `${context}: remote workspace has no hidden idle rows`);
+    await assertNoHiddenRendered('remote-expanded');
+    await page.getByRole('button', { name: '折叠会话 远端工作区', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length === 0);
+
+    // Search never surfaces a child title, even for the label-only shapes.
+    const search = page.getByRole('textbox', { name: '搜索主机与工作区' });
+    await search.fill('隐藏');
+    await page.waitForFunction(() => document.querySelectorAll('[role="button"][aria-label^="打开工作区 "]').length === 0);
+    assert.equal(await sessionOpenCount(page), 0, `${context}: searching a child-only term yields no sessions`);
+    await assertNoHiddenRendered('search-hidden');
+
+    // Top-level done title still uses the search exception, with counts from the matched top-level row only.
+    await search.fill('休眠文档');
+    await sessionRow(page, '顶层休眠文档').waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['顶层休眠文档']);
+    assert.equal((await workspaceRowCount(page, '主工作区'))?.text, '1', `${context}: title-hit done search counts only the matched top-level row (0 active, total 1)`);
+    assert.equal((await headerCount(page, '切换项目 核心项目', 'project-count'))?.text, '1', `${context}: project header during title-hit done search shows matched total 1`);
+    assert.equal((await headerCount(page, '主机 公司-pc', 'host-count'))?.text, '1', `${context}: host header during title-hit done search shows matched total 1`);
+    await assertNoHiddenRendered('search-done');
+
+    // Top-level running title search: 1 active of 1 matched, propagated to headers.
+    await search.fill('顶层运行');
+    await sessionRow(page, '顶层运行会话').waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['顶层运行会话']);
+    assert.equal((await workspaceRowCount(page, '主工作区'))?.text, '1/1', `${context}: matched running top-level row gives 1/1`);
+    assert.equal((await headerCount(page, '切换项目 核心项目', 'project-count'))?.text, '1/1');
+    assert.equal((await headerCount(page, '主机 公司-pc', 'host-count'))?.text, '1/1');
+    await assertNoHiddenRendered('search-running');
+
+    // Clearing search restores the saved collapsed state and every count.
+    await page.getByRole('button', { name: '清空搜索', exact: true }).click();
+    await sessionRow(page, '顶层运行会话').waitFor({ state: 'detached' });
+    assert.equal(await page.getByRole('button', { name: '展开会话 主工作区', exact: true }).count(), 1, `${context}: clearing search restores collapsed state without writes`);
+    assert.equal((await workspaceRowCount(page, '主工作区'))?.text, '1/3');
+    assert.equal((await headerCount(page, '切换项目 核心项目', 'project-count'))?.text, '2/4');
+    assert.equal((await headerCount(page, '主机 公司-pc', 'host-count'))?.text, '2/4');
+    await assertNoHiddenRendered('after-search');
+
+    // Archive cascade warning still counts hidden same-host/same-workspace
+    // children from the complete unfiltered snapshot: running child + running
+    // grandchild + background running child + idle/error descendants = 4
+    // children, 3 of them running. Cross-workspace, cross-host and label-only
+    // rows are not part of this daemon cascade.
+    await page.getByRole('button', { name: '展开会话 主工作区', exact: true }).click();
+    await sessionRow(page, '顶层父会话').waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '会话操作 顶层父会话', exact: true }).click();
+    await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+    await page.getByText('归档「顶层父会话」？', { exact: true }).waitFor({ state: 'visible' });
+    assert.ok(await page.getByText('连同 4 个子会话，3 个运行中将中断', { exact: true }).isVisible(), `${context}: parent archive confirmation still counts every hidden cascaded child from the raw snapshot`);
+    assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0, `${context}: opening the confirmation sends nothing`);
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByText('归档「顶层父会话」？', { exact: true }).waitFor({ state: 'detached' });
+    assert.ok(await sessionRow(page, '顶层父会话').isVisible());
+    await assertNoHiddenRendered('after-archive-cancel');
+    assert.deepEqual(errors, [], `${context}: no page errors`);
+    await page.close();
+  }
 });
 
 test('I1: 搜索过滤真实输入与清空，排序切换真实点击（最近↔名称）', { timeout: 60000 }, async () => {
@@ -1787,33 +1929,52 @@ test('R47: R3-01 跨主机同ID会话各自独立渲染/跳转/归档，影响�
   const p2 = makeProject('p2', '主机二项目', 'h2');
   const w1 = makeWorkspace(p1, 'w-one', 'done', { title: '主机一工作区' });
   const w2 = makeWorkspace(p2, 'w-two', 'done', { title: '主机二工作区' });
-  // Official attention rows are listed; their plain-done descendants stay hidden but are still counted by archive impact.
+  // R72: the same bare ids "same" and "dup" exist as TOP-LEVEL sessions on
+  // both hosts, so both are independently listed. Their descendants are child
+  // rows: never listed/counted, yet still counted by the parent archive impact.
   const unread = { status: 'idle', requiresAttention: true, attentionReason: 'finished' };
   const h1Root = makeAgent(w1, 'same', { ...unread, title: '甲主机根会话', lastActivityAt: nowIso });
-  const h1Dup = makeAgent(w1, 'dup', { ...unread, title: '甲主机本机子会话', parentAgent: h1Root.ref, lastActivityAt: nowIso });
-  const h1Grandchild = makeAgent(w1, 'lc', { title: '甲主机孙会话', status: 'idle', parentAgent: h1Dup.ref, lastActivityAt: nowIso });
+  const h1L = makeAgent(w1, 'l', { title: '甲主机隐藏子会话', status: 'idle', parentAgent: h1Root.ref, lastActivityAt: nowIso });
+  const h1LC = makeAgent(w1, 'lc', { title: '甲主机隐藏孙会话', status: 'idle', parentAgent: h1L.ref, lastActivityAt: nowIso });
+  const h1Dup = makeAgent(w1, 'dup', { ...unread, title: '甲主机同名会话', lastActivityAt: nowIso });
+  const h1DupChild = makeAgent(w1, 'h1-dup-child', { title: '甲主机同名会话的子会话', status: 'idle', parentAgent: h1Dup.ref, lastActivityAt: nowIso });
   const h2SameRoot = makeAgent(w2, 'same', { ...unread, title: '乙主机同名根', lastActivityAt: nowIso });
   const h2SameChild = makeAgent(w2, 'uc', { title: '乙主机同名根的子会话', status: 'idle', parentAgent: h2SameRoot.ref, lastActivityAt: nowIso });
-  const h2RemoteDup = makeAgent(w2, 'dup', { title: '乙主机跨主机子会话', status: 'running', parentAgent: h1Root.ref, lastActivityAt: nowIso });
-  const h2RemoteChild = makeAgent(w2, 'rc', { title: '乙主机跨主机孙会话', status: 'idle', parentAgent: h2RemoteDup.ref, lastActivityAt: nowIso });
+  const h2Dup = makeAgent(w2, 'dup', { title: '乙主机同名运行会话', status: 'running', lastActivityAt: nowIso });
+  const h2DupChild = makeAgent(w2, 'rc', { title: '乙主机同名运行会话的子会话', status: 'idle', parentAgent: h2Dup.ref, lastActivityAt: nowIso });
+  const h2CrossChild = makeAgent(w2, 'h2-cross-child', { title: '乙主机上的跨主机子会话', status: 'running', parentAgent: h1Root.ref, lastActivityAt: nowIso });
   await seedAndMount(page, {
     data: {
       hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'online' }],
       projects: [p1, p2], workspaces: [w1, w2],
-      agents: [h1Root, h1Dup, h1Grandchild, h2SameRoot, h2SameChild, h2RemoteDup, h2RemoteChild],
+      agents: [h1Root, h1L, h1LC, h1Dup, h1DupChild, h2SameRoot, h2SameChild, h2Dup, h2DupChild, h2CrossChild],
     },
   });
+  // R72 counts only the two top-level sessions per workspace.
+  assert.equal((await workspaceRowCount(page, '主机一工作区'))?.text, '2', 'h1 workspace counts its two top-level attention sessions only (0 active, total 2)');
+  assert.equal((await workspaceRowCount(page, '主机二工作区'))?.text, '1/2', 'h2 workspace counts attention root + running dup only (1 active of 2)');
   await page.getByRole('button', { name: '展开会话 主机一工作区', exact: true }).click();
   await page.getByRole('button', { name: '展开会话 主机二工作区', exact: true }).click();
-  await sessionRow(page, '甲主机本机子会话').waitFor({ state: 'visible' });
-  await sessionRow(page, '乙主机跨主机子会话').waitFor({ state: 'visible' });
+  await sessionRow(page, '甲主机同名会话').waitFor({ state: 'visible' });
+  await sessionRow(page, '乙主机同名运行会话').waitFor({ state: 'visible' });
   assert.equal(await sessionRow(page, '甲主机根会话').count(), 1);
   assert.equal(await sessionRow(page, '乙主机同名根').count(), 1);
-  // Both bare "dup" rows coexist; the h2 cross-host row shows its h1 origin.
-  assert.ok((await sessionRow(page, '乙主机跨主机子会话').getAttribute('aria-label')).includes('来自 主机一'));
-  await sessionRow(page, '乙主机跨主机子会话').click();
+  assert.equal(await sessionOpenCount(page), 4, 'exactly the four top-level same-id sessions render across both hosts');
+  for (const childTitle of ['甲主机隐藏子会话', '甲主机隐藏孙会话', '甲主机同名会话的子会话', '乙主机同名根的子会话', '乙主机同名运行会话的子会话', '乙主机上的跨主机子会话']) {
+    assert.equal(await sessionRow(page, childTitle).count(), 0, `R72: child ${childTitle} is not rendered`);
+    assert.equal(await page.getByText(childTitle, { exact: true }).count(), 0, `R72: child title ${childTitle} is absent from the DOM`);
+  }
+  assert.equal(await page.getByText(/^来自 /).count(), 0, 'R72: no cross-host origin sub-line is shown');
+
+  // Both bare "dup" rows coexist as independent top-level rows; each jump
+  // passes the full host-qualified agent ref, never a bare id.
+  assert.ok((await sessionRow(page, '乙主机同名运行会话').getAttribute('aria-label')).includes('，运行中，'));
+  await sessionRow(page, '乙主机同名运行会话').click();
   await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.hostId === 'h2' && ref.id === 'dup'));
-  assert.deepEqual(await page.evaluate(() => window.fixture.openedAgents.at(-1)), h2RemoteDup.ref, 'row jump passes the full h2 agent ref, not bare dup');
+  assert.deepEqual(await page.evaluate(() => window.fixture.openedAgents.at(-1)), h2Dup.ref, 'row jump passes the full h2 agent ref, not bare dup');
+  await sessionRow(page, '甲主机同名会话').click();
+  await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.hostId === 'h1' && ref.id === 'dup'));
+  assert.deepEqual(await page.evaluate(() => window.fixture.openedAgents.at(-1)), h1Dup.ref, 'row jump passes the full h1 agent ref for the other same-id row');
 
   const openArchiveDialog = async (title) => {
     await page.getByRole('button', { name: `会话操作 ${title}`, exact: true }).click();
@@ -1825,10 +1986,10 @@ test('R47: R3-01 跨主机同ID会话各自独立渲染/跳转/归档，影响�
     await page.getByText(`归档「${title}」？`, { exact: true }).waitFor({ state: 'detached' });
   };
 
-  // h1 root id "same": local h1 L→LC (2 archived) + one entire h2 branch
-  // Rrem→RC (2 cross-host). h2 unrelated root also named "same" is excluded.
+  // h1 root id "same": local h1 L→LC (2 archived, both hidden from display).
+  // h2's cross-host child of h1 root and h2's own same-id root are excluded.
   await openArchiveDialog('甲主机根会话');
-  assert.ok(await page.getByText('连同 2 个子会话', { exact: true }).isVisible(), 'host-qualified cascade still counts only h1 L and LC (2), never h2 same-id rows');
+  assert.ok(await page.getByText('连同 2 个子会话', { exact: true }).isVisible(), 'host-qualified cascade still counts only hidden h1 L and LC (2), never h2 same-id rows');
   assert.equal(/另有|跨主机|将一并归档/.test(await page.evaluate(() => document.querySelector('[data-rn-modal]').innerText)), false, 'cross-host disclosure removed from compact copy');
   await shot(page, 'r47-r5-cross-host-id-root.png');
   await cancelDialog('甲主机根会话');
@@ -1838,10 +1999,11 @@ test('R47: R3-01 跨主机同ID会话各自独立渲染/跳转/归档，影响�
   assert.ok(await page.getByText('连同 1 个子会话', { exact: true }).isVisible());
   await cancelDialog('乙主机同名根');
 
-  // h1 local child id "dup" owns only LC; h2's same-id Rrem/RC branch is not
-  // its child. Confirming removes exactly the h1 ref and leaves h2 visible.
-  await openArchiveDialog('甲主机本机子会话');
-  assert.ok(await page.getByText('连同 1 个子会话', { exact: true }).isVisible(), 'h1 dup archives only its one local child LC');
+  // h1 top-level dup owns only its hidden local child; h2's same-id top-level
+  // running dup and its child are not descendants. Confirming removes exactly
+  // the h1 row/ref and leaves h2's same-id top-level row visible.
+  await openArchiveDialog('甲主机同名会话');
+  assert.ok(await page.getByText('连同 1 个子会话', { exact: true }).isVisible(), 'h1 dup archive warning counts only its one hidden local child');
   assert.equal(/另有|跨主机|将一并归档/.test(await page.evaluate(() => document.querySelector('[data-rn-modal]').innerText)), false, 'no foreign branch belongs to h1 dup');
   await shot(page, 'r47-r5-cross-host-id-dup.png');
   await page.getByRole('button', { name: '归档', exact: true }).click();
@@ -1849,10 +2011,11 @@ test('R47: R3-01 跨主机同ID会话各自独立渲染/跳转/归档，影响�
   assert.deepEqual(await page.evaluate(() => window.fixture.agentArchiveCalls[0]), {
     key: h1Dup.ref.key, id: 'dup', hostId: 'h1',
   });
-  await sessionRow(page, '甲主机本机子会话').waitFor({ state: 'detached' });
-  await sessionRow(page, '乙主机跨主机子会话').waitFor({ state: 'visible' });
-  assert.equal(await sessionRow(page, '乙主机跨主机子会话').count(), 1, 'archiving h1 dup never removes h2 same-id row');
-  assert.ok((await sessionRow(page, '乙主机跨主机子会话').getAttribute('aria-label')).includes('，运行中，'));
+  await sessionRow(page, '甲主机同名会话').waitFor({ state: 'detached' });
+  assert.equal(await sessionRow(page, '甲主机同名会话的子会话').count(), 0, 'the hidden child of the archived h1 row stays unlisted');
+  assert.equal(await sessionRow(page, '乙主机同名运行会话').count(), 1, 'archiving h1 dup never removes h2 same-id top-level row');
+  assert.ok((await sessionRow(page, '乙主机同名运行会话').getAttribute('aria-label')).includes('，运行中，'));
+  assert.equal(await sessionOpenCount(page), 3, 'after archiving h1 dup only the three remaining top-level rows render');
   assert.deepEqual(errors, []);
   await page.close();
 });
@@ -3222,6 +3385,7 @@ function r9AlignFixture() {
   const remote = makeWorkspace(p2, 'w-r9-remote', 'running', { title: '远端工作区', branch: 'main', lastPromptAt: iso(4) });
   const pinTop = makeAgent(pinned, 'a-r9-pin', { title: '置顶顶层会话', status: 'running', lastActivityAt: iso(1) });
   const parent = makeAgent(host, 'a-r9-parent', { title: '对齐父会话', status: 'running', lastActivityAt: iso(2) });
+  const siblingError = makeAgent(host, 'a-r9-sibling-error', { title: '同级出错顶层会话', status: 'error', requiresAttention: true, attentionReason: 'error', lastActivityAt: iso(2.5) });
   const child = makeAgent(host, 'a-r9-child', { title: '二级子会话', status: 'error', requiresAttention: true, attentionReason: 'error', parentAgent: parent.ref, lastActivityAt: iso(3) });
   const grand = makeAgent(host, 'a-r9-grand', {
     title: '三级孙会话', status: 'idle', requiresAttention: true, attentionReason: 'permission', parentAgent: child.ref, lastActivityAt: iso(4),
@@ -3232,14 +3396,16 @@ function r9AlignFixture() {
   const unreadAgents = Array.from({ length: 6 }, (_, index) => makeAgent(unread, `a-r9-unread-${index + 1}`, {
     title: `完成待看 ${'一二三四五六'[index]}`, status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(6 + index),
   }));
+  const remoteTop = makeAgent(remote, 'a-r9-remote-top', { title: '远端顶层会话', status: 'running', lastActivityAt: iso(1) });
   const cross = makeAgent(remote, 'a-r9-cross', { title: '跨主机子会话', status: 'running', parentAgent: parent.ref, lastActivityAt: iso(1) });
+  const crossGrand = makeAgent(remote, 'a-r9-cross-grand', { title: '跨主机孙会话', status: 'running', parentAgent: cross.ref, lastActivityAt: iso(1.5) });
   return {
     pinned, host, unread, remote,
     data: {
       hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'online' }],
       projects: [p1, p2],
       workspaces: [pinned, host, unread, remote],
-      agents: [pinTop, parent, child, grand, great, ...unreadAgents, cross],
+      agents: [pinTop, parent, siblingError, child, grand, great, ...unreadAgents, remoteTop, cross, crossGrand],
     },
   };
 }
@@ -3312,18 +3478,21 @@ const readR9Alignment = (page) => page.evaluate(() => {
 function assertR9Alignment(report, context, expectedTitleColor = 'rgb(9, 9, 11)') {
   assert.ok(report.workspaces.length >= 4, `${context}: every expanded workspace list is measured (${report.workspaces.length})`);
   const canonicalBoundaries = [];
-  let chain = null;
-  let origin = null;
   let showMore = null;
+  let hostChecked = false;
+  let remoteChecked = false;
   for (const ws of report.workspaces) {
     assert.ok(ws.meta, `${context} ${ws.title}: second-line text exists to align against`);
     assert.ok(ws.rows.length >= 1, `${context} ${ws.title}: expanded list has at least one listed row`);
     const minPad = Math.min(...ws.rows.map((row) => row.paddingLeft));
-    const tops = ws.rows.filter((row) => Math.abs(row.paddingLeft - minPad) <= 0.01);
-    for (const row of tops) {
+    for (const row of ws.rows) {
+      // R72: every displayed row is a top-level workspace session. No row may
+      // carry a deeper indent step and no row may render a 来自 host sub-line.
+      assert.ok(Math.abs(row.paddingLeft - minPad) <= 0.01, `${context} ${ws.title}: ${row.title} must stay at the single top-level padding (${row.paddingLeft} vs ${minPad})`);
+      assert.equal(row.originBox, null, `${context} ${ws.title}: ${row.title} renders no cross-host origin sub-line`);
       const dx = Math.abs(row.glyph.centerX - ws.glyph.centerX);
-      assert.ok(dx <= 1, `${context} ${ws.title}: top-level ${row.title} status icon center x differs from workspace status icon by ${dx}px (<=1px)`);
-      assert.ok(Math.abs(row.glyph.left - ws.glyph.left) <= 0.5, `${context} ${ws.title}: top-level ${row.title} glyph starts at the workspace glyph slot (${row.glyph.left} vs ${ws.glyph.left})`);
+      assert.ok(dx <= 1, `${context} ${ws.title}: ${row.title} status icon center x differs from workspace status icon by ${dx}px (<=1px)`);
+      assert.ok(Math.abs(row.glyph.left - ws.glyph.left) <= 0.5, `${context} ${ws.title}: ${row.title} glyph starts at the workspace glyph slot (${row.glyph.left} vs ${ws.glyph.left})`);
       assert.ok(Math.abs(row.titleBox.left - ws.meta.left) <= 0.5, `${context} ${ws.title}: ${row.title} title left ${row.titleBox.left} aligns with workspace second-line text left ${ws.meta.left}`);
       assert.ok(Math.abs(row.glyph.centerX - row.titleBox.left) > 1, `${context}: the status icon sits in the glyph column left of the title, never skipped into the arrow column`);
     }
@@ -3338,42 +3507,36 @@ function assertR9Alignment(report, context, expectedTitleColor = 'rgb(9, 9, 11)'
     if (ws.title === '主机工作区') {
       const byTitle = Object.fromEntries(ws.rows.map((row) => [row.title, row]));
       const parent = byTitle['对齐父会话'];
-      const child = byTitle['二级子会话'];
-      const grand = byTitle['三级孙会话'];
-      const great = byTitle['四级曾孙会话'];
-      assert.ok(parent && child && grand && great, `${context}: four-level chain fully listed`);
-      const step = child.paddingLeft - parent.paddingLeft;
-      assert.ok(step > 0, `${context}: each child level indents one positive step (${step})`);
-      assert.ok(Math.abs((grand.paddingLeft - child.paddingLeft) - step) <= 0.01, `${context}: second child level reuses the same step`);
-      assert.ok(Math.abs(great.paddingLeft - grand.paddingLeft) <= 0.01, `${context}: depth beyond two keeps the existing visual cap at depth two`);
-      assert.ok(Math.abs((child.titleBox.left - parent.titleBox.left) - step) <= 0.5, `${context}: child title shifts by the same step`);
-      assert.ok(Math.abs((grand.titleBox.left - child.titleBox.left) - step) <= 0.5, `${context}: grandchild title shifts by the same step`);
-      assert.ok(Math.abs(great.titleBox.left - grand.titleBox.left) <= 0.5, `${context}: great-grandchild title stays at the capped depth`);
-      chain = { step, parentLeft: parent.titleBox.left };
+      const sibling = byTitle['同级出错顶层会话'];
+      assert.ok(parent && sibling, `${context}: both top-level host sessions are listed`);
+      assert.deepEqual(ws.rows.map((row) => row.title).sort(), ['同级出错顶层会话', '对齐父会话'].sort(), `${context}: host workspace lists only the two top-level sessions; child, grandchild and great-grandchild are absent`);
+      for (const hidden of ['二级子会话', '三级孙会话', '四级曾孙会话']) {
+        assert.equal(byTitle[hidden], undefined, `${context}: ${hidden} is never indented or listed under its parent after R72`);
+      }
+      assert.equal(parent.paddingLeft, sibling.paddingLeft, `${context}: top-level sessions share one padding regardless of official bucket`);
+      hostChecked = true;
     }
     if (ws.title === '未读工作区') {
       assert.equal(ws.rows.length, 5, `${context}: six completed-unread rows show five by default with 显示更多`);
       assert.ok(ws.showMore && ws.showMoreTextLeft !== null, `${context}: 显示更多 renders only because completed-unread roots exceed five`);
       assert.ok(ws.rows.every((row) => row.aria.includes('，有新结果，')), `${context}: listed rows are completed-unread`);
-      showMore = { textLeft: ws.showMoreTextLeft, titleLeft: tops[0].titleBox.left };
+      showMore = { textLeft: ws.showMoreTextLeft, titleLeft: ws.rows[0].titleBox.left };
     }
     if (ws.title === '远端工作区') {
-      const row = ws.rows.find((entry) => entry.title === '跨主机子会话');
-      assert.ok(row?.originBox, `${context}: cross-host child renders its 来自 host sub-line`);
-      assert.ok(Math.abs(row.originBox.left - row.titleBox.left) <= 0.5, `${context}: 来自 sub-line left ${row.originBox.left} follows the session title boundary ${row.titleBox.left}`);
-      origin = { originLeft: row.originBox.left, titleLeft: row.titleBox.left };
+      assert.deepEqual(ws.rows.map((row) => row.title), ['远端顶层会话'], `${context}: remote workspace lists its own top-level session only; cross-host child and grandchild are excluded with no 来自 origin line`);
+      remoteChecked = true;
     }
   }
   const boundary = canonicalBoundaries[0];
   for (const left of canonicalBoundaries) assert.ok(Math.abs(left - boundary) <= 0.5, `${context}: every workspace row uses the same canonical top-level text offset inside its section wrapper (${left} vs ${boundary})`);
   assert.ok(showMore, `${context}: unread workspace show-more was measured`);
   assert.ok(Math.abs(showMore.textLeft - showMore.titleLeft) <= 0.5, `${context}: 显示更多 text left ${showMore.textLeft} follows the top-level session title boundary ${showMore.titleLeft}`);
-  assert.ok(origin, `${context}: cross-host origin line was measured`);
-  assert.ok(chain, `${context}: nested chain was measured`);
-  return { boundary, chain };
+  assert.ok(hostChecked, `${context}: host workspace top-level-only rows were checked`);
+  assert.ok(remoteChecked, `${context}: remote workspace top-level-only rows were checked`);
+  return { boundary };
 }
 
-test('R47: R160追加一 顶层会话图标与工作区图标同列、标题对齐第二行、层级字重/缩进与显示更多/空状态/来自副行同边界（1280/300/390+放大字号）', { timeout: 300000 }, async () => {
+test('R47: R160追加一 + R72 顶层会话图标与工作区图标同列、标题对齐第二行、字重与显示更多/空状态同边界；子会话不列出、不缩进、无来源副行（1280/300/390+放大字号）', { timeout: 300000 }, async () => {
   const fixture = r9AlignFixture();
   const expanded = [fixture.pinned.ref.key, fixture.host.ref.key, fixture.unread.ref.key, fixture.remote.ref.key];
   const autoReports = new Map();
@@ -3411,7 +3574,6 @@ test('R47: R160追加一 顶层会话图标与工作区图标同列、标题对�
       const metrics = assertR9Alignment(report, context, 'rgb(249, 250, 251)');
       const lightMetrics = autoReports.get(`${width}/${viewMode}/auto`);
       assert.ok(Math.abs(metrics.boundary - lightMetrics.boundary) <= 0.5, `${context}: dark theme keeps the same canonical session text boundary`);
-      assert.ok(Math.abs(metrics.chain.step - lightMetrics.chain.step) <= 0.01, `${context}: dark theme keeps the same shared indent step`);
       await shot(page, `r9-align-${width}-${viewMode}-auto-dark.png`);
       assert.deepEqual(errors, [], `${context}: no page errors`);
       await page.close();
@@ -3427,7 +3589,6 @@ test('R47: R160追加一 顶层会话图标与工作区图标同列、标题对�
   const largeMetrics = assertR9Alignment(largeReport, '390/host/large');
   const auto390 = autoReports.get('390/host/auto');
   assert.ok(largeMetrics.boundary > auto390.boundary + 1, `large tier moves the canonical text boundary right with the scaled glyph (${largeMetrics.boundary} > ${auto390.boundary})`);
-  assert.ok(largeMetrics.chain.step > auto390.chain.step, `large tier grows the shared indent step (${largeMetrics.chain.step} > ${auto390.chain.step})`);
   const largeFont = largeReport.workspaces.find((ws) => ws.title === '主机工作区').rows[0].titleFontSize;
   assert.ok(autoTitleFont390 > 0 && largeFont > autoTitleFont390, `large tier grows the title font (${largeFont} > ${autoTitleFont390})`);
   await shot(large.page, 'r9-align-390-host-large.png');
@@ -3736,7 +3897,7 @@ test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移
   await page.close();
 });
 
-test('R67 session rename: “…” adds 重命名 after 复制会话 ID with matching Pencil/spacing, compact dialog prefill/edit/blank/same/Enter/Esc/duplicate-submit protection/error retention/host-pushed success, local child + cross-host independent records, 1280/390 light/dark no overflow (keyboard viewport simulated on390)', { timeout: 240000 }, async () => {
+test('R67 session rename: “…” adds 重命名 after 复制会话 ID with matching Pencil/spacing, compact dialog prefill/edit/blank/same/Enter/Esc/duplicate-submit protection/error retention/host-pushed success, local second session + cross-host independent records, 1280/390 light/dark no overflow (keyboard viewport simulated on390)', { timeout: 240000 }, async () => {
   const ID = '123e4567-e89b-42d3-a456-426614174000';
   const CHILD = '123e4567-e89b-42d3-a456-426614174001';
   const REMOTE = '123e4567-e89b-42d3-a456-426614174002';
@@ -3753,18 +3914,20 @@ test('R67 session rename: “…” adds 重命名 after 复制会话 ID with ma
     const remoteProject = makeProject('p-r67-remote', '远端项目', 'h2');
     const remoteWs = makeWorkspace(remoteProject, 'w-r67-remote', 'done', { title: '远端工作区', lastPromptAt: now });
     const root = makeAgent(localWs, ID, { title: '本机原始标题', status: 'running', lastActivityAt: now });
-    const child = makeAgent(localWs, CHILD, { title: '子会话原标题', status: 'idle', requiresAttention: true, attentionReason: 'finished', parentAgent: root.ref, lastActivityAt: now });
+    // R72: child rows are never listed, so the second local target is a
+    // top-level session in the same pinned workspace (distinct UUID from root).
+    const secondLocal = makeAgent(localWs, CHILD, { title: '本机第二会话原标题', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: now });
     const remoteSameId = makeAgent(remoteWs, REMOTE, { title: '跨主机同名会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: now });
     const { page, errors } = await openPage({ width: entry.width, height: entry.height });
     await applyTheme(page, entry.theme);
     if (entry.width !== 1280) await setFrameWidth(page, entry.width);
-    await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [localWs.ref.key, remoteWs.ref.key] }), data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }, { serverId: 'h2', label: '家-pc', status: 'online' }], projects: [project, remoteProject], workspaces: [localWs, remoteWs], agents: [root, child, remoteSameId] } });
-    await sessionRow(page, '子会话原标题').waitFor({ state: 'visible' });
+    await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [localWs.ref.key, remoteWs.ref.key] }), data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }, { serverId: 'h2', label: '家-pc', status: 'online' }], projects: [project, remoteProject], workspaces: [localWs, remoteWs], agents: [root, secondLocal, remoteSameId] } });
+    await sessionRow(page, '本机第二会话原标题').waitFor({ state: 'visible' });
     // Workspace rename visual reference (Pencil + item spacing/glyph).
     await page.getByRole('button', { name: '工作区操作 本机工作区', exact: true }).first().click();
     const wsRenameStyle = await page.getByRole('menuitem', { name: '重命名', exact: true }).evaluate((node) => { const s = getComputedStyle(node); return { gap: s.gap, minHeight: s.minHeight, paddingLeft: s.paddingLeft, paddingTop: s.paddingTop, icon: node.firstElementChild?.outerHTML ?? '' }; });
     await page.getByRole('button', { name: '关闭菜单', exact: true }).click();
-    const trigger = page.getByRole('button', { name: '会话操作 子会话原标题', exact: true }).first();
+    const trigger = page.getByRole('button', { name: '会话操作 本机第二会话原标题', exact: true }).first();
     const triggerBefore = await trigger.boundingBox();
     await trigger.click();
     await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'visible' });
@@ -3779,7 +3942,7 @@ test('R67 session rename: “…” adds 重命名 after 复制会话 ID with ma
     await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
     const input = page.getByRole('textbox', { name: '重命名会话', exact: true });
     await input.waitFor({ state: 'visible' });
-    assert.equal(await input.inputValue(), '子会话原标题', `${label}: prefilled current title`);
+    assert.equal(await input.inputValue(), '本机第二会话原标题', `${label}: prefilled current title`);
     const save = () => page.getByRole('button', { name: /^(?:保存|保存中…)$/, exact: true });
     // Blank/whitespace: disabled, Enter sends nothing.
     await input.fill('   ');
@@ -3789,7 +3952,7 @@ test('R67 session rename: “…” adds 重命名 after 复制会话 ID with ma
     await input.press('Enter');
     assert.equal((await page.evaluate(() => window.fixture.renameCalls.length)), 0);
     // Unchanged + Save closes directly without request.
-    await input.fill('子会话原标题');
+    await input.fill('本机第二会话原标题');
     await save().click();
     await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => window.fixture.renameCalls.length), 0, `${label}: unchanged title closes without request`);
@@ -3799,14 +3962,14 @@ test('R67 session rename: “…” adds 重命名 after 复制会话 ID with ma
     await input.waitFor({ state: 'visible' });
     const quoteBoundaryMessage = 'Windows 端官方命令行暂不支持英文双引号，请改用中文引号或去掉后重试。';
     await page.evaluate((message) => { window.fixture.renameImpl = async () => ({ ok: false, code: 'windows_cmd_quote', message }); }, quoteBoundaryMessage);
-    await input.fill('  保留的"子"会话新名  ');
+    await input.fill('  保留的"二"会话新名  ');
     await save().click();
     const errorNode = page.getByTestId('rename-error');
     await errorNode.waitFor({ state: 'visible' });
     const shownBoundary = (await errorNode.textContent()).trim();
     assert.ok(shownBoundary === quoteBoundaryMessage || shownBoundary === `操作失败：${quoteBoundaryMessage}`, `${label}: readable sanitized Windows quote boundary shown inline through shared funnel (${shownBoundary})`);
-    assert.equal(await input.inputValue(), '  保留的"子"会话新名  ', `${label}: explicit .cmd quote rejection keeps exact draft incl. quotes for editing`);
-    assert.deepEqual(await page.evaluate(() => window.fixture.renameCalls.at(-1)), { agentId: CHILD, title: '保留的"子"会话新名' }, `${label}: failed call sent trimmed draft once to the child id`);
+    assert.equal(await input.inputValue(), '  保留的"二"会话新名  ', `${label}: explicit .cmd quote rejection keeps exact draft incl. quotes for editing`);
+    assert.deepEqual(await page.evaluate(() => window.fixture.renameCalls.at(-1)), { agentId: CHILD, title: '保留的"二"会话新名' }, `${label}: failed call sent trimmed draft once to the local second session id`);
     // Escape closes without request.
     await input.press('Escape');
     await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
@@ -3814,7 +3977,7 @@ test('R67 session rename: “…” adds 重命名 after 复制会话 ID with ma
     await trigger.click();
     await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
     await input.waitFor({ state: 'visible' });
-    await input.fill('  子会话新标题  ');
+    await input.fill('  本机第二会话新标题  ');
     if (entry.width === 390) {
       // Browser-simulated software keyboard reduces visual viewport height while input is focused.
       await page.setViewportSize({ width: 390, height: 520 }); await page.waitForTimeout(150);
@@ -3834,13 +3997,13 @@ test('R67 session rename: “…” adds 重命名 after 复制会话 ID with ma
     assert.equal(await page.locator('input[aria-label="重命名会话"]').count(), 1, `${label}: dialog stays open while pending`);
     await shot(page, entry.dialogShot);
     assert.deepEqual(errors, [], `${label}: no page errors during dialog`);
-    // Only now host pushes its real updated record for local child.
+    // Only now host pushes its real updated record for the local second session.
     await page.evaluate(() => { const p = window.__r67Pending; const next = window.fixture.agents.map((a) => a.hostId === 'h1' && a.id === p.input.agentId ? { ...a, title: p.input.title } : a); window.fixture.seed({ agents: next }); p.resolve({ ok: true, code: 'renamed', message: '会话名称已更新。' }); });
     await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
-    await sessionRow(page, '子会话新标题').waitFor({ state: 'visible' });
-    assert.equal(await sessionRow(page, '子会话新标题').getAttribute('aria-label').then((x) => x.includes('有新结果')), true, `${label}: host-pushed title replaces row text and keeps official status`);
-    assert.equal(await page.getByRole('button', { name: '会话操作 子会话新标题', exact: true }).count(), 2, `${label}: pinned + project copies share one host-pushed title`);
-    assert.ok((await page.getByText('子会话新标题', { exact: true }).count()) >= 2, `${label}: pinned and ordinary rows both refreshed by host push`);
+    await sessionRow(page, '本机第二会话新标题').waitFor({ state: 'visible' });
+    assert.equal(await sessionRow(page, '本机第二会话新标题').getAttribute('aria-label').then((x) => x.includes('有新结果')), true, `${label}: host-pushed title replaces row text and keeps official status`);
+    assert.equal(await page.getByRole('button', { name: '会话操作 本机第二会话新标题', exact: true }).count(), 2, `${label}: pinned + project copies share one host-pushed title`);
+    assert.ok((await page.getByText('本机第二会话新标题', { exact: true }).count()) >= 2, `${label}: pinned and ordinary rows both refreshed by host push`);
     // Cross-host identical ID: explicit menu on h2 row sends that id/title; only h2 record changes, h1 root untouched.
     await page.evaluate(() => { window.fixture.registerRenameExecutor('h2'); });
     if (await page.getByRole('button', { name: '会话操作 跨主机同名会话', exact: true }).count() === 0) {

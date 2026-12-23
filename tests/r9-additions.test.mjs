@@ -149,26 +149,30 @@ test("session-listing: addendum 4 lists only non-done official buckets; official
   assert.equal(quiet.unlistedIdle, 4);
 });
 
-test("session-listing: addendum 2/4 hides done children, promotes needed children of done parents, has no parent-child waiting derivation, and keeps every archive child counted", () => {
+test("session-listing: addendum 2/4 + R72 drops every child from lists and counts (no promotion or nesting), keeps the official parent bucket, and keeps every archive child counted", () => {
   const doneParent = makeRow("done-parent", { status: "idle", lastActivityAt: at(50) });
   const runningChild = makeRow("running-child", { status: "running", parentAgent: doneParent.ref, lastActivityAt: at(1) });
   const promoted = buildSessionIndex([doneParent, runningChild], NO_BG).views.get(W1);
-  assert.deepEqual(ids(promoted.listedTree.roots), ["running-child"], "done parent is not listed; running child is promoted to depth 0");
-  assert.equal(promoted.listedTree.roots[0].depth, 0);
+  assert.deepEqual(promoted.visibleRows.map((row) => row.id), ["done-parent"], "only the top-level done parent belongs to the workspace view");
+  assert.deepEqual(ids(promoted.listedTree.roots), [], "done parent is not listed; the running child is never promoted into the default list");
+  assert.deepEqual(ids(promoted.withIdleTree.roots), ["done-parent"], "查看全部 lists the done parent only, with no child rows");
+  assert.equal(promoted.withIdleTree.roots[0].depth, 0);
+  assert.equal(promoted.withIdleTree.roots[0].children.length, 0);
   assert.equal(sessionStateBucket(doneParent), "done", "a stopped parent with a running child is NOT synthesized as waiting");
-  assert.equal(sessionStateBucket(promoted.listedTree.roots[0].row), "running");
-  assert.deepEqual(promoted.summaryAll, { total: 2, running: 1, active: 1, leadKind: "running", idle: 1 });
+  assert.equal(sessionStateBucket(runningChild), "running", "the raw child row keeps its own official bucket even though it is never shown");
+  assert.deepEqual(promoted.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 }, "the running child adds neither active nor total to the workspace");
   assert.equal(promoted.unlistedIdle, 1);
 
-  // Official waiting comes only from complete waitingOn>0: then the parent itself is waiting and listed.
+  // Official waiting comes only from complete waitingOn>0: then the parent itself is waiting and listed, still without children.
   const waitingParent = makeRow("waiting-parent", { status: "idle", lastActivityAt: at(49) });
   const nestedChild = makeRow("nested-child", { status: "running", parentAgent: waitingParent.ref, lastActivityAt: at(2) });
   const waitingFull = new Map([[agentStateKey("h1", "waiting-parent"), fullSnapshot(waitingParent, { status: "idle", waitingOn: 1 })]]);
   const family = buildSessionIndex([waitingParent, nestedChild], { ...NO_BG, fullAgentStates: waitingFull }).views.get(W1);
   assert.deepEqual(ids(family.listedTree.roots), ["waiting-parent"]);
   assert.equal(sessionStateBucket(family.listedTree.roots[0].row), "waiting");
-  assert.deepEqual(ids(family.listedTree.roots[0].children), ["nested-child"]);
-  assert.deepEqual(family.summaryAll, { total: 2, running: 1, active: 2, leadKind: "running", idle: 0 });
+  assert.deepEqual(family.visibleRows.map((row) => row.id), ["waiting-parent"]);
+  assert.deepEqual(family.listedTree.roots[0].children, [], "a running child never nests under a waiting parent in the display tree");
+  assert.deepEqual(family.summaryAll, { total: 1, running: 0, active: 1, leadKind: "waiting", idle: 0 });
 
   const pendingParent = makeRow("pending-parent", { status: "idle", lastActivityAt: at(48) });
   const hiddenDoneKid = makeRow("hidden-done-kid", { status: "closed", parentAgent: pendingParent.ref, lastActivityAt: at(3) });
@@ -177,29 +181,33 @@ test("session-listing: addendum 2/4 hides done children, promotes needed childre
   assert.deepEqual(ids(pendingView.listedTree.roots), ["pending-parent"]);
   assert.equal(sessionStateBucket(pendingView.listedTree.roots[0].row), "needs_input");
   assert.equal(pendingView.listedTree.roots[0].children.length, 0);
-  assert.equal(pendingView.unlistedIdle, 1);
+  assert.deepEqual(pendingView.summaryAll, { total: 1, running: 0, active: 1, leadKind: "needs_input", idle: 0 }, "a done child is not counted in total/idle either");
+  assert.equal(pendingView.unlistedIdle, 0);
 
-  // Done parent + unread child: only child promoted, no idle parent row. Read error child is done and also stays hidden.
+  // Done parent + unread child + read-error child: only the top-level done parent belongs to the workspace; no child is promoted or counted.
   const unreadChild = makeRow("unread-child", { status: "idle", requiresAttention: true, attentionReason: "finished", parentAgent: doneParent.ref, lastActivityAt: at(4) });
   const readErrorKid = makeRow("read-error-kid", { status: "error", requiresAttention: false, attentionReason: "error", parentAgent: doneParent.ref, lastActivityAt: at(5) });
   const promotedKids = buildSessionIndex([doneParent, unreadChild, readErrorKid], NO_BG).views.get(W1);
-  assert.deepEqual(ids(promotedKids.listedTree.roots), ["unread-child"]);
-  assert.equal(promotedKids.listedTree.roots[0].children.length, 0);
-  assert.deepEqual(promotedKids.summaryAll, { total: 3, running: 0, active: 0, leadKind: null, idle: 2 });
-  assert.equal(promotedKids.unlistedIdle, 2);
+  assert.deepEqual(promotedKids.visibleRows.map((row) => row.id), ["done-parent"]);
+  assert.deepEqual(ids(promotedKids.listedTree.roots), [], "an unread child is not promoted into the default list");
+  assert.deepEqual(ids(promotedKids.withIdleTree.roots), ["done-parent"]);
+  assert.deepEqual(promotedKids.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 });
+  assert.equal(promotedKids.unlistedIdle, 1);
 
-  // Listed parent: only listable children are rendered, but archive impact/confirmation count every complete-snapshot child.
+  // Listed parent: children are absent from the display and every counter, but archive impact/confirmation count every complete-snapshot child.
   const failedParent = makeRow("failed-parent", { status: "error", requiresAttention: true, attentionReason: "error", lastActivityAt: at(47) });
   const hiddenIdleKid = makeRow("hidden-idle-kid", { status: "idle", parentAgent: failedParent.ref, lastActivityAt: at(6) });
   const runningKid = makeRow("running-kid", { status: "running", parentAgent: failedParent.ref, lastActivityAt: at(7) });
   const unreadKid = makeRow("unread-kid", { status: "idle", requiresAttention: true, attentionReason: "finished", parentAgent: failedParent.ref, lastActivityAt: at(8) });
   const errorFamily = [failedParent, hiddenIdleKid, runningKid, unreadKid];
   const view = buildSessionIndex(errorFamily, NO_BG).views.get(W1);
+  assert.deepEqual(view.visibleRows.map((row) => row.id), ["failed-parent"]);
   assert.deepEqual(ids(view.listedTree.roots), ["failed-parent"]);
-  assert.deepEqual(ids(view.listedTree.roots[0].children), ["running-kid", "unread-kid"]);
-  assert.deepEqual(view.summaryAll, { total: 4, running: 1, active: 2, leadKind: "failed", idle: 1 });
-  assert.equal(view.unlistedIdle, 1);
-  assert.deepEqual(computeSessionArchiveImpact(errorFamily, failedParent), { children: 3, running: 1 });
+  assert.deepEqual(ids(view.listedTree.roots[0].children), [], "running and unread children are not nested under the failed parent");
+  assert.deepEqual(view.withIdleTree.roots.map((node) => node.row.id), ["failed-parent"]);
+  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 1, leadKind: "failed", idle: 0 }, "only the failed top-level parent counts");
+  assert.equal(view.unlistedIdle, 0);
+  assert.deepEqual(computeSessionArchiveImpact(errorFamily, failedParent), { children: 3, running: 1 }, "archive prediction still consumes the full unfiltered rows");
   assert.equal(sessionArchiveSummary(failedParent, computeSessionArchiveImpact(errorFamily, failedParent)), "连同 3 个子会话，1 个运行中将中断");
   assert.equal(sessionArchiveSummary({ status: "idle" }, { children: 3, running: 1 }), "连同 3 个子会话，1 个运行中将中断");
 });
