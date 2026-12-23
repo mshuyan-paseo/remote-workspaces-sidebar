@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.12.0（2026-12-23）
 
 ### 派单 160 / R47 v0.12.0：官方会话状态、左移对齐、只列非空闲与分组会话计数
 
