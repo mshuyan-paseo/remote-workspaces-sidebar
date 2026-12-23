@@ -20,8 +20,15 @@ import {
   agentStateKey,
   deriveOfficialAgentBucket,
   deriveReducedSessionBucket,
+  hasPendingUserChoices,
   type OfficialAgentSnapshot,
   type OfficialAgentStateBucket,
+} from "./official-agent-state.ts";
+export {
+  SESSION_WORKBENCH_CHOICES_METADATA_KEY,
+  earliestPendingUserChoicesExpiresAt,
+  hasPendingUserChoices,
+  pendingUserChoicesStatus,
 } from "./official-agent-state.ts";
 
 export const UNTITLED_SESSION_LABEL = "未命名会话";
@@ -305,6 +312,7 @@ export function decorateSessionStates(
   rows: readonly SessionRowSnapshot[],
   fullStates?: SessionStateMap | null,
   liveHostIds?: ReadonlySet<string> | null,
+  nowMs: number = Date.now(),
 ): readonly SessionRowSnapshot[] {
   if (rows.length === 0) return rows;
   return rows.map((row) => {
@@ -321,6 +329,12 @@ export function decorateSessionStates(
     } else {
       bucket = deriveReducedSessionBucket(row);
     }
+    // R50: pending user choices reuse the official highest orange bucket
+    // `needs_input`; no seventh state is invented. The complete snapshot is the
+    // only metadata source; archived/closed snapshots never promote (the pure
+    // predicate enforces that) and expiry is evaluated at read time so a timer
+    // notification alone restores the base official bucket computed above.
+    if (complete && hasPendingUserChoices(complete, nowMs)) bucket = "needs_input";
     const previous = decoratedRowCache.get(row);
     if (previous && previous.bucket === bucket) return previous.row;
     const decorated = Object.freeze({ ...row, stateBucket: bucket });
@@ -752,6 +766,8 @@ export interface SessionIndexOptions {
   readonly fullAgentStates?: SessionStateMap | null;
   /** r9-fix: hosts whose current complete subscription is live; absent hosts use freshness fallback. */
   readonly liveAgentHostIds?: ReadonlySet<string> | null;
+  /** R50: single evaluation instant for pending-choice expiry (defaults to Date.now()). */
+  readonly nowMs?: number;
 }
 
 export interface WorkspaceSessionsView {
@@ -817,7 +833,7 @@ export function buildSessionIndex(
   // R160 addendum 4: attach the official bucket from complete snapshots (or
   // the same official function over reduced fields) before any grouping.
   // There is deliberately no parent/child state propagation here.
-  const decoratedRows = decorateSessionStates(rows, options.fullAgentStates, options.liveAgentHostIds);
+  const decoratedRows = decorateSessionStates(rows, options.fullAgentStates, options.liveAgentHostIds, options.nowMs);
   const grouped = new Map<string, SessionRowSnapshot[]>();
   for (const row of decoratedRows) {
     // R72 single source exclusion: a child/sub-session is never a workspace

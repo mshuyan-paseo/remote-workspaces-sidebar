@@ -101,6 +101,7 @@ import {
   assembleStatusSections,
   compareWorkspaceSnapshots,
   decodeProjectGroupMeta,
+  effectiveWorkspaceIndicator,
   hostEmptyProjectsLabel,
   hostStatusLabel,
   indicatorColor,
@@ -119,6 +120,7 @@ import {
   workspaceGroupKeys,
   workspaceProjectRef,
 } from "./tree-model.ts";
+import { idleTogglePresentation } from "./idle-toggle-presentation.ts";
 
 /** Minimal focus contract shared by RN-web Pressable refs and the browser host double. */
 interface FocusableHandle {
@@ -413,6 +415,15 @@ function isCoarsePointer(): boolean {
 
 function rowMinimumHeight(compact: boolean, coarse: boolean): number {
   return coarse ? TOUCH_TARGET_SIZE : compact ? 36 : 28;
+}
+
+/**
+ * R73: the compact micro-fold idle row is tighter than an ordinary row on
+ * desktop/compact layouts, while coarse pointers keep a real 44px touch target.
+ */
+function idleToggleRowMinimumHeight(compact: boolean, coarse: boolean): number {
+  if (coarse) return TOUCH_TARGET_SIZE;
+  return compact ? 28 : 24;
 }
 
 function workspaceArrowSlotWidth(compact: boolean, coarse = false): number {
@@ -789,6 +800,92 @@ function QuietTextButton({
   );
 }
 
+/**
+ * R73 (dispatch 186) — compact micro-fold idle row shown beneath an expanded
+ * workspace. Geometry is shared with the session list: the same top-level
+ * paddingLeft and the same `rowGlyphBoxSize(fs)` slot place the small muted
+ * chevron exactly on the session status-icon column, and the text begins on
+ * the session title column. Copy is only "N 个空闲" / "收起空闲"; the complete
+ * action + count lives in accessibilityLabel with accessibilityState.expanded.
+ * Visual feedback stays neutral (faint surface2 wash + foreground lift).
+ */
+function IdleToggleRow({
+  idleCount,
+  expanded,
+  onPress,
+  theme,
+  fs,
+  compact,
+  coarse,
+}: {
+  idleCount: number;
+  expanded: boolean;
+  onPress: () => void;
+  theme: PluginSidebarViewProps["theme"];
+  fs: ScaleSize;
+  compact: boolean;
+  coarse: boolean;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  const presentation = idleTogglePresentation(idleCount, expanded);
+  if (!presentation) return null;
+  const highlighted = hovered || pressed;
+  const boxSize = rowGlyphBoxSize(fs);
+  const quietColor = highlighted ? theme.colors.foreground : theme.colors.foregroundMuted;
+  return (
+    <Pressable
+      testID="workspace-show-idle-toggle"
+      accessibilityRole="button"
+      accessibilityLabel={presentation.accessibilityLabel}
+      accessibilityState={presentation.accessibilityState}
+      onPress={onPress}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPressIn={() => setPressed(true)}
+      onPressOut={() => setPressed(false)}
+      style={{
+        alignSelf: "stretch",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: WORKSPACE_ROW_GAP,
+        minHeight: idleToggleRowMinimumHeight(compact, coarse),
+        paddingLeft: sessionTopLevelPaddingLeft(fs, compact, coarse),
+        paddingRight: WORKSPACE_ROW_PADDING_RIGHT,
+        paddingVertical: 0,
+        borderRadius: 6,
+        backgroundColor: highlighted ? theme.colors.surface2 : "transparent",
+      }}
+    >
+      <View
+        testID="workspace-show-idle-glyph"
+        style={{
+          width: boxSize,
+          height: boxSize,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        <Icon name={presentation.glyph} size={fs(10)} color={quietColor} />
+      </View>
+      <Text
+        numberOfLines={1}
+        style={{
+          flexShrink: 1,
+          minWidth: 0,
+          fontSize: fs(10),
+          lineHeight: fs(14),
+          fontWeight: "400",
+          color: quietColor,
+        }}
+      >
+        {presentation.visibleLabel}
+      </Text>
+    </Pressable>
+  );
+}
+
 function SessionList({
   tree,
   idleTree,
@@ -867,10 +964,9 @@ function SessionList({
         />
       )}
       {idleAvailable && (
-        <QuietTextButton
-          testID="workspace-show-idle-toggle"
-          label={showingIdle ? "收起空闲" : `查看全部 (${idleCount} 个空闲)`}
-          accessibilityState={{ expanded: showingIdle }}
+        <IdleToggleRow
+          idleCount={idleCount}
+          expanded={showingIdle}
           onPress={() => setIdleState({ scope: idleScopeKey, expanded: !showingIdle })}
           theme={theme}
           fs={fs}
@@ -1019,12 +1115,6 @@ const WorkspaceRow = memo(function WorkspaceRow({
   if (!workspace) return null;
 
   const title = workspace.title;
-  // R160 addendum 4: workspace glyph/tint/grouping use only the host-native indicator.
-  const visual = indicatorVisual(workspace.indicator, theme.colors);
-  const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
-    indicator: workspace.indicator,
-    indicatorLabel: workspace.indicatorLabel,
-  });
   const diffText =
     workspace.diffStat && (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
       ? `+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`
@@ -1049,6 +1139,19 @@ const WorkspaceRow = memo(function WorkspaceRow({
     searching,
     workspaceOwnMatch,
   );
+  // R50: one effective indicator root rule. A workspace whose displayed
+  // top-level sessions lead with official needs_input (pending user choices
+  // included) shows the orange needs_input glyph/tint/text even while folded,
+  // regardless of the host-native indicator. Other leads keep the native look.
+  const nativeIndicator = workspace.indicator;
+  const effectiveIndicator = effectiveWorkspaceIndicator(nativeIndicator, sessionSummary);
+  const visual = indicatorVisual(effectiveIndicator, theme.colors);
+  const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
+    indicator: effectiveIndicator,
+    // A host custom label belongs to the host-native indicator; when the
+    // sidebar promotes the row to needs_input its status wording must follow.
+    indicatorLabel: effectiveIndicator === nativeIndicator ? workspace.indicatorLabel : null,
+  });
   // r9-ui-fix: any session (including an all-idle workspace) earns an arrow so its
   // expanded idle toggle is reachable; only a zero-session workspace has none.
   const hasSessionsForArrow = Boolean(sessionSummary && sessionSummary.total > 0);
@@ -1132,7 +1235,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
           minHeight: rowMinimumHeight(compact, coarse),
         }}
       >
-        <StatusGlyph indicator={workspace.indicator} theme={theme} size="row" />
+        <StatusGlyph indicator={effectiveIndicator} theme={theme} size="row" />
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: WORKSPACE_TITLE_LEADING_GAP }}>
             {Boolean(workspace.pinnedAt) && (
@@ -1230,7 +1333,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
           <CountBadge
             activeCount={sessionSummary.active}
             totalCount={sessionSummary.total}
-            indicator={workspace.indicator}
+            indicator={effectiveIndicator}
             activeColor={sessionCountColorValue}
             testID="workspace-session-count"
             theme={theme}
@@ -2935,7 +3038,12 @@ export function HostTreeSidebarView({
   // host, through the public getPaseoClient(serverId).agents.list subscription.
   // The directory is plain TypeScript; this tick only asks React to re-render
   // after a snapshot/update/release. No polling and no per-agent refresh.
+  // R50: `officialEvalNowMs` is the evaluation instant for pending-choice expiry
+  // only. It is deliberately separate from the minute `nowMs` clock passed to
+  // rows for relative times, so an ordinary live update never invalidates every
+  // memoized SessionRow through a changed prop.
   const [, setOfficialStateTick] = useState(0);
+  const [officialEvalNowMs, setOfficialEvalNowMs] = useState(() => Date.now());
   const officialDirectoryRef = useRef<OfficialAgentStateDirectory | null>(null);
   const officialOnlineHostIds = useMemo(
     () => hosts.filter((host) => isHostOnline(host)).map((host) => host.serverId),
@@ -2949,7 +3057,12 @@ export function HostTreeSidebarView({
       getClient: (serverId) => getPaseoClient(serverId) as unknown as OfficialAgentsClient,
     });
     officialDirectoryRef.current = directory;
-    const unsubscribe = directory.subscribe(() => setOfficialStateTick((tick) => tick + 1));
+    // R50: both live snapshots and the directory's pending-choice expiry wake-up
+    // refresh the evaluation clock; no extra subscription, RPC or polling.
+    const unsubscribe = directory.subscribe(() => {
+      setOfficialEvalNowMs(Date.now());
+      setOfficialStateTick((tick) => tick + 1);
+    });
     const initialHostIds = officialOnlineHostIdsRef.current;
     if (initialHostIds.length > 0) directory.setOnlineHosts(initialHostIds);
     return () => {
@@ -3038,6 +3151,7 @@ export function HostTreeSidebarView({
       searchTerms,
       fullAgentStates: officialDirectoryRef.current?.states,
       liveAgentHostIds: officialDirectoryRef.current?.liveHostIds,
+      nowMs: officialEvalNowMs,
     },
     sessionIndexCacheRef.current,
   );
@@ -3060,18 +3174,6 @@ export function HostTreeSidebarView({
   useEffect(() => {
     readiness.observe(hosts, allProjectRefs);
   }, [readiness, hosts, allProjectRefs]);
-  // One workspace subscription feeds every view. Each workspace joins the
-  // groups it belongs to (project, pinned, status, native indicator) in a single
-  // pass, so the store is filtered and sorted once per change rather than five
-  // times; `partitionWorkspaceGroups` splits the result per view.
-  const mergedWorkspaceGroups = useWorkspaces({
-    where: (ws) =>
-      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
-      (matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms) ||
-        (searching && (sessionViews.get(ws.ref.key)?.titleHit ?? false))),
-    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
-    groupBy: (ws) => workspaceGroupKeys(ws),
-  });
   // Unfiltered workspace inventory for expanded-key cleanup and for per-workspace
   // search metadata used by group session sums. A running
   // search, hidden background workspace or archived-by-preference view must
@@ -3111,6 +3213,28 @@ export function HostTreeSidebarView({
     }
     return map;
   }, [sessionViews, workspaceSearchMetaByKey, hostLabelMap, searchTerms, searching]);
+  // R50: the single effective workspace indicator resolver shared by sorting
+  // (运行优先), status/pinned/project grouping and the project-header glyph. It
+  // reads the same displayed SessionSummary the row CountBadge renders, so a
+  // pending-choice needs_input lead upgrades the workspace consistently even
+  // while its row is folded. Other leads keep the host-native indicator.
+  const resolveWorkspaceIndicator = useCallback(
+    (workspace: PluginWorkspaceSnapshot): WorkspaceIndicator =>
+      effectiveWorkspaceIndicator(workspace.indicator, workspaceSessionSummaries.get(workspace.ref.key)),
+    [workspaceSessionSummaries],
+  );
+  // One workspace subscription feeds every view. Each workspace joins the
+  // groups it belongs to (project, pinned, status, effective indicator) in a
+  // single pass, so the store is filtered and sorted once per change rather
+  // than five times; `partitionWorkspaceGroups` splits the result per view.
+  const mergedWorkspaceGroups = useWorkspaces({
+    where: (ws) =>
+      isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
+      (matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms) ||
+        (searching && (sessionViews.get(ws.ref.key)?.titleHit ?? false))),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveWorkspaceIndicator),
+    groupBy: (ws) => workspaceGroupKeys(ws, resolveWorkspaceIndicator),
+  });
   const {
     pinnedRefs,
     workspaceGroups,

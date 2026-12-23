@@ -370,6 +370,9 @@ function fullAgentsForHost(serverId, includeBackground) {
         background: agent.background === true,
         archivedAt: agent.archivedAt ?? null,
         title: agent.title ?? null,
+        // R50: the complete PaseoAgent snapshot carries the plugin-owned metadata
+        // document (session-workbench-choices) verbatim; nothing is synthesized.
+        ...(agent.metadata !== undefined ? { metadata: agent.metadata } : {}),
       };
     })
     .filter((agent) => includeBackground || !agent.background);
@@ -523,7 +526,7 @@ export const Pressable = forwardRef(function Pressable({ children, style, onPres
     },
   }), []);
   return (
-    <div ref={nodeRef} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={isDisabled || undefined} data-testid={testID}
+    <div ref={nodeRef} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={isDisabled || undefined} aria-expanded={accessibilityState?.expanded === undefined ? undefined : Boolean(accessibilityState.expanded)} aria-selected={accessibilityState?.selected === undefined ? undefined : Boolean(accessibilityState.selected)} data-testid={testID}
       tabIndex={isDisabled ? undefined : 0}
       onClick={isDisabled ? undefined : (event) => onPress?.(event)}
       onContextMenu={onLongPress ? (event) => { event.preventDefault(); if (!isDisabled) onLongPress(event); } : undefined}

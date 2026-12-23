@@ -184,6 +184,22 @@ export function compareIndicatorSeverity(
   return (rank[right] ?? 0) - (rank[left] ?? 0);
 }
 
+/**
+ * R50 (dispatch 186): one root rule for the sidebar's effective workspace
+ * indicator. A workspace whose displayed top-level sessions lead with the
+ * official highest bucket `needs_input` (including pending user choices
+ * promoted to it) is shown as `needs_input` everywhere: folded/expanded row
+ * glyph/tint/accessibility, status grouping, project header glyph and
+ * running-first ordering. Every other lead keeps the host-native indicator so
+ * no other workspace semantics change.
+ */
+export function effectiveWorkspaceIndicator(
+  nativeIndicator: WorkspaceIndicator,
+  sessionSummary: Pick<SessionSummary, "leadKind"> | null | undefined,
+): WorkspaceIndicator {
+  return sessionSummary?.leadKind === "needs_input" ? "needs_input" : nativeIndicator;
+}
+
 export interface ProjectGroupSummary {
   hostId: string;
   indicator: WorkspaceIndicator;
@@ -197,10 +213,11 @@ type ProjectGroupMetaSource = Pick<
 
 export function encodeProjectGroupMeta(
   ws: ProjectGroupMetaSource,
+  indicatorOverride?: WorkspaceIndicator,
 ): string {
   const meta: ProjectGroupSummary = {
     hostId: ws.hostId,
-    indicator: ws.indicator,
+    indicator: indicatorOverride ?? ws.indicator,
     latestAt: workspaceActivityMs(ws),
   };
   return JSON.stringify(meta);
@@ -474,9 +491,13 @@ type GroupKey = string | { readonly key: string; readonly title?: string };
  */
 export function workspaceGroupKeys(
   ws: Pick<PluginWorkspaceSnapshot, "project" | "pinnedAt"> & ProjectGroupMetaSource,
+  resolveIndicator?: (workspace: PluginWorkspaceSnapshot) => WorkspaceIndicator,
 ): GroupKey[] {
-  // R160 addendum 4: workspace grouping/status always uses the host-native indicator.
-  const indicator = ws.indicator;
+  // R160 addendum 4: workspace grouping/status uses the host-native indicator
+  // unless the caller supplies the R50 effective-indicator resolver (pending
+  // user choices -> official needs_input). Without it the native semantics are
+  // unchanged for generic model consumers.
+  const indicator = resolveIndicator ? resolveIndicator(ws as PluginWorkspaceSnapshot) : ws.indicator;
   // Projectless workspaces (Paseo 0.21.4) join one fixed group per host instead
   // of dereferencing a null project ref; never the "__unassigned__" placeholder,
   // which means "project ref still syncing".
@@ -484,7 +505,7 @@ export function workspaceGroupKeys(
   const keys: GroupKey[] = [
     {
       key: WORKSPACE_GROUP_PREFIXES.project + projectKey,
-      title: encodeProjectGroupMeta(ws),
+      title: encodeProjectGroupMeta(ws, indicator),
     },
   ];
   if (ws.pinnedAt) {

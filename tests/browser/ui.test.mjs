@@ -1119,15 +1119,18 @@ test('R72: 工作区只列顶层会话——同工作区/多层/跨工作区/跨
     await page.getByRole('button', { name: '展开会话 主工作区', exact: true }).click();
     await sessionRow(page, '顶层运行会话').waitFor({ state: 'visible' });
     assert.deepEqual(await sessionTitlesInOrder(page), ['顶层运行会话', '顶层父会话'], `${context}: default expanded list lists only top-level non-done sessions`);
-    assert.equal(await page.getByRole('button', { name: '查看全部 (1 个空闲)', exact: true }).count(), 1, `${context}: hidden idle count is only the top-level done row`);
+    assert.equal(await page.getByRole('button', { name: '展开 1 个空闲会话', exact: true }).count(), 1, `${context}: hidden idle count is only the top-level done row (R73 compact accessible name)`);
+    assert.equal(await page.getByRole('button', { name: '1 个空闲', exact: true }).count(), 0, `${context}: visible short copy is not the accessible name`);
+    assert.equal(await page.getByText('1 个空闲', { exact: true }).count(), 1, `${context}: R73 visible copy is only "1 个空闲"`);
     await assertNoHiddenRendered('default-list');
     await shot(page, `r72-${context}-core-default.png`);
 
-    // 查看全部 (N 个空闲) reveals only the top-level done session, still no child rows.
-    await page.getByRole('button', { name: '查看全部 (1 个空闲)', exact: true }).click();
+    // R73 micro-fold toggle reveals only the top-level done session, still no child rows.
+    await page.getByRole('button', { name: '展开 1 个空闲会话', exact: true }).click();
     await sessionRow(page, '顶层休眠文档').waitFor({ state: 'visible' });
     assert.deepEqual(await sessionTitlesInOrder(page), ['顶层运行会话', '顶层父会话', '顶层休眠文档'], `${context}: 查看全部 adds the top-level done session only`);
-    assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: '收起 1 个空闲会话', exact: true }).count(), 1, `${context}: expanded accessible name reports collapse + count`);
+    assert.equal(await page.getByText('收起空闲', { exact: true }).count(), 1, `${context}: expanded visible copy is 收起空闲`);
     await assertNoHiddenRendered('all-idle');
     const expandedGeometry = await page.evaluate(() => [...document.querySelectorAll('[role="button"][aria-label^="打开会话 "]')].map((button) => {
       const outer = button.parentElement;
@@ -1148,7 +1151,7 @@ test('R72: 工作区只列顶层会话——同工作区/多层/跨工作区/跨
     }
     await shot(page, `r72-${context}-core-all-idle.png`);
     assert.equal((await workspaceRowCount(page, '主工作区'))?.text, '1/3', `${context}: revealing idle rows never changes counts`);
-    await page.getByRole('button', { name: '收起空闲', exact: true }).click();
+    await page.getByRole('button', { name: '收起 1 个空闲会话', exact: true }).click();
     await sessionRow(page, '顶层休眠文档').waitFor({ state: 'detached' });
     assert.deepEqual(await sessionTitlesInOrder(page), ['顶层运行会话', '顶层父会话']);
     await page.getByRole('button', { name: '折叠会话 主工作区', exact: true }).click();
@@ -1158,7 +1161,7 @@ test('R72: 工作区只列顶层会话——同工作区/多层/跨工作区/跨
     await page.getByRole('button', { name: '展开会话 远端工作区', exact: true }).click();
     await sessionRow(page, '远端顶层会话').waitFor({ state: 'visible' });
     assert.deepEqual(await sessionTitlesInOrder(page), ['远端顶层会话'], `${context}: remote workspace lists only its own top-level session`);
-    assert.equal(await page.getByRole('button', { name: '查看全部', exact: true }).count(), 0, `${context}: remote workspace has no hidden idle rows`);
+    assert.equal(await page.getByRole('button', { name: /^(展开|收起) \d+ 个空闲会话$/ }).count(), 0, `${context}: remote workspace has no hidden idle rows and therefore no R73 micro-fold toggle`);
     await assertNoHiddenRendered('remote-expanded');
     await page.getByRole('button', { name: '折叠会话 远端工作区', exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length === 0);
@@ -2419,7 +2422,10 @@ test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', 
 
   // --- status view ---
   await page.getByRole('button', { name: '按状态', exact: true }).click();
-  await page.getByRole('button', { name: /^切换状态 等待中/ }).first().waitFor({ state: 'visible' });
+  // R50: the waiting workspace's top-level official needs_input (permission)
+  // session now upgrades the workspace to the orange 等待输入 group; the old
+  // native 等待中 group no longer holds it.
+  await page.getByRole('button', { name: /^切换状态 等待输入，/ }).first().waitFor({ state: 'visible' });
   // Pinned workspace remains in the pinned section and stays expanded through the shared preference key.
   assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 1, 'pinned stays expanded in the pinned section of status view');
   assert.ok(await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).isVisible(), 'status group exposes the same arrow');
@@ -2737,10 +2743,14 @@ const readWorkspaceVisual = (page, title) => page.evaluate((target) => {
 
 const readSessionVisual = (page, title) => sessionRow(page, title).evaluate((row) => {
   const clock = row.querySelector('[data-icon="Clock"]');
+  const alert = row.querySelector('[data-icon="AlertCircle"]');
+  const spinnerNode = row.querySelector('[data-activity-indicator="true"]');
   return {
     aria: row.getAttribute('aria-label') ?? '',
     icons: [...row.querySelectorAll('[data-icon]')].map((node) => node.getAttribute('data-icon')),
     clockColor: clock ? getComputedStyle(clock).color : null,
+    alertColor: alert ? getComputedStyle(alert).color : null,
+    spinnerColor: spinnerNode ? getComputedStyle(spinnerNode).borderTopColor : null,
     spinner: row.querySelectorAll('[data-activity-indicator="true"]').length,
     dots: row.querySelectorAll('[data-testid="session-new-result-dot"]').length,
     innerText: row.innerText,
@@ -3766,11 +3776,12 @@ test('R47: R160 r9-ui-fix 置顶/主机/状态层级——有会话即有箭头�
     await verify();
     await shot(page, entry.shotName);
 
-    // Expand the all-idle workspace: default still lists no done row, but exposes a real clickable "查看全部" button.
+    // Expand the all-idle workspace: default still lists no done row, but exposes the R73 compact micro-fold toggle.
     await page.getByRole('button', { name: '展开会话 设备管理', exact: true }).click();
-    const idleToggle = page.getByRole('button', { name: '查看全部 (1 个空闲)', exact: true });
+    const idleToggle = page.getByRole('button', { name: '展开 1 个空闲会话', exact: true });
     await idleToggle.waitFor({ state: 'visible' });
-    assert.equal(await idleToggle.count(), 1, `${entry.label}: all-idle expansion shows one clickable view-all idle button`);
+    assert.equal(await idleToggle.count(), 1, `${entry.label}: all-idle expansion shows one clickable compact idle micro-fold row`);
+    assert.equal(await page.getByText('1 个空闲', { exact: true }).count(), 1, `${entry.label}: R73 visible copy is compact "1 个空闲"`);
     assert.equal(await page.getByTestId('workspace-hidden-idle-notice').count(), 0, `${entry.label}: old static hidden-idle notice is gone`);
     assert.equal(await page.getByText('另有 1 个空闲未列出', { exact: true }).count(), 0, `${entry.label}: no inert explanatory sentence remains in the DOM`);
     assert.equal(await page.getByRole('button', { name: '折叠会话 设备管理', exact: true }).count(), 1);
@@ -3850,8 +3861,9 @@ test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移
   assert.equal(await page.getByRole('button', { name: '展开会话 动态工作区', exact: true }).count(), 0);
   assert.equal(await hasListSibling(), true, 'expanded block renders only the idle toggle, never session rows by default');
   assert.equal(await sessionOpenCount(page), 0);
-  const allIdleToggle = page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true });
-  assert.equal(await allIdleToggle.count(), 1, 'all-idle expansion exposes a clickable view-all button with its count');
+  const allIdleToggle = page.getByRole('button', { name: '展开 3 个空闲会话', exact: true });
+  assert.equal(await allIdleToggle.count(), 1, 'all-idle expansion exposes one clickable R73 micro-fold row with its full count');
+  assert.equal(await page.getByText('3 个空闲', { exact: true }).count(), 1, 'R73 visible copy is compact "3 个空闲"');
   assert.equal(await allIdleToggle.isDisabled(), false, 'the text button is interactive');
   assert.equal(await page.getByText('另有 3 个空闲未列出', { exact: true }).count(), 0, 'the old inert static wording is gone');
   assert.equal((await workspaceRowCount(page, '动态工作区'))?.text, '3', 'all-idle workspace still shows grey total 3');
@@ -4053,8 +4065,8 @@ test('R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”
     if (entry.width !== 1280) await setFrameWidth(page, entry.width);
     await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [mixed.ref.key] }), data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [mixed, allIdle, zero], agents } });
     await sessionRow(page, '有新结果的会话').waitFor({ state: 'visible' });
-    const mixedShowAll = page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true });
-    const idleShowAll = page.getByRole('button', { name: '查看全部 (2 个空闲)', exact: true });
+    const mixedShowAll = page.getByRole('button', { name: '展开 3 个空闲会话', exact: true });
+    const idleShowAll = page.getByRole('button', { name: '展开 2 个空闲会话', exact: true });
     const guideAt = async (workspaceTitle) => page.evaluate((title) => {
       const buttons = [...document.querySelectorAll('[role="button"]')];
       const r = (n) => { const b = n.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height, centerX: b.left + b.width / 2 }; };
@@ -4074,14 +4086,24 @@ test('R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”
     assert.equal(await page.getByTestId('workspace-hidden-idle-notice').count(), 0, `${tag}: old non-interactive static notice is gone`);
     assert.equal(await page.getByText(/^另有 \d+ 个空闲未列出$/).count(), 0, `${tag}: no static hidden-idle sentence anywhere`);
     await mixedShowAll.waitFor({ state: 'visible' });
-    const buttonVisual = await mixedShowAll.evaluate((node) => { const s = getComputedStyle(node); const t = getComputedStyle(node.firstElementChild ?? node); const r = node.getBoundingClientRect(); return { fontSize: t.fontSize, fontWeight: t.fontWeight, background: s.backgroundColor, color: t.color, height: r.height, left: r.left, right: r.right }; });
-    assert.ok(parseFloat(buttonVisual.fontSize) >= 10 && parseFloat(buttonVisual.fontSize) <= 14, `${tag}: text button uses restrained small type (${buttonVisual.fontSize})`);
-    assert.equal(buttonVisual.fontWeight, '400', `${tag}: R70 quiet text button uses regular weight instead of the old bold accent style`);
-    assert.equal(buttonVisual.color, entry.theme === 'dark' ? 'rgb(156, 163, 175)' : 'rgb(113, 113, 122)', `${tag}: R70 quiet text button uses neutral foregroundMuted, not accent green`);
-    assert.equal(buttonVisual.background, 'rgba(0, 0, 0, 0)', `${tag}: light text button, not a heavy colored block`);
+    const buttonVisual = await mixedShowAll.evaluate((node) => {
+      const s = getComputedStyle(node);
+      const textNode = [...node.querySelectorAll('span')].find((span) => !span.hasAttribute('data-icon') && span.textContent === '3 个空闲');
+      const t = getComputedStyle(textNode);
+      const r = node.getBoundingClientRect();
+      const icon = node.querySelector('[data-icon]');
+      return { text: textNode.textContent, fontSize: t.fontSize, fontWeight: t.fontWeight, background: s.backgroundColor, color: t.color, height: r.height, left: r.left, right: r.right, icon: icon ? icon.getAttribute('data-icon') : null, iconColor: icon ? getComputedStyle(icon).color : null };
+    });
+    assert.equal(buttonVisual.text, '3 个空闲', `${tag}: R73 visible copy is the compact count only`);
+    assert.equal(buttonVisual.icon, 'ChevronRight', `${tag}: R73 collapsed micro-fold row leads with the small right chevron`);
+    assert.ok(parseFloat(buttonVisual.fontSize) >= 10 && parseFloat(buttonVisual.fontSize) <= 14, `${tag}: compact idle copy uses restrained small type (${buttonVisual.fontSize})`);
+    assert.equal(buttonVisual.fontWeight, '400', `${tag}: R73 quiet idle row uses regular weight instead of the old bold accent style`);
+    assert.equal(buttonVisual.color, entry.theme === 'dark' ? 'rgb(156, 163, 175)' : 'rgb(113, 113, 122)', `${tag}: R73 idle copy uses neutral foregroundMuted, not accent green`);
+    assert.equal(buttonVisual.iconColor, buttonVisual.color, `${tag}: R73 chevron uses the same muted grey as its copy`);
+    assert.equal(buttonVisual.background, 'rgba(0, 0, 0, 0)', `${tag}: resting idle row is transparent, not a heavy colored block`);
     assert.notEqual(buttonVisual.color, 'rgba(0, 0, 0, 0)');
-    if (entry.width === 390) assert.ok(buttonVisual.height >= 44, `${tag}: mobile text button keeps 44px touch target (${buttonVisual.height})`);
-    else assert.ok(buttonVisual.height >= 28, `${tag}: desktop text button comfortable hit area (${buttonVisual.height})`);
+    if (entry.width === 390) assert.ok(buttonVisual.height >= 44, `${tag}: mobile micro-fold row keeps 44px touch target (${buttonVisual.height})`);
+    else assert.ok(buttonVisual.height >= 24, `${tag}: desktop micro-fold row keeps its tightened comfortable hit area (${buttonVisual.height})`);
     let geo = await guideAt('混合工作区');
     assert.ok(geo?.guide && geo?.toggle, `${tag}: default expanded mixed workspace has guide and clickable toggle`);
     assert.equal(geo.rows.length, 2);
@@ -4096,8 +4118,9 @@ test('R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”
     await sessionRow(page, '空闲三').waitFor({ state: 'visible' });
     assert.deepEqual(await sessionTitlesInOrder(page), ['运行中的会话', '有新结果的会话', '空闲一', '空闲二', '空闲三'], `${tag}: all five rows render in natural official-bucket/time order, no duplicates`);
     assert.equal(await sessionOpenCount(page), 5);
-    const collapseIdle = page.getByRole('button', { name: '收起空闲', exact: true });
-    assert.equal(await collapseIdle.count(), 1, `${tag}: expanded text changes to 收起空闲`);
+    const collapseIdle = page.getByRole('button', { name: '收起 3 个空闲会话', exact: true });
+    assert.equal(await collapseIdle.count(), 1, `${tag}: expanded accessible name reports collapse + count`);
+    assert.equal(await page.getByText('收起空闲', { exact: true }).count(), 1, `${tag}: expanded visible copy changes to 收起空闲`);
     assert.equal(await page.getByText(/^另有 \d+ 个空闲未列出$/).count(), 0);
     for (const title of ['空闲一', '空闲二', '空闲三']) {
       const visual = await readSessionVisual(page, title);
@@ -4162,7 +4185,7 @@ test('R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”
     await sessionRow(page, '空闲一').waitFor({ state: 'visible' });
     assert.equal(await sessionRow(page, '运行中的会话').count(), 0, `${tag}: title-only search lists just matched rows, including done title hit`);
     assert.equal(await sessionRow(page, '空闲三').count(), 0, `${tag}: unmatched done row is not kept from temporary prior expansion`);
-    assert.equal(await page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true }).count(), 0, `${tag}: title-only search already lists matched done row and offers no redundant idle toggle`);
+    assert.equal(await page.getByRole('button', { name: /^(展开|收起) \d+ 个空闲会话$/ }).count(), 0, `${tag}: title-only search already lists matched done row and offers no redundant R73 idle toggle`);
     await page.getByRole('button', { name: '清空搜索', exact: true }).click();
     await sessionRow(page, '运行中的会话').waitFor({ state: 'visible' });
     await sessionRow(page, '空闲一').waitFor({ state: 'detached' });
@@ -4190,8 +4213,9 @@ test('R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”
       const visual = await readSessionVisual(page, title);
       assert.ok(visual.icons.includes('Circle') && visual.aria.includes('，空闲，'), `${tag}: ${title} rendered as normal idle row`);
     }
-    assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1, `${tag}: only the expanded all-idle block switches its toggle text`);
-    assert.equal(await page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true }).count(), 1, `${tag}: mixed default toggle unaffected`);
+    assert.equal(await page.getByRole('button', { name: '收起 2 个空闲会话', exact: true }).count(), 1, `${tag}: only the expanded all-idle block switches its toggle accessible state/name`);
+    assert.equal(await page.getByText('收起空闲', { exact: true }).count(), 1, `${tag}: only the expanded all-idle block shows 收起空闲 (mixed toggle stays 3 个空闲)`);
+    assert.equal(await mixedShowAll.count(), 1, `${tag}: mixed default 展开 3 个空闲会话 toggle unaffected`);
     deviceGeo = await guideAt('设备管理');
     assert.ok(deviceGeo?.guide && deviceGeo?.toggle);
     assert.equal(deviceGeo.rows.length, 2);
@@ -4205,7 +4229,7 @@ test('R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”
     assert.ok(deviceGeo.gap >= 4 && deviceGeo.gap <= 10, `${tag}: gap after all-idle expanded block remains clear (${deviceGeo.gap})`);
     assert.equal(deviceGeo.guideColor, entry.theme === 'dark' ? 'rgb(55, 65, 81)' : 'rgb(212, 212, 216)');
     await shot(page, `show-all-idle-${tag}-all-idle-expanded.png`);
-    await page.getByRole('button', { name: '收起空闲', exact: true }).click();
+    await page.getByRole('button', { name: '收起 2 个空闲会话', exact: true }).click();
     await sessionRow(page, '巡检空闲二').waitFor({ state: 'detached' });
     await idleShowAll.waitFor({ state: 'visible' });
     assert.equal(await sessionRow(page, '巡检空闲一').count(), 0, `${tag}: all-idle 收起空闲 restores default empty-of-rows but button remains reachable`);
@@ -4226,7 +4250,7 @@ test('R-ShowAllIdle pagination: 7 completed-unread roots trigger 显示更多; �
   await applyTheme(page, 'light');
   await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }), data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [ws], agents } });
   const more = page.getByRole('button', { name: '显示更多', exact: true });
-  const showAll = page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true });
+  const showAll = page.getByRole('button', { name: '展开 3 个空闲会话', exact: true });
   await sessionRow(page, '有新结果项4').waitFor({ state: 'visible' });
   assert.deepEqual(await sessionTitlesInOrder(page), ['运行中置顶项', '有新结果项0', '有新结果项1', '有新结果项2', '有新结果项3', '有新结果项4'], 'default: running + first five attention; idle omitted and two attention behind 显示更多');
   await more.waitFor({ state: 'visible' });
@@ -4237,7 +4261,7 @@ test('R-ShowAllIdle pagination: 7 completed-unread roots trigger 显示更多; �
   await showAll.click();
   await sessionRow(page, '历史空闲项2').waitFor({ state: 'visible' });
   assert.deepEqual(await sessionTitlesInOrder(page), ['运行中置顶项', '有新结果项0', '有新结果项1', '有新结果项2', '有新结果项3', '有新结果项4', '历史空闲项0', '历史空闲项1', '历史空闲项2'], '查看全部 adds every exempt done row but keeps the existing attention 显示更多 boundary');
-  assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: '收起 3 个空闲会话', exact: true }).count(), 1);
   assert.equal(await more.count(), 1, '显示更多 stays available for the two still-hidden attention rows');
   assert.equal(await sessionRow(page, '有新结果项5').count(), 0);
   await shot(page, 'show-all-idle-1280-light-pagination-idle-expanded.png');
@@ -4249,10 +4273,10 @@ test('R-ShowAllIdle pagination: 7 completed-unread roots trigger 显示更多; �
   assert.equal(new Set(allShown).size, 11, 'no duplicate rows');
   assert.equal(allShown.length, agents.length, 'no lost rows');
   assert.equal(await more.count(), 0);
-  assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: '收起 3 个空闲会话', exact: true }).count(), 1);
   await shot(page, 'show-all-idle-1280-light-pagination-all-expanded.png');
 
-  await page.getByRole('button', { name: '收起空闲', exact: true }).click();
+  await page.getByRole('button', { name: '收起 3 个空闲会话', exact: true }).click();
   await sessionRow(page, '历史空闲项2').waitFor({ state: 'detached' });
   assert.deepEqual(await sessionTitlesInOrder(page), ['运行中置顶项', '有新结果项0', '有新结果项1', '有新结果项2', '有新结果项3', '有新结果项4', '有新结果项5', '有新结果项6'], '收起空闲 removes only done rows and preserves already-expanded non-idle rows');
   await showAll.waitFor({ state: 'visible' });
@@ -4287,12 +4311,14 @@ const R70_PALETTES = {
 const readQuietButton = (page, label) => page.evaluate((label) => {
   const node = [...document.querySelectorAll('[role="button"]')].find((candidate) => candidate.getAttribute('aria-label') === label);
   if (!node) return null;
-  const text = node.querySelector('span');
+  // R73 idle rows prepend a muted chevron slot; "显示更多" has no icon. Pick the paint-bearing text span in both.
+  const text = [...node.querySelectorAll('span')].find((span) => !span.hasAttribute('data-icon') && span.textContent && span.textContent.trim().length > 0);
   if (!text) return null;
   const style = getComputedStyle(node);
   const textStyle = getComputedStyle(text);
   const rect = node.getBoundingClientRect();
   return {
+    ariaLabel: node.getAttribute('aria-label'),
     text: text.textContent,
     color: textStyle.color,
     fontWeight: textStyle.fontWeight,
@@ -4358,28 +4384,30 @@ test('R70 palette: 次级文字按钮去绿——查看全部(N 个空闲)/收�
     await sessionRow(page, '有新结果项4').waitFor({ state: 'visible' });
     await page.getByRole('button', { name: /^打开工作区 后续工作区，/ }).waitFor({ state: 'visible' });
     const more = page.getByRole('button', { name: '显示更多', exact: true });
-    const showAll = page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true });
+    const showAll = page.getByRole('button', { name: '展开 3 个空闲会话', exact: true });
     await more.waitFor({ state: 'visible' });
     await showAll.waitFor({ state: 'visible' });
 
-    const assertQuiet = (info, label, phase) => {
-      assert.ok(info, `${tag} ${phase}: ${label} exists and paints text`);
-      assert.equal(info.text, label, `${tag} ${phase}: label text unchanged`);
-      assert.equal(info.color, palette.muted, `${tag} ${phase}: ${label} uses neutral foregroundMuted, not accent green`);
-      assert.notEqual(info.color, palette.accent, `${tag} ${phase}: ${label} never borrows accent green`);
-      assert.equal(info.fontWeight, '400', `${tag} ${phase}: ${label} is regular 400, never bold 600`);
-      assert.equal(info.background, palette.transparent, `${tag} ${phase}: ${label} keeps a light transparent background at rest`);
-      assert.equal(info.borderWidth, '0px', `${tag} ${phase}: ${label} has no accent frame`);
-      assert.ok(info.fontSize >= 10 && info.fontSize <= 14, `${tag} ${phase}: ${label} keeps its restrained small type (${info.fontSize}px)`);
-      if (entry.width === 390) assert.ok(info.height >= 44, `${tag} ${phase}: ${label} keeps the 44px coarse-pointer touch target (${info.height})`);
-      else assert.ok(info.height >= 28, `${tag} ${phase}: ${label} keeps the desktop hit area (${info.height})`);
+    const assertQuiet = (info, ariaLabel, visibleText, phase) => {
+      assert.ok(info, `${tag} ${phase}: ${ariaLabel} exists and paints text`);
+      assert.equal(info.ariaLabel, ariaLabel, `${tag} ${phase}: accessible name unchanged`);
+      assert.equal(info.text, visibleText, `${tag} ${phase}: visible text is the R73/R70 copy`);
+      assert.equal(info.color, palette.muted, `${tag} ${phase}: ${ariaLabel} uses neutral foregroundMuted, not accent green`);
+      assert.notEqual(info.color, palette.accent, `${tag} ${phase}: ${ariaLabel} never borrows accent green`);
+      assert.equal(info.fontWeight, '400', `${tag} ${phase}: ${ariaLabel} is regular 400, never bold 600`);
+      assert.equal(info.background, palette.transparent, `${tag} ${phase}: ${ariaLabel} keeps a light transparent background at rest`);
+      assert.equal(info.borderWidth, '0px', `${tag} ${phase}: ${ariaLabel} has no accent frame`);
+      assert.ok(info.fontSize >= 10 && info.fontSize <= 14, `${tag} ${phase}: ${ariaLabel} keeps its restrained small type (${info.fontSize}px)`);
+      if (entry.width === 390) assert.ok(info.height >= 44, `${tag} ${phase}: ${ariaLabel} keeps the 44px coarse-pointer touch target (${info.height})`);
+      else if (visibleText === '显示更多') assert.ok(info.height >= 28, `${tag} ${phase}: ${ariaLabel} keeps the desktop hit area (${info.height})`);
+      else assert.ok(info.height >= 24, `${tag} ${phase}: R73 micro-fold idle row keeps its tightened desktop hit area (${info.height})`);
     };
 
     // Resting state: both the attention pagination and idle toggle are quiet.
     let moreRest = await readQuietButton(page, '显示更多');
-    let showAllRest = await readQuietButton(page, '查看全部 (3 个空闲)');
-    assertQuiet(moreRest, '显示更多', 'rest');
-    assertQuiet(showAllRest, '查看全部 (3 个空闲)', 'rest');
+    let showAllRest = await readQuietButton(page, '展开 3 个空闲会话');
+    assertQuiet(moreRest, '显示更多', '显示更多', 'rest');
+    assertQuiet(showAllRest, '展开 3 个空闲会话', '3 个空闲', 'rest');
     const moreGeoRest = await readQuietBlockGeometry(page, '显示更多');
     assert.ok(moreGeoRest?.guide && moreGeoRest.guide.width === 1, `${tag}: 1px guide stays behind 显示更多`);
     assert.ok(moreGeoRest.button.top >= moreGeoRest.guide.top && moreGeoRest.button.bottom <= moreGeoRest.guide.bottom + 0.75, `${tag}: guide spans 显示更多`);
@@ -4405,9 +4433,9 @@ test('R70 palette: 次级文字按钮去绿——查看全部(N 个空闲)/收�
     await showAll.hover();
     await page.mouse.down();
     await settleFrames(page);
-    const pressed = await readQuietButton(page, '查看全部 (3 个空闲)');
-    assert.equal(pressed.background, palette.surface2, `${tag}: pressing 查看全部 gives the same faint neutral feedback`);
-    assert.equal(pressed.color, palette.foreground, `${tag}: pressed 查看全部 text gently lifts to foreground`);
+    const pressed = await readQuietButton(page, '展开 3 个空闲会话');
+    assert.equal(pressed.background, palette.surface2, `${tag}: pressing the R73 idle row gives the same faint neutral feedback`);
+    assert.equal(pressed.color, palette.foreground, `${tag}: pressed R73 idle text gently lifts to foreground`);
     assert.equal(pressed.fontWeight, '400', `${tag}: pressed text stays regular 400`);
     assert.equal(pressed.left, showAllRest.left, `${tag}: pressed feedback keeps the hit area fixed`);
     assert.equal(pressed.height, showAllRest.height);
@@ -4416,33 +4444,33 @@ test('R70 palette: 次级文字按钮去绿——查看全部(N 个空闲)/收�
     await page.mouse.move(1, 1);
     await settleFrames(page);
 
-    // Expanded idle list: 收起空闲 is the same quiet text style; 显示更多 still paginates attention.
-    const collapse = page.getByRole('button', { name: '收起空闲', exact: true });
+    // Expanded idle list: the R73 row shows the same quiet muted style with ▾ 收起空闲; 显示更多 still paginates attention.
+    const collapse = page.getByRole('button', { name: '收起 3 个空闲会话', exact: true });
     await collapse.waitFor({ state: 'visible' });
-    assertQuiet(await readQuietButton(page, '收起空闲'), '收起空闲', 'expanded');
-    assertQuiet(await readQuietButton(page, '显示更多'), '显示更多', 'expanded');
-    const collapseGeo = await readQuietBlockGeometry(page, '收起空闲');
-    assert.ok(collapseGeo?.guide && collapseGeo.guide.width === 1, `${tag}: 1px guide stays behind 收起空闲`);
-    assert.ok(collapseGeo.button.top >= collapseGeo.guide.top && collapseGeo.button.bottom <= collapseGeo.guide.bottom + 0.75, `${tag}: guide spans the expanded idle rows and 收起空闲 footer`);
+    assertQuiet(await readQuietButton(page, '收起 3 个空闲会话'), '收起 3 个空闲会话', '收起空闲', 'expanded');
+    assertQuiet(await readQuietButton(page, '显示更多'), '显示更多', '显示更多', 'expanded');
+    const collapseGeo = await readQuietBlockGeometry(page, '收起 3 个空闲会话');
+    assert.ok(collapseGeo?.guide && collapseGeo.guide.width === 1, `${tag}: 1px guide stays behind the expanded R73 idle row`);
+    assert.ok(collapseGeo.button.top >= collapseGeo.guide.top && collapseGeo.button.bottom <= collapseGeo.guide.bottom + 0.75, `${tag}: guide spans the expanded idle rows and the R73 row`);
     assert.ok(Math.abs(collapseGeo.guide.bottom - collapseGeo.block.bottom) <= 0.75, `${tag}: expanded guide still reaches block bottom`);
     assert.ok(collapseGeo.gap >= 4 && collapseGeo.gap <= 10, `${tag}: expanded block gap preserved (${collapseGeo.gap})`);
     assert.equal(collapseGeo.guideColor, palette.border, `${tag}: guide keeps the neutral border token`);
 
     await collapse.hover();
     await settleFrames(page);
-    const collapseHover = await readQuietButton(page, '收起空闲');
-    assert.equal(collapseHover.background, palette.surface2, `${tag}: hovering 收起空闲 uses only the subtle neutral wash`);
+    const collapseHover = await readQuietButton(page, '收起 3 个空闲会话');
+    assert.equal(collapseHover.background, palette.surface2, `${tag}: hovering the expanded R73 idle row uses only the subtle neutral wash`);
     assert.equal(collapseHover.color, palette.foreground);
     assert.equal(collapseHover.fontWeight, '400');
     await page.mouse.move(1, 1);
     await settleFrames(page);
-    restored = await readQuietButton(page, '收起空闲');
+    restored = await readQuietButton(page, '收起 3 个空闲会话');
     assert.equal(restored.background, palette.transparent);
     assert.equal(restored.color, palette.muted);
     assert.equal(restored.fontWeight, '400');
 
     // The restyled buttons still perform their original actions.
-    assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: '收起 3 个空闲会话', exact: true }).count(), 1);
     assert.equal(await page.getByRole('button', { name: '显示更多', exact: true }).count(), 1);
     await more.click();
     await sessionRow(page, '有新结果项6').waitFor({ state: 'visible' });
@@ -4667,3 +4695,687 @@ test('R70 palette: 语义色保留——官方状态图标与计数分子（运�
     await page.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// R73 / dispatch 186 — compact micro-fold idle row (▸ N 个空闲 / ▾ 收起空闲).
+// R50 / dispatch 186 — sidebar pending user choices roll up as official orange
+// needs_input from the complete PaseoAgent metadata snapshot.
+// ---------------------------------------------------------------------------
+const R73_ICON_SLOT = 'workspace-show-idle-glyph';
+
+const readR73Toggle = (page, ariaLabel, visibleText) => page.evaluate(({ ariaLabel, visibleText, slotTestId }) => {
+  const buttons = [...document.querySelectorAll('[role="button"]')];
+  const toggle = buttons.find((node) => node.getAttribute('aria-label') === ariaLabel);
+  if (!toggle) return null;
+  const box = (element) => {
+    if (!element) return null;
+    const r = element.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, centerX: r.left + r.width / 2, centerY: r.top + r.height / 2 };
+  };
+  const block = toggle.closest('[data-testid="workspace-session-block"]');
+  const guide = block?.querySelector('[data-testid="workspace-session-guide"]');
+  const slot = toggle.querySelector(`[data-testid="${slotTestId}"]`);
+  const icon = slot?.querySelector('[data-icon]');
+  const spans = [...toggle.querySelectorAll('span')];
+  const text = spans.find((span) => !span.hasAttribute('data-icon') && span.textContent === visibleText);
+  const toggleStyle = getComputedStyle(toggle);
+  const iconStyle = icon ? getComputedStyle(icon) : null;
+  const textStyle = text ? getComputedStyle(text) : null;
+  const sessions = block
+    ? [...block.querySelectorAll('[role="button"]')].filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 '))
+    : [];
+  const sessionRows = sessions.map((row) => {
+    const status = row.firstElementChild;
+    const visual = status?.firstElementChild;
+    const title = [...row.querySelectorAll('span')].find((span) => !span.hasAttribute('data-icon') && span.textContent === (row.getAttribute('aria-label') ?? '').slice('打开会话 '.length).split('，')[0]);
+    return { aria: row.getAttribute('aria-label'), outer: box(row.parentElement), press: box(row), slot: box(status), visual: box(visual), title: box(title) };
+  });
+  const workspaceButtons = buttons.filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 '));
+  const ownerWorkspace = block ? workspaceButtons.find((node) => node.parentElement.nextElementSibling === block) : null;
+  const nextTop = block
+    ? Math.min(...workspaceButtons.map((node) => node.parentElement.getBoundingClientRect().top).filter((top) => top > block.getBoundingClientRect().bottom - 0.5))
+    : null;
+  const frame = document.querySelector('[data-testid="sidebar-view-frame"]');
+  return {
+    toggle: { rect: box(toggle), aria: toggle.getAttribute('aria-label'), expandedAttr: toggle.getAttribute('aria-expanded'), background: toggleStyle.backgroundColor, borderWidth: toggleStyle.borderTopWidth, borderColor: toggleStyle.borderTopColor, gap: toggleStyle.gap, paddingLeft: toggleStyle.paddingLeft, paddingRight: toggleStyle.paddingRight, minHeight: toggleStyle.minHeight },
+    slot: box(slot),
+    icon: icon ? { ...box(icon), name: icon.getAttribute('data-icon'), color: iconStyle.color, size: Number.parseFloat(icon.getAttribute('data-icon-size')) } : null,
+    text: text ? { ...box(text), content: text.textContent, color: textStyle.color, fontSize: Number.parseFloat(textStyle.fontSize), fontWeight: textStyle.fontWeight, lineHeight: Number.parseFloat(textStyle.lineHeight), scrollWidth: text.scrollWidth, clientWidth: text.clientWidth } : null,
+    visibleAll: spans.map((span) => span.textContent),
+    sessions: sessionRows,
+    workspaceVisual: box(ownerWorkspace?.firstElementChild),
+    guide: box(guide),
+    guideColor: guide ? getComputedStyle(guide).backgroundColor : null,
+    block: box(block),
+    gap: nextTop !== null ? nextTop - block.getBoundingClientRect().bottom : null,
+    frame: frame ? { ...box(frame), scrollWidth: frame.scrollWidth, clientWidth: frame.clientWidth } : null,
+    document: { scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth, bodyScrollWidth: document.body.scrollWidth, innerWidth: window.innerWidth },
+  };
+}, { ariaLabel, visibleText, slotTestId: R73_ICON_SLOT });
+
+test('R73 compact idle row: ▸ N 个空闲 / ▾ 收起空闲 tight row aligns the chevron slot and text with the session icon/title columns, stays small muted grey, keeps touch target and zero overflow (1280/390 × light/dark)', { timeout: 360000 }, async () => {
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light', tag: '1280-light' },
+    { width: 1280, height: 900, theme: 'dark', tag: '1280-dark' },
+    { width: 390, height: 844, theme: 'light', tag: '390-light' },
+    { width: 390, height: 844, theme: 'dark', tag: '390-dark' },
+  ]) {
+    const tag = entry.tag;
+    const palette = R70_PALETTES[entry.theme];
+    const now = Date.now();
+    const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+    const project = makeProject('p-r73', '设备项目');
+    const mixed = makeWorkspace(project, 'w-r73-mixed', 'running', { title: '混合工作区', lastPromptAt: iso(0) });
+    const allIdle = makeWorkspace(project, 'w-r73-idle', 'done', { title: '全空闲工作区', lastPromptAt: iso(40) });
+    const tail = makeWorkspace(project, 'w-r73-tail', 'done', { title: '后续工作区', lastPromptAt: iso(50) });
+    const agents = [
+      makeAgent(mixed, 'r73-run', { title: '运行中的会话', status: 'running', lastActivityAt: iso(0) }),
+      makeAgent(mixed, 'r73-attn', { title: '有新结果的会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(1) }),
+      makeAgent(mixed, 'r73-idle-a', { title: '空闲一', status: 'idle', lastActivityAt: iso(10) }),
+      makeAgent(mixed, 'r73-idle-b', { title: '空闲二', status: 'closed', lastActivityAt: iso(20) }),
+      makeAgent(mixed, 'r73-idle-c', { title: '空闲三', status: 'idle', lastActivityAt: iso(30) }),
+      makeAgent(allIdle, 'r73-device-a', { title: '巡检空闲一', status: 'idle', lastActivityAt: iso(41) }),
+      makeAgent(allIdle, 'r73-device-b', { title: '巡检空闲二', status: 'idle', lastActivityAt: iso(42) }),
+    ];
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height }, { hasTouch: entry.width === 390 });
+    await applyTheme(page, entry.theme);
+    if (entry.width === 1280) await setFrameWidth(page, 1280);
+    await seedAndMount(page, {
+      prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [mixed.ref.key] }),
+      data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [mixed, allIdle, tail], agents },
+    });
+    await sessionRow(page, '运行中的会话').waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '展开 3 个空闲会话', exact: true }).waitFor({ state: 'visible' });
+
+    // Retired wording is gone from the DOM and accessible names.
+    assert.equal(await page.getByText(/查看全部|另有 \d+ 个空闲未列出|全部空闲/).count(), 0, `${tag}: no legacy 查看全部/static notice wording remains`);
+    assert.equal(await page.locator('[role="button"][aria-label*="查看全部"]').count(), 0, `${tag}: no accessible name mentions 查看全部`);
+    assert.equal(await page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true }).count(), 0);
+    assert.deepEqual(await sessionTitlesInOrder(page), ['运行中的会话', '有新结果的会话'], `${tag}: default expanded lists only non-idle rows before the micro-fold row`);
+
+    const collapsedToggle = page.getByRole('button', { name: '展开 3 个空闲会话', exact: true });
+    assert.equal(await collapsedToggle.count(), 1);
+    assert.equal(await collapsedToggle.isDisabled(), false, `${tag}: touch/click target is enabled`);
+    assert.equal(await page.getByText('3 个空闲', { exact: true }).count(), 1, `${tag}: visible copy is exactly "3 个空闲"`);
+    let geo = await readR73Toggle(page, '展开 3 个空闲会话', '3 个空闲');
+    assert.ok(geo?.toggle && geo?.slot && geo?.icon && geo?.text, `${tag}: collapsed micro-fold row paints glyph slot, chevron and text`);
+    assert.equal(geo.toggle.aria, '展开 3 个空闲会话', `${tag}: collapsed accessible name carries action + full count`);
+    assert.equal(geo.toggle.expandedAttr, 'false', `${tag}: aria-expanded=false while collapsed`);
+    assert.equal(geo.text.content, '3 个空闲', `${tag}: compact visible wording without 查看全部`);
+    assert.deepEqual(geo.visibleAll.filter((text) => text && text.trim()), ['3 个空闲'], `${tag}: only the compact text is rendered inside the button`);
+    assert.equal(geo.icon.name, 'ChevronRight', `${tag}: collapsed ▸ uses ChevronRight`);
+    assert.equal(geo.icon.color, palette.muted, `${tag}: chevron is secondary muted grey at rest`);
+    assert.equal(geo.text.color, palette.muted, `${tag}: label is soft muted grey at rest`);
+    assert.equal(geo.text.fontWeight, '400', `${tag}: regular weight, never bold`);
+    assert.ok(geo.icon.size <= 12, `${tag}: chevron is compact (${geo.icon.size}px)`);
+    assert.equal(geo.toggle.background, palette.transparent, `${tag}: resting row is transparent, no bright/green block`);
+    assert.equal(geo.toggle.borderWidth, '0px', `${tag}: no frame around the quiet row`);
+    for (const forbidden of [palette.accent, palette.warning, palette.danger, palette.running, palette.waiting]) {
+      assert.notEqual(geo.icon.color, forbidden, `${tag}: chevron never borrows bright semantic/accent colour`);
+      assert.notEqual(geo.text.color, forbidden, `${tag}: label never borrows bright semantic/accent colour`);
+    }
+
+    // Geometry: glyph slot shares the session status column; text shares the title column.
+    const firstRow = geo.sessions[0];
+    const secondRow = geo.sessions[1];
+    assert.ok(firstRow?.slot && secondRow?.slot, `${tag}: session rows measured`);
+    assert.ok(Math.abs(geo.slot.width - firstRow.slot.width) <= 0.01, `${tag}: chevron slot width equals rowGlyphBoxSize (${geo.slot.width} vs ${firstRow.slot.width})`);
+    assert.ok(Math.abs(geo.slot.height - firstRow.slot.height) <= 0.01, `${tag}: chevron slot height equals rowGlyphBoxSize`);
+    assert.ok(Math.abs(geo.slot.width - 17) <= 0.01, `${tag}: default scale slot is 17px (round(16 * 14/13))`);
+    for (const row of [firstRow, secondRow]) {
+      assert.ok(Math.abs(geo.slot.left - row.slot.left) <= 0.5, `${tag}: chevron slot left edge aligns with ${row.aria} status icon slot (${geo.slot.left} vs ${row.slot.left})`);
+      assert.ok(Math.abs(geo.slot.centerX - row.slot.centerX) <= 0.5, `${tag}: chevron slot center aligns with ${row.aria} status icon column`);
+      assert.ok(Math.abs(geo.icon.centerX - row.visual.centerX) <= 0.5, `${tag}: painted chevron center aligns with painted status glyph center (${geo.icon.centerX} vs ${row.visual.centerX})`);
+      assert.ok(Math.abs(geo.text.left - row.title.left) <= 0.75, `${tag}: label starts on the session title column (${geo.text.left} vs ${row.title.left})`);
+    }
+    const expectedPaddingLeft = entry.width === 390 ? 54 : 38; // 10 outer + 44 coarse arrow slot / 28 regular arrow slot
+    assert.ok(Math.abs(Number.parseFloat(geo.toggle.paddingLeft) - expectedPaddingLeft) <= 0.01, `${tag}: same top-level paddingLeft (${expectedPaddingLeft}px) as session rows (${geo.toggle.paddingLeft})`);
+    assert.equal(geo.toggle.gap, '7px', `${tag}: same 7px glyph-to-text gap as session rows`);
+    assert.ok(Math.abs(geo.text.fontSize - 11) <= 0.1, `${tag}: compact text renders at 11px at default host scale (smaller than the 13px session title)`);
+    assert.ok(geo.text.fontSize < 13, `${tag}: label is one size smaller than session titles`);
+    assert.ok(geo.text.lineHeight <= 15.1, `${tag}: compact line height (${geo.text.lineHeight})`);
+
+    // Vertical rhythm: tighter desktop row, mobile keeps a real 44px touch target.
+    if (entry.width === 390) assert.ok(geo.toggle.rect.height >= 44, `${tag}: coarse pointer keeps >=44px readable/clickable touch target (${geo.toggle.rect.height})`);
+    else {
+      assert.ok(geo.toggle.rect.height >= 23.5 && geo.toggle.rect.height <= 24.5, `${tag}: desktop micro-fold row tightens to 24px instead of the old 28px text button (${geo.toggle.rect.height})`);
+      assert.ok(geo.toggle.rect.height < 28, `${tag}: desktop row is tighter than a normal row`);
+      assert.ok(Math.abs(geo.sessions.at(-1).outer.bottom - geo.toggle.rect.top) <= 0.5, `${tag}: no added blank band between the last session row and the micro-fold row (${geo.sessions.at(-1).outer.bottom} vs ${geo.toggle.rect.top})`);
+      assert.ok(geo.text.top - geo.toggle.rect.top <= 5, `${tag}: desktop text sits tightly inside the 24px row (${geo.text.top - geo.toggle.rect.top}px above)`);
+    }
+    assert.ok(geo.toggle.rect.top >= geo.sessions.at(-1).outer.bottom - 0.5, `${tag}: micro-fold row follows the last listed session`);
+    assert.ok(geo.guide && geo.guide.width === 1, `${tag}: 1px guide stays in the arrow column`);
+    assert.ok(geo.toggle.rect.top >= geo.guide.top - 0.75 && geo.toggle.rect.bottom <= geo.guide.bottom + 0.75, `${tag}: guide covers the micro-fold row`);
+    assert.ok(Math.abs(geo.guide.bottom - geo.block.bottom) <= 0.75, `${tag}: guide reaches expanded block bottom`);
+    assert.equal(geo.guideColor, palette.border, `${tag}: guide keeps neutral border token`);
+    assert.ok(geo.gap >= 4 && geo.gap <= 10, `${tag}: 6px block-end gap preserved (${geo.gap})`);
+    assert.ok(geo.toggle.rect.right <= geo.frame.right + 0.5, `${tag}: toggle stays inside the sidebar frame`);
+    assert.ok(geo.text.scrollWidth <= Math.ceil(geo.text.clientWidth) + 1, `${tag}: compact label is never clipped/overflowing`);
+    assert.ok(geo.frame.scrollWidth <= geo.frame.clientWidth + 1, `${tag}: sidebar has no horizontal overflow`);
+    assert.ok(geo.document.scrollWidth <= geo.document.innerWidth + 1, `${tag}: document has no horizontal overflow`);
+    await shot(page, `r73-${tag}-collapsed.png`);
+
+    // Quiet hover/press feedback stays neutral (surface2 wash + foreground lift), never accent.
+    await collapsedToggle.hover();
+    await settleFrames(page);
+    let hovered = await readR73Toggle(page, '展开 3 个空闲会话', '3 个空闲');
+    assert.equal(hovered.toggle.background, palette.surface2, `${tag}: hovering adds only a faint neutral surface2 wash`);
+    assert.equal(hovered.text.color, palette.foreground, `${tag}: hover gently lifts text to foreground`);
+    assert.equal(hovered.icon.color, palette.foreground, `${tag}: hover gently lifts chevron to foreground`);
+    assert.equal(hovered.toggle.rect.left, geo.toggle.rect.left, `${tag}: hover never moves the row`);
+    assert.equal(hovered.toggle.rect.height, geo.toggle.rect.height);
+    await page.mouse.move(1, 1);
+    await settleFrames(page);
+    let restored = await readR73Toggle(page, '展开 3 个空闲会话', '3 个空闲');
+    assert.equal(restored.toggle.background, palette.transparent, `${tag}: leaving restores transparent rest state`);
+    assert.equal(restored.text.color, palette.muted);
+    assert.equal(restored.icon.color, palette.muted);
+
+    // Real click expands idle rows: ▾ + 收起空闲, same slot/text geometry.
+    await collapsedToggle.click();
+    await sessionRow(page, '空闲三').waitFor({ state: 'visible' });
+    const expandedToggle = page.getByRole('button', { name: '收起 3 个空闲会话', exact: true });
+    await expandedToggle.waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('收起空闲', { exact: true }).count(), 1, `${tag}: expanded visible copy is exactly 收起空闲`);
+    assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 0, `${tag}: accessible name keeps the count and action`);
+    geo = await readR73Toggle(page, '收起 3 个空闲会话', '收起空闲');
+    assert.equal(geo.toggle.expandedAttr, 'true', `${tag}: aria-expanded=true while expanded`);
+    assert.equal(geo.text.content, '收起空闲');
+    assert.equal(geo.text.color, palette.muted, `${tag}: expanded label returns to muted grey`);
+    assert.equal(geo.icon.name, 'ChevronDown', `${tag}: expanded ▾ uses ChevronDown`);
+    assert.equal(geo.icon.color, palette.muted, `${tag}: expanded chevron is muted grey, never bright/green`);
+    assert.equal(geo.icon.size, restored.icon.size, `${tag}: same compact chevron glyph size in both states`);
+    assert.equal(geo.text.fontSize, restored.text.fontSize, `${tag}: same compact font size in both states`);
+    assert.equal(geo.toggle.rect.height, restored.toggle.rect.height, `${tag}: same row height in both states`);
+    assert.ok(Math.abs(geo.slot.left - restored.slot.left) <= 0.01 && Math.abs(geo.slot.centerX - restored.slot.centerX) <= 0.01, `${tag}: glyph slot does not jump between ▸ and ▾`);
+    assert.equal(geo.sessions.length, 5, `${tag}: all five rows incl three idle rows are listed`);
+    assert.deepEqual(geo.sessions.map((row) => row.aria.split('，')[0]), ['打开会话 运行中的会话', '打开会话 有新结果的会话', '打开会话 空闲一', '打开会话 空闲二', '打开会话 空闲三']);
+    for (const row of geo.sessions) {
+      assert.ok(Math.abs(geo.slot.left - row.slot.left) <= 0.5, `${tag}: expanded chevron slot stays aligned with ${row.aria}`);
+      assert.ok(Math.abs(geo.icon.centerX - row.visual.centerX) <= 0.5, `${tag}: expanded chevron visually centers on status glyph column`);
+      assert.ok(Math.abs(geo.text.left - row.title.left) <= 0.75, `${tag}: expanded label stays on the title column`);
+    }
+    assert.ok(geo.toggle.rect.top >= geo.guide.top - 0.75 && geo.toggle.rect.bottom <= geo.guide.bottom + 0.75, `${tag}: guide spans through expanded micro-fold row`);
+    assert.ok(Math.abs(geo.guide.bottom - geo.block.bottom) <= 0.75);
+    assert.ok(geo.toggle.rect.right <= geo.frame.right + 0.5 && geo.frame.scrollWidth <= geo.frame.clientWidth + 1, `${tag}: expanded row causes no horizontal overflow`);
+    assert.ok(geo.text.scrollWidth <= Math.ceil(geo.text.clientWidth) + 1);
+    await shot(page, `r73-${tag}-expanded.png`);
+
+    // Real click collapses idle again: back to ▸ + N 个空闲.
+    await expandedToggle.click();
+    await sessionRow(page, '空闲三').waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: '展开 3 个空闲会话', exact: true }).waitFor({ state: 'visible' });
+    const back = await readR73Toggle(page, '展开 3 个空闲会话', '3 个空闲');
+    assert.equal(back.icon.name, 'ChevronRight');
+    assert.equal(back.toggle.expandedAttr, 'false');
+    assert.equal(back.text.content, '3 个空闲');
+    assert.ok(Math.abs(back.slot.left - restored.slot.left) <= 0.01);
+
+    // All-idle workspace uses the identical compact micro-fold row and alignment.
+    await page.getByRole('button', { name: '展开会话 全空闲工作区', exact: true }).click();
+    const idleCollapsed = page.getByRole('button', { name: '展开 2 个空闲会话', exact: true });
+    await idleCollapsed.waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('2 个空闲', { exact: true }).count(), 1, `${tag}: all-idle collapsed copy is "2 个空闲"`);
+    assert.equal(await sessionRow(page, '巡检空闲一').count(), 0, `${tag}: expanding all-idle workspace still lists no done rows before the explicit toggle`);
+    let idleGeo = await readR73Toggle(page, '展开 2 个空闲会话', '2 个空闲');
+    assert.ok(idleGeo?.workspaceVisual && idleGeo.slot, `${tag}: all-idle owner workspace glyph measured`);
+    assert.equal(idleGeo.icon.name, 'ChevronRight');
+    assert.equal(idleGeo.icon.color, palette.muted);
+    assert.equal(idleGeo.text.color, palette.muted);
+    assert.equal(idleGeo.text.content, '2 个空闲');
+    assert.ok(Math.abs(idleGeo.slot.left - idleGeo.workspaceVisual.left) <= 0.5, `${tag}: all-idle chevron slot left aligns with the workspace status glyph column (${idleGeo.slot.left} vs ${idleGeo.workspaceVisual.left})`);
+    assert.ok(Math.abs(idleGeo.icon.centerX - idleGeo.workspaceVisual.centerX) <= 0.5, `${tag}: all-idle chevron center aligns with workspace/session status glyph column`);
+    assert.ok(Math.abs(idleGeo.slot.width - geo.slot.width) <= 0.01, `${tag}: all-idle glyph slot uses the same rowGlyphBoxSize`);
+    assert.ok(Math.abs(idleGeo.slot.left - geo.slot.left) <= 0.5, `${tag}: all-idle and mixed workspaces share identical slot x`);
+    assert.ok(Math.abs(idleGeo.text.left - geo.text.left) <= 0.5, `${tag}: all-idle and mixed workspaces share identical text x`);
+    assert.equal(idleGeo.text.fontSize, geo.text.fontSize, `${tag}: all-idle uses the same smaller font`);
+    assert.equal(idleGeo.toggle.rect.height, geo.toggle.rect.height, `${tag}: all-idle uses the same compact height`);
+    assert.equal(idleGeo.toggle.background, palette.transparent);
+    assert.equal(idleGeo.toggle.expandedAttr, 'false');
+    assert.equal(idleGeo.sessions.length, 0, `${tag}: no session rows render in the all-idle block before click`);
+    assert.ok(idleGeo.guide && idleGeo.toggle.rect.top >= idleGeo.guide.top - 0.75 && idleGeo.toggle.rect.bottom <= idleGeo.guide.bottom + 0.75, `${tag}: guide covers all-idle micro-fold row`);
+    assert.ok(Math.abs(idleGeo.guide.bottom - idleGeo.block.bottom) <= 0.75);
+    assert.ok(idleGeo.toggle.rect.right <= idleGeo.frame.right + 0.5 && idleGeo.frame.scrollWidth <= idleGeo.frame.clientWidth + 1, `${tag}: all-idle row no horizontal overflow`);
+    await shot(page, `r73-${tag}-all-idle-collapsed.png`);
+
+    await idleCollapsed.click();
+    await sessionRow(page, '巡检空闲二').waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '收起 2 个空闲会话', exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('收起空闲', { exact: true }).count(), 1, `${tag}: all-idle expanded shows the single compact 收起空闲 copy`);
+    idleGeo = await readR73Toggle(page, '收起 2 个空闲会话', '收起空闲');
+    assert.equal(idleGeo.icon.name, 'ChevronDown');
+    assert.equal(idleGeo.icon.color, palette.muted);
+    assert.equal(idleGeo.text.color, palette.muted);
+    assert.equal(idleGeo.sessions.length, 2, `${tag}: all-idle explicit expansion reveals its two official done rows`);
+    assert.deepEqual(idleGeo.sessions.map((row) => row.aria.split('，')[0]), ['打开会话 巡检空闲一', '打开会话 巡检空闲二']);
+    for (const row of idleGeo.sessions) {
+      assert.ok(Math.abs(idleGeo.slot.left - row.slot.left) <= 0.5, `${tag}: all-idle expanded chevron slot aligns with idle row status glyph slot`);
+      assert.ok(Math.abs(idleGeo.icon.centerX - row.visual.centerX) <= 0.5, `${tag}: all-idle expanded chevron center aligns with idle status glyph center`);
+      assert.ok(Math.abs(idleGeo.text.left - row.title.left) <= 0.75, `${tag}: all-idle expanded label aligns with idle row title column`);
+    }
+    assert.ok(idleGeo.toggle.rect.top >= idleGeo.guide.top - 0.75 && idleGeo.toggle.rect.bottom <= idleGeo.guide.bottom + 0.75, `${tag}: all-idle guide spans revealed idle rows and micro-fold row`);
+    assert.ok(Math.abs(idleGeo.guide.bottom - idleGeo.block.bottom) <= 0.75);
+    assert.ok(idleGeo.toggle.rect.right <= idleGeo.frame.right + 0.5 && idleGeo.frame.scrollWidth <= idleGeo.frame.clientWidth + 1, `${tag}: all-idle expanded no horizontal overflow`);
+    await shot(page, `r73-${tag}-all-idle-expanded.png`);
+    await page.getByRole('button', { name: '收起 2 个空闲会话', exact: true }).click();
+    await sessionRow(page, '巡检空闲二').waitFor({ state: 'detached' });
+    await idleCollapsed.waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('2 个空闲', { exact: true }).count(), 1);
+    assert.deepEqual(errors, [], `${tag}: no page errors across R73 flow`);
+    await page.close();
+  }
+});
+
+const R50_CHOICES_KEY = 'session-workbench-choices';
+
+function r50ChoicesDoc({ expiresAt, archivedAt = null, submission = null, resolved = null, cardId = 'card-1', extraCards = {} } = {}) {
+  return {
+    version: 1,
+    agentId: 'ignored-by-sidebar',
+    nextSeq: 3,
+    archivedAt,
+    updatedAt: Date.now(),
+    cards: {
+      [cardId]: {
+        cardId,
+        inputKey: '确认下一步',
+        title: '确认下一步',
+        mode: 'multi',
+        allowNote: false,
+        groups: [],
+        items: [{ id: 'yes', label: '继续' }],
+        actions: [{ id: 'submit', label: '提交', kind: 'primary', submitsSelections: true }],
+        createdAt: Date.now() - 1000,
+        expiresAt,
+        submission,
+        resolved,
+      },
+      ...extraCards,
+    },
+  };
+}
+function r50PendingMeta(expiresAt, overrides = {}) {
+  return { [R50_CHOICES_KEY]: r50ChoicesDoc({ expiresAt, ...overrides }) };
+}
+
+const readR50WorkspaceVisual = (page, title) => page.evaluate(({ title }) => {
+  const buttons = [...document.querySelectorAll('[role="button"]')];
+  const button = buttons.find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${title}，`));
+  if (!button) return null;
+  const slot = button.firstElementChild;
+  const icon = slot?.querySelector('[data-icon]');
+  const spinner = slot?.querySelector('[data-activity-indicator="true"]');
+  const badge = button.parentElement?.querySelector('[data-testid="workspace-session-count"]');
+  const spans = badge ? [...badge.querySelectorAll('span')] : [];
+  return {
+    aria: button.getAttribute('aria-label') ?? '',
+    glyph: icon ? icon.getAttribute('data-icon') : null,
+    glyphColor: icon ? getComputedStyle(icon).color : null,
+    spinner: Boolean(spinner),
+    spinnerColor: spinner ? getComputedStyle(spinner).borderTopColor : null,
+    countText: spans.map((span) => span.textContent).join(''),
+    countColors: spans.map((span) => getComputedStyle(span).color),
+    rowBackground: getComputedStyle(button.parentElement).backgroundColor,
+  };
+}, { title });
+
+const readR50HeaderVisual = (page, ariaPrefix, testId) => page.evaluate(({ ariaPrefix, testId }) => {
+  const button = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(ariaPrefix));
+  if (!button) return null;
+  const badge = button.querySelector(`[data-testid="${testId}"]`);
+  const spans = badge ? [...badge.querySelectorAll('span')] : [];
+  const alert = button.querySelector('[data-icon="AlertCircle"]');
+  const spinner = button.querySelector('[data-activity-indicator="true"]');
+  return {
+    aria: button.getAttribute('aria-label') ?? '',
+    text: spans.map((span) => span.textContent).join(''),
+    colors: spans.map((span) => getComputedStyle(span).color),
+    alertColor: alert ? getComputedStyle(alert).color : null,
+    spinnerColor: spinner ? getComputedStyle(spinner).borderTopColor : null,
+  };
+}, { ariaPrefix, testId });
+
+const readR50StatusSections = (page) => page.evaluate(() => [...document.querySelectorAll('[role="button"]')]
+  .filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('切换状态 '))
+  .map((header) => {
+    const aria = header.getAttribute('aria-label') ?? '';
+    const label = aria.slice('切换状态 '.length).split('，')[0];
+    const outer = header.parentElement;
+    const container = outer.children[1];
+    const badge = header.querySelector('[data-testid="status-count"]');
+    const spans = badge ? [...badge.querySelectorAll('span')] : [];
+    const alert = header.querySelector('[data-icon="AlertCircle"]');
+    const spinner = header.querySelector('[data-activity-indicator="true"]');
+    const titles = container
+      ? [...container.querySelectorAll('[role="button"]')]
+        .filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 '))
+        .map((node) => node.getAttribute('aria-label').slice('打开工作区 '.length).split('，')[0])
+      : [];
+    return {
+      label,
+      aria,
+      text: spans.map((span) => span.textContent).join(''),
+      colors: spans.map((span) => getComputedStyle(span).color),
+      alertColor: alert ? getComputedStyle(alert).color : null,
+      spinnerColor: spinner ? getComputedStyle(spinner).borderTopColor : null,
+      titles,
+    };
+  }));
+
+test('R50 pending choices: top-level running/waiting/attention/done/failed sessions pending choices all promote to orange needs_input across session rows, workspace glyph/count, pinned/project/host headers and status grouping/sorting (1280/390 × light/dark)', { timeout: 360000 }, async () => {
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light', tag: '1280-light' },
+    { width: 1280, height: 900, theme: 'dark', tag: '1280-dark' },
+    { width: 390, height: 844, theme: 'light', tag: '390-light' },
+    { width: 390, height: 844, theme: 'dark', tag: '390-dark' },
+  ]) {
+    const tag = entry.tag;
+    const palette = R70_PALETTES[entry.theme];
+    const warning = entry.theme === 'dark' ? 'rgb(245, 158, 11)' : 'rgb(217, 119, 6)';
+    assert.equal(palette.warning, warning);
+    const now = Date.now();
+    const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+    const expiresAt = now + 3_600_000;
+    const project = makeProject('p-r50', '待确认项目');
+    // Native host indicators deliberately differ from needs_input; every pending top-level session must still promote the workspace.
+    const wsRunning = makeWorkspace(project, 'w-r50-running', 'running', { title: '运行待确认', lastPromptAt: iso(10) });
+    const wsWaiting = makeWorkspace(project, 'w-r50-waiting', 'waiting', { title: '等待待确认', lastPromptAt: iso(20) });
+    const wsAttention = makeWorkspace(project, 'w-r50-attention', 'attention', { title: '待查看待确认', lastPromptAt: iso(30) });
+    const wsDone = makeWorkspace(project, 'w-r50-done', 'done', { title: '完成待确认', lastPromptAt: iso(40) });
+    const wsFailed = makeWorkspace(project, 'w-r50-failed', 'failed', { title: '出错待确认', lastPromptAt: iso(50) });
+    const wsPinned = makeWorkspace(project, 'w-r50-pinned', 'attention', { title: '置顶待确认', pinnedAt: iso(0), lastPromptAt: iso(0) });
+    const wsControl = makeWorkspace(project, 'w-r50-control', 'running', { title: '对照运行中', lastPromptAt: iso(1) });
+    const pendingSpecs = [
+      [wsRunning, 'run-pending', '运行中待确认会话', { status: 'running', lastActivityAt: iso(1) }],
+      [wsWaiting, 'wait-pending', '等待中待确认会话', { status: 'idle', waitingOn: 2, lastActivityAt: iso(2) }],
+      [wsAttention, 'attn-pending', '待查看待确认会话', { status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(3) }],
+      [wsDone, 'done-pending', '空闲中待确认会话', { status: 'idle', lastActivityAt: iso(4) }],
+      [wsFailed, 'failed-pending', '出错中待确认会话', { status: 'error', requiresAttention: true, attentionReason: 'error', lastActivityAt: iso(5) }],
+      [wsPinned, 'pinned-pending', '置顶待确认会话', { status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(6) }],
+    ];
+    const agents = pendingSpecs.map(([workspace, id, title, patch]) => makeAgent(workspace, id, { title, ...patch, metadata: r50PendingMeta(expiresAt) }));
+    agents.push(makeAgent(wsControl, 'control-running', { title: '对照运行会话', status: 'running', lastActivityAt: iso(0) }));
+    const data = {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [wsRunning, wsWaiting, wsAttention, wsDone, wsFailed, wsPinned, wsControl],
+      agents,
+    };
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height }, { hasTouch: entry.width === 390 });
+    await applyTheme(page, entry.theme);
+    if (entry.width === 1280) await setFrameWidth(page, 1280);
+    await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host' }), data });
+    // Complete subscription arrives asynchronously; wait for the final promoted workspace aria.
+    await page.getByRole('button', { name: /^打开工作区 运行待确认，等待输入，1 个活跃，共 1 个会话$/ }).waitFor({ state: 'visible' });
+
+    // Folded workspaces: every pending workspace icon/count is orange even though the host indicator stayed native.
+    for (const [workspace, , , patch] of pendingSpecs) {
+      const title = workspace.title;
+      const visual = await readR50WorkspaceVisual(page, title);
+      assert.ok(visual, `${tag} ${title}: workspace row rendered while folded`);
+      assert.equal(visual.aria, `打开工作区 ${title}，等待输入，1 个活跃，共 1 个会话`, `${tag} ${title}: folded workspace announces effective needs_input and active count`);
+      assert.equal(visual.glyph, 'AlertCircle', `${tag} ${title}: folded workspace glyph upgrades from native ${workspace.indicator} to warning needs_input`);
+      assert.equal(visual.glyphColor, warning, `${tag} ${title}: folded workspace glyph is orange`);
+      assert.equal(visual.spinner, false, `${tag} ${title}: native running/done glyph is replaced, not layered`);
+      assert.equal(visual.countText, '1/1', `${tag} ${title}: pending session is active of one visible top-level session`);
+      assert.equal(visual.countColors[0], warning, `${tag} ${title}: workspace count numerator is orange`);
+      assert.equal(visual.countColors[1], palette.muted, `${tag} ${title}: denominator stays muted`);
+      if (workspace.indicator === 'done') assert.ok(visual.rowBackground !== palette.transparent, `${tag} ${title}: promoted workspace row carries the subtle status tint`);
+      void patch;
+    }
+    const controlFolded = await readR50WorkspaceVisual(page, '对照运行中');
+    assert.equal(controlFolded.aria, '打开工作区 对照运行中，运行中，1 个活跃，共 1 个会话', `${tag}: control workspace without pending choices stays native running`);
+    assert.equal(controlFolded.spinner, true, `${tag}: control keeps its native running spinner`);
+    assert.equal(controlFolded.spinnerColor, palette.running, `${tag}: control keeps running blue`);
+    assert.equal(controlFolded.glyph, null, `${tag}: control never shows warning glyph`);
+    assert.equal(controlFolded.countText, '1/1');
+    assert.equal(controlFolded.countColors[0], palette.running, `${tag}: control count stays blue`);
+
+    // Sorting: running-first uses effective indicators, so every pending workspace (even native done with old activity) outranks the newer native running control.
+    const foldedOrder = await page.evaluate(() => [...document.querySelectorAll('[role="button"][aria-label^="打开工作区 "]')].map((node) => node.getAttribute('aria-label').slice('打开工作区 '.length).split('，')[0]));
+    const uniqueOrder = [...new Set(foldedOrder)];
+    assert.equal(uniqueOrder[0], '置顶待确认', `${tag}: pinned section leads the list`);
+    assert.equal(uniqueOrder.at(-1), '对照运行中', `${tag}: only the native running control trails all promoted workspaces despite being the most recent non-pinned workspace`);
+    for (const [workspace] of pendingSpecs) assert.ok(uniqueOrder.indexOf(workspace.title) < uniqueOrder.indexOf('对照运行中'), `${tag} ${workspace.title}: pending workspace sorts before native running control`);
+    assert.equal(foldedOrder.filter((title) => title === '置顶待确认').length, 2, `${tag}: pinned workspace renders in pinned section and project copy`);
+
+    // Pinned/project/host header counts all roll up the same orange needs_input lead.
+    const pinnedHeader = await readR50HeaderVisual(page, '切换置顶分组', 'pinned-count');
+    assert.equal(pinnedHeader.text, '1/1', `${tag}: pinned header sums its promoted workspace`);
+    assert.equal(pinnedHeader.colors[0], warning, `${tag}: pinned header active numerator orange`);
+    const projectHeader = await readR50HeaderVisual(page, '切换项目 待确认项目，', 'project-count');
+    assert.equal(projectHeader.text, '7/7', `${tag}: project header sums six promoted + one native running active sessions`);
+    assert.equal(projectHeader.colors[0], warning, `${tag}: project count numerator orange`);
+    assert.equal(projectHeader.alertColor, warning, `${tag}: project header glyph upgrades to orange needs_input when a member workspace leads with needs_input`);
+    const hostHeader = await readR50HeaderVisual(page, '主机 公司-pc，', 'host-count');
+    assert.equal(hostHeader.text, '7/7', `${tag}: host header sums all top-level sessions`);
+    assert.equal(hostHeader.colors[0], warning, `${tag}: host count numerator orange`);
+    await shot(page, `r50-${tag}-folded-workspaces.png`);
+
+    // Expand every workspace through real arrow clicks.
+    for (const title of ['运行待确认', '等待待确认', '待查看待确认', '完成待确认', '出错待确认', '置顶待确认', '对照运行中']) {
+      const arrow = page.getByRole('button', { name: `展开会话 ${title}`, exact: true }).first();
+      await arrow.click();
+      await page.getByRole('button', { name: `折叠会话 ${title}`, exact: true }).first().waitFor({ state: 'visible' });
+    }
+    // Native done workspace becomes listed automatically because its only session is effectively needs_input.
+    for (const [, , sessionTitle] of pendingSpecs) {
+      await page.getByRole('button', { name: new RegExp(`^打开会话 ${sessionTitle}，需处理，`) }).first().waitFor({ state: 'visible' });
+    }
+    for (const [workspace, , sessionTitle, patch] of pendingSpecs) {
+      const visual = await readSessionVisual(page, sessionTitle);
+      assert.ok(visual.aria.startsWith(`打开会话 ${sessionTitle}，需处理，`), `${tag} ${sessionTitle}: accessible status is official 需处理 (${visual.aria})`);
+      assert.ok(visual.icons.includes('AlertCircle'), `${tag} ${sessionTitle}: warning icon rendered`);
+      assert.equal(visual.alertColor, warning, `${tag} ${sessionTitle}: session icon is orange from native ${patch.status}${patch.waitingOn ? ` waitingOn=${patch.waitingOn}` : ''}`);
+      assert.equal(visual.spinner, 0, `${tag} ${sessionTitle}: promoted row no longer uses spinner`);
+      assert.equal(visual.dots, 0, `${tag} ${sessionTitle}: promoted row no longer uses unread dot`);
+      assert.equal(visual.icons.includes('Circle'), false, `${tag} ${sessionTitle}: promoted native done row no longer uses idle circle`);
+      const count = await workspaceRowCount(page, workspace.title);
+      assert.equal(count?.text, '1/1', `${tag} ${workspace.title}: expanded pending workspace stays 1 active / 1 total`);
+      assert.equal(count?.spans[0].color, warning, `${tag} ${workspace.title}: expanded pending workspace numerator stays orange`);
+      assert.ok(count?.aria.includes('，等待输入，'), `${tag} ${workspace.title}: expanded workspace aria stays effective needs_input`);
+    }
+    const controlSession = await readSessionVisual(page, '对照运行会话');
+    assert.ok(controlSession.aria.startsWith('打开会话 对照运行会话，运行中，'));
+    assert.equal(controlSession.spinner, 1, `${tag}: control session keeps its real running spinner`);
+    assert.equal(controlSession.alertColor, null);
+    assert.equal(controlSession.spinnerColor, palette.running);
+    assert.equal(controlSession.icons.includes('AlertCircle'), false);
+    const pinnedSessionCount = await page.locator('[role="button"][aria-label^="打开会话 置顶待确认会话，需处理，"]').count();
+    assert.equal(pinnedSessionCount, 2, `${tag}: pinned promoted session renders orange in both pinned and project copies`);
+    await shot(page, `r50-${tag}-expanded-sessions.png`);
+
+    // Status view: grouping and header glyph/count use the effective indicator.
+    await page.getByRole('button', { name: '按状态', exact: true }).click();
+    await page.getByRole('button', { name: /^切换状态 等待输入，/ }).waitFor({ state: 'visible' });
+    const sections = await readR50StatusSections(page);
+    assert.deepEqual(sections.map((section) => section.label), ['等待输入', '运行中'], `${tag}: pending workspaces move from running/waiting/attention/failed/done groups into the needs_input group; only native running control stays in 运行中`);
+    assert.deepEqual(sections[0].titles.slice().sort(), ['完成待确认', '待查看待确认', '等待待确认', '出错待确认', '运行待确认'].sort(), `${tag}: all five non-pinned pending workspaces are grouped under needs_input regardless of native indicator`);
+    assert.ok(!sections[0].titles.includes('置顶待确认') && !sections[0].titles.includes('对照运行中'), `${tag}: pinned section is separate and control is not promoted`);
+    assert.equal(sections[0].alertColor, warning, `${tag}: needs_input status header glyph is orange`);
+    assert.equal(sections[0].text, '5/5', `${tag}: needs_input status header sums the five promoted workspace sessions`);
+    assert.equal(sections[0].colors[0], warning, `${tag}: needs_input status header count orange`);
+    assert.deepEqual(sections[1].titles, ['对照运行中'], `${tag}: running status group holds only the native running control`);
+    assert.equal(sections[1].spinnerColor, palette.running, `${tag}: running status header keeps native blue spinner`);
+    assert.equal(sections[1].text, '1/1');
+    assert.equal(sections[1].colors[0], palette.running, `${tag}: running status header count stays blue`);
+    const statusPinned = await readR50HeaderVisual(page, '切换置顶分组', 'pinned-count');
+    assert.equal(statusPinned.text, '1/1', `${tag}: pinned header still rolls up orange in status view`);
+    assert.equal(statusPinned.colors[0], warning);
+    const statusPinnedWorkspace = await readR50WorkspaceVisual(page, '置顶待确认');
+    assert.equal(statusPinnedWorkspace.glyph, 'AlertCircle');
+    assert.equal(statusPinnedWorkspace.glyphColor, warning, `${tag}: pinned workspace row stays orange in status view`);
+    const frameOverflow = await page.evaluate(() => {
+      const frame = document.querySelector('[data-testid="sidebar-view-frame"]');
+      return { frameScroll: frame.scrollWidth, frameClient: frame.clientWidth, docScroll: document.documentElement.scrollWidth, innerWidth: window.innerWidth };
+    });
+    assert.ok(frameOverflow.frameScroll <= frameOverflow.frameClient + 1, `${tag}: status view has no horizontal overflow`);
+    assert.ok(frameOverflow.docScroll <= frameOverflow.innerWidth + 1, `${tag}: document has no horizontal overflow`);
+    await shot(page, `r50-${tag}-status-view.png`);
+    assert.deepEqual(errors, [], `${tag}: no page errors in R50 pending choices flow`);
+    await page.close();
+  }
+});
+
+test('R50 pending choices lifecycle: live agent_update submission (sendFailed:true), resolved withdrawal and immediate/auto expiry restore the exact official state; earliest expiry timer alone leaves orange with no new update/RPC; pending child sessions never pollute; corrupt metadata degrades safely', { timeout: 90000 }, async () => {
+  const warning = 'rgb(217, 119, 6)';
+  const runningColor = 'rgb(37, 99, 235)';
+  const now = Date.now();
+  const iso = (msAgo) => new Date(now - msAgo).toISOString();
+  const expiresA = now + 6500;
+  const project = makeProject('p-r50-dyn', '动态确认项目');
+  const wsRun = makeWorkspace(project, 'w-dyn-run', 'running', { title: '动态运行工作区', lastPromptAt: iso(0) });
+  const wsDone = makeWorkspace(project, 'w-dyn-done', 'done', { title: '动态完成工作区', lastPromptAt: iso(1000) });
+  const wsChildOnly = makeWorkspace(project, 'w-dyn-child', 'done', { title: '仅子会话工作区', lastPromptAt: iso(2000) });
+  const wsControl = makeWorkspace(project, 'w-dyn-control', 'running', { title: '宿主对照工作区', lastPromptAt: iso(3000) });
+  const sessionA = (metadata = r50PendingMeta(expiresA)) => makeAgent(wsRun, 'dyn-a', { title: '运行待确认', status: 'running', lastActivityAt: iso(0), metadata });
+  const sessionB = (metadata) => makeAgent(wsDone, 'dyn-b', { title: '完成待确认', status: 'idle', lastActivityAt: iso(10), metadata });
+  const childC = makeAgent(wsRun, 'dyn-c', { title: '同区子会话待确认', status: 'running', parentAgent: agentRefFor('h1', 'dyn-a'), lastActivityAt: iso(1), metadata: r50PendingMeta(now + 3_600_000) });
+  const childD = makeAgent(wsChildOnly, 'dyn-d', { title: '孤立子会话待确认', status: 'running', parentAgent: agentRefFor('h1', 'dyn-a'), lastActivityAt: iso(2), metadata: r50PendingMeta(now + 3_600_000) });
+  const controlE = makeAgent(wsControl, 'dyn-e', { title: '宿主运行会话', status: 'running', lastActivityAt: iso(0) });
+  const data = {
+    hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+    projects: [project],
+    workspaces: [wsRun, wsDone, wsChildOnly, wsControl],
+    agents: [sessionA(), sessionB(r50PendingMeta(now + 3_600_000)), childC, childD, controlE],
+  };
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [wsRun.ref.key, wsDone.ref.key, wsControl.ref.key] }), data });
+  await page.getByRole('button', { name: /^打开会话 运行待确认，需处理，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 完成待确认，需处理，/ }).waitFor({ state: 'visible' });
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 动态运行工作区，等待输入，')));
+  const seedAgents = (agents) => page.evaluate((next) => window.fixture.seed({ agents: next }), agents);
+  const agentApiCalls = () => page.evaluate(() => window.fixture.agentApi.calls.length);
+  const apiCallsAtStart = await agentApiCalls();
+  const assertNoChildPollution = async (stage) => {
+    assert.equal(await sessionRow(page, '同区子会话待确认').count(), 0, `${stage}: pending child in same workspace is never listed`);
+    assert.equal(await sessionRow(page, '孤立子会话待确认').count(), 0, `${stage}: pending only-child is never listed`);
+    assert.equal(await page.getByText('同区子会话待确认', { exact: true }).count(), 0, `${stage}: child title absent from DOM`);
+    assert.equal(await page.getByText('孤立子会话待确认', { exact: true }).count(), 0, `${stage}: orphan child title absent from DOM`);
+    assert.equal(await workspaceRowCount(page, '仅子会话工作区'), null, `${stage}: workspace with only a pending child has no badge`);
+    assert.equal(await page.getByRole('button', { name: '展开会话 仅子会话工作区', exact: true }).count(), 0, `${stage}: pending-only-child workspace gets no arrow`);
+    const childOnlyWorkspace = await readR50WorkspaceVisual(page, '仅子会话工作区');
+    assert.equal(childOnlyWorkspace.glyph, 'Check', `${stage}: only-child workspace keeps its native done check glyph`);
+    assert.notEqual(childOnlyWorkspace.glyph, 'AlertCircle', `${stage}: only-child workspace never upgrades to warning glyph`);
+    assert.equal(childOnlyWorkspace.aria, '打开工作区 仅子会话工作区，已完成', `${stage}: only-child workspace keeps native done semantics`);
+    const runWorkspace = await readR50WorkspaceVisual(page, '动态运行工作区');
+    assert.equal(runWorkspace.countText, '1/1', `${stage}: pending child is not counted in its parent workspace denominator or numerator`);
+    assert.equal(runWorkspace.glyph, 'AlertCircle', `${stage}: parent workspace is orange only because its top-level running session is pending`);
+    assert.equal(runWorkspace.glyphColor, warning);
+    const runRow = await readSessionVisual(page, '运行待确认');
+    assert.ok(runRow.aria.startsWith('打开会话 运行待确认，需处理，'));
+    assert.equal(runRow.alertColor, warning);
+    const controlWs = await readR50WorkspaceVisual(page, '宿主对照工作区');
+    assert.equal(controlWs.glyph, null, `${stage}: control workspace with running child pending stays native running`);
+    assert.equal(controlWs.spinner, true);
+    assert.equal(controlWs.countText, '1/1', `${stage}: control workspace counts only its top-level running session`);
+    assert.equal(controlWs.countColors[0], runningColor);
+  };
+  await assertNoChildPollution('initial');
+
+  // B pending native done → submitted with sendFailed:true is NOT awaiting confirmation anymore → native done restored immediately.
+  const sentFailedMeta = r50PendingMeta(now + 3_600_000, { submission: { action: 'submit', selectedIds: ['yes'], messageId: 'msg-failed', submittedAt: Date.now(), sendFailed: true } });
+  await seedAgents([sessionA(), sessionB(sentFailedMeta), childC, childD, controlE]);
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
+  assert.equal(await sessionRow(page, '完成待确认').count(), 0, 'submitted sendFailed:true card no longer counts as pending; native done row hides again in default list');
+  let doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
+  assert.ok(doneWs.aria.startsWith('打开工作区 动态完成工作区，已完成，0 个活跃，共 1 个会话'), `submission restores native done workspace: ${doneWs.aria}`);
+  assert.equal(doneWs.glyph, 'Check', 'restored native done workspace shows its native check glyph again');
+  assert.notEqual(doneWs.glyph, 'AlertCircle', 'restored native done workspace no longer shows warning');
+  assert.equal(doneWs.countText, '1', 'restored native done workspace shows grey total only');
+  assert.equal(doneWs.countColors[0], 'rgb(113, 113, 122)');
+  let doneHeader = await readR50HeaderVisual(page, '切换项目 动态确认项目，', 'project-count');
+  assert.equal(doneHeader.alertColor, warning, 'A still pending keeps project orange even after B clears');
+  assert.equal(doneHeader.text, '2/3', 'A running + control E running active; B native done idle; pending children are excluded from the top-level total');
+
+  // Pending again via live update → orange returns; resolved withdrawal clears to native done immediately.
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(now + 3_600_000)), childC, childD, controlE]);
+  await page.getByRole('button', { name: /^打开会话 完成待确认，需处理，/ }).waitFor({ state: 'visible' });
+  doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
+  assert.equal(doneWs.glyph, 'AlertCircle');
+  assert.equal(doneWs.glyphColor, warning);
+  const withdrawnMeta = r50PendingMeta(now + 3_600_000, { resolved: { at: Date.now(), reason: 'withdrawn' } });
+  await seedAgents([sessionA(), sessionB(withdrawnMeta), childC, childD, controlE]);
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
+  assert.equal(await sessionRow(page, '完成待确认').count(), 0, 'resolved/withdrawn card clears immediately');
+  doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
+  assert.ok(doneWs.aria.startsWith('打开工作区 动态完成工作区，已完成，0 个活跃，共 1 个会话'));
+  assert.equal(doneWs.glyph, 'Check');
+  assert.equal(doneWs.countText, '1');
+
+  // Pending again then an update whose only card already has expiresAt <= now clears immediately.
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(now + 3_600_000)), childC, childD, controlE]);
+  await page.getByRole('button', { name: /^打开会话 完成待确认，需处理，/ }).waitFor({ state: 'visible' });
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1)), childC, childD, controlE]);
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
+  doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
+  assert.ok(doneWs.aria.startsWith('打开工作区 动态完成工作区，已完成，0 个活跃，共 1 个会话'), 'expiresAt <= now clears immediately on update');
+  assert.equal(doneWs.glyph, 'Check');
+  assert.equal(doneWs.countText, '1');
+
+  // Corrupt metadata on a native running session degrades to its official running state without crashing.
+  const corruptE = { ...controlE, metadata: { [R50_CHOICES_KEY]: { archivedAt: null, cards: { broken: [null, 7, 'x'], maybe: { expiresAt: 'tomorrow', submission: null, resolved: null } } } } };
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1)), childC, childD, corruptE]);
+  await page.getByRole('button', { name: /^打开会话 宿主运行会话，运行中，/ }).waitFor({ state: 'visible' });
+  const corruptControl = await readSessionVisual(page, '宿主运行会话');
+  assert.equal(corruptControl.icons.includes('AlertCircle'), false, 'corrupt metadata on control never promotes');
+  assert.equal(corruptControl.spinner, 1, 'control remains official running');
+  assert.equal(corruptControl.spinnerColor, runningColor);
+  assert.equal((await readR50WorkspaceVisual(page, '宿主对照工作区')).glyphColor === warning, false);
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1)), childC, childD, controlE]);
+
+  // A is the only pending session left; it must auto-expire by the directory single timer with no new agent_update or API call.
+  await assertNoChildPollution('before-auto-expiry');
+  const beforeWait = {
+    revision: await page.evaluate(() => window.fixture.revision),
+    apiCalls: await agentApiCalls(),
+    subscriptions: await page.evaluate(() => window.fixture.agentApi.subscriptions.length),
+  };
+  const projectBefore = await readR50HeaderVisual(page, '切换项目 动态确认项目，', 'project-count');
+  assert.equal(projectBefore.alertColor, warning);
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 运行待确认，运行中，')), null, { timeout: 15000 });
+  const elapsedAtExpiry = Date.now();
+  assert.ok(elapsedAtExpiry >= expiresA - 50, `auto-expiry did not happen before expiresAt (${elapsedAtExpiry - expiresA}ms offset)`);
+  const afterWait = {
+    revision: await page.evaluate(() => window.fixture.revision),
+    apiCalls: await agentApiCalls(),
+    subscriptions: await page.evaluate(() => window.fixture.agentApi.subscriptions.length),
+  };
+  assert.deepEqual(afterWait, beforeWait, 'expiry timer alone re-rendered the sidebar: no agent_update, no extra list/subscription RPC, no polling');
+  assert.equal(apiCallsAtStart + (afterWait.apiCalls - apiCallsAtStart), afterWait.apiCalls);
+  const restoredA = await readSessionVisual(page, '运行待确认');
+  assert.ok(restoredA.aria.startsWith('打开会话 运行待确认，运行中，'), `expired pending choices restore official running aria: ${restoredA.aria}`);
+  assert.equal(restoredA.alertColor, null, 'orange warning glyph gone');
+  assert.equal(restoredA.icons.includes('AlertCircle'), false);
+  assert.equal(restoredA.spinner, 1, 'native running spinner restored');
+  assert.equal(restoredA.spinnerColor, runningColor, 'native running blue restored');
+  const restoredRunWs = await readR50WorkspaceVisual(page, '动态运行工作区');
+  assert.ok(restoredRunWs.aria.startsWith('打开工作区 动态运行工作区，运行中，1 个活跃，共 1 个会话'), `workspace restores native running status: ${restoredRunWs.aria}`);
+  assert.equal(restoredRunWs.glyph, null, 'workspace warning glyph auto-removed at expiry');
+  assert.equal(restoredRunWs.spinner, true, 'workspace native running spinner restored');
+  assert.equal(restoredRunWs.spinnerColor, runningColor);
+  assert.equal(restoredRunWs.countColors[0], runningColor, 'workspace count color auto-returns to running blue');
+  const projectAfter = await readR50HeaderVisual(page, '切换项目 动态确认项目，', 'project-count');
+  assert.equal(projectAfter.alertColor, null, 'project header warning glyph auto-removed when last pending session expires');
+  assert.equal(projectAfter.colors[0], runningColor, 'project count color returns to running blue (A + E running)');
+  assert.equal(projectAfter.text, '2/3', 'project sums A running + E running active of A+B+E top-level sessions = 3');
+  const hostAfter = await readR50HeaderVisual(page, '主机 公司-pc，', 'host-count');
+  assert.equal(hostAfter.colors[0], runningColor);
+  assert.equal(hostAfter.text, '2/3', 'host sums top-level A running, E running active of A+B+E = 3; pending children excluded');
+  await page.getByRole('button', { name: '按状态', exact: true }).click();
+  await page.getByRole('button', { name: /^切换状态 运行中，/ }).waitFor({ state: 'visible' });
+  const restoredSections = await readR50StatusSections(page);
+  assert.deepEqual(restoredSections.map((section) => [section.label, section.titles]), [['运行中', ['动态运行工作区', '宿主对照工作区']], ['已完成', ['动态完成工作区', '仅子会话工作区']]], 'status grouping returns to official buckets after auto-expiry (the child-only workspace is a native done card with zero sessions, never promoted)');
+  assert.equal(restoredSections[0].alertColor, null, 'running status header no longer warning');
+  assert.equal(restoredSections[0].spinnerColor, runningColor);
+  assert.equal(restoredSections[1].alertColor, null, 'done status header neutral');
+  await shot(page, 'r50-dynamic-auto-expired.png');
+  assert.deepEqual(errors, [], 'no page errors across dynamic R50 lifecycle');
+  await page.close();
+});
+
+function agentRefFor(hostId, id) {
+  return { kind: 'agent', key: JSON.stringify([hostId, id]), hostId, id };
+}

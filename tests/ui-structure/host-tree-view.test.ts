@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement as h } from "react";
-import { act, type ReactTestRenderer } from "react-test-renderer";
+import { act, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import {
   assertCleanStructure,
   renderStructure,
@@ -881,5 +881,261 @@ test("ui-structure: REQ-07 official non-done rows only — running listed with s
   });
   assert.equal(sessionPressables().length, 0, "collapsing removes the session rows from the tree");
   assert.deepEqual(saves[saves.length - 1]!.values.expandedWorkspaceSessions, []);
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: R73 compact micro-fold idle row aligns its glyph slot with the session status column, uses muted small type and toggles ▸/▾ with full accessible state", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const mixed = makeWorkspace(project, "混合工作区", "running");
+  const allIdle = makeWorkspace(project, "全空闲工作区", "done");
+  const nowIso = new Date().toISOString();
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [mixed, allIdle];
+  harness.clientState.agents = [
+    makeAgent(mixed, "r73-run", { title: "运行中会话", status: "running", lastActivityAt: nowIso }),
+    makeAgent(mixed, "r73-attn", { title: "有新结果会话", status: "idle", requiresAttention: true, attentionReason: "finished", lastActivityAt: nowIso }),
+    makeAgent(mixed, "r73-idle-a", { title: "空闲一", status: "idle", lastActivityAt: nowIso }),
+    makeAgent(mixed, "r73-idle-b", { title: "空闲二", status: "closed", lastActivityAt: nowIso }),
+    makeAgent(mixed, "r73-idle-c", { title: "空闲三", status: "idle", lastActivityAt: nowIso }),
+    makeAgent(allIdle, "r73-device-a", { title: "巡检空闲一", status: "idle", lastActivityAt: nowIso }),
+    makeAgent(allIdle, "r73-device-b", { title: "巡检空闲二", status: "idle", lastActivityAt: nowIso }),
+  ];
+  readySettings({ expandedWorkspaceSessions: [mixed.ref.key, allIdle.ref.key] });
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  assertCleanStructure(renderer.toJSON());
+
+  const fs = (size: number) => Math.round((size * 14) / 13);
+  const glyphBox = Math.max(16, fs(16));
+  const pressables = () => renderer.root.findAll((node) => String(node.type) === "Pressable" && typeof node.props.accessibilityLabel === "string");
+  const toggleByLabel = (label: string) => pressables().filter((node) => node.props.accessibilityLabel === label);
+  const sessionRows = () => pressables().filter((node) => node.props.accessibilityLabel.startsWith("打开会话 "));
+
+  // Mixed workspace: default expansion lists only official non-done rows and ends with "3 个空闲".
+  assert.deepEqual(sessionRows().map((node) => node.props.accessibilityLabel), [
+    "打开会话 运行中会话，运行中，刚刚",
+    "打开会话 有新结果会话，有新结果，刚刚",
+  ]);
+  assert.equal(toggleByLabel("展开 3 个空闲会话").length, 1, "collapsed toggle carries full accessible action + count");
+  assert.equal(toggleByLabel("查看全部 (3 个空闲)").length, 0, "retired 查看全部 wording is gone");
+  assert.equal(textNodes(renderer, "查看全部").length, 0);
+  const firstSession = sessionRows()[0]!;
+  // SessionRow's first child is the composite SessionStatusIcon; locate its rendered host glyph box.
+  const firstStatusSlot = firstSession.findAll(
+    (node) =>
+      String(node.type) === "View" &&
+      typeof node.props.style === "object" &&
+      node.props.style !== null &&
+      node.props.style.width === glyphBox &&
+      node.props.style.height === glyphBox,
+  )[0] as ReactTestInstance;
+  assert.ok(firstStatusSlot, "session status glyph box rendered");
+  const firstToggle = toggleByLabel("展开 3 个空闲会话")[0]!;
+  assert.deepEqual(firstToggle.props.accessibilityState, { expanded: false });
+  assert.equal(firstToggle.props.accessibilityRole, "button");
+  const toggleStyle = firstToggle.props.style;
+  assert.equal(toggleStyle.flexDirection, "row");
+  assert.equal(toggleStyle.alignItems, "center");
+  assert.equal(toggleStyle.alignSelf, "stretch");
+  assert.equal(toggleStyle.gap, firstSession.props.style.gap, "same row gap as a session row");
+  assert.equal(toggleStyle.paddingLeft, firstSession.parent!.props.style.paddingLeft, "same left padding as the session row outer box");
+  assert.equal(toggleStyle.paddingLeft, 38, "top-level paddingLeft = 10 outer + 28 arrow slot");
+  assert.equal(toggleStyle.minHeight, 24, "desktop micro-fold row is tighter than the 28px normal row");
+  assert.equal(toggleStyle.backgroundColor, "transparent", "resting row is not a heavy block");
+  const glyphSlot = firstToggle.findByProps({ testID: "workspace-show-idle-glyph" });
+  assert.equal(glyphSlot.props.style.width, glyphBox, "glyph slot uses rowGlyphBoxSize(fs)");
+  assert.equal(glyphSlot.props.style.height, glyphBox);
+  assert.equal(firstStatusSlot.props.style.width, glyphBox, "session status icon slot shares the same box width");
+  assert.equal(firstStatusSlot.props.style.height, glyphBox);
+  assert.equal(glyphSlot.props.style.alignItems, "center");
+  assert.equal(glyphSlot.props.style.justifyContent, "center");
+  const chevronRight = glyphSlot.findAll((node) => String(node.type) === "Icon");
+  assert.equal(chevronRight.length, 1);
+  assert.equal(chevronRight[0]!.props.name, "ChevronRight", "collapsed ▸ chevron");
+  assert.equal(chevronRight[0]!.props.size, fs(10), "small chevron");
+  assert.equal(chevronRight[0]!.props.color, lightTheme.colors.foregroundMuted, "chevron is secondary muted grey, never bright/green");
+  assert.notEqual(chevronRight[0]!.props.color, lightTheme.colors.accent);
+  assert.notEqual(chevronRight[0]!.props.color, lightTheme.colors.statusSuccess);
+  const collapsedText = textNodes(renderer, "3 个空闲")[0]!;
+  assert.equal(collapsedText.children.join(""), "3 个空闲", "visible label is the compact count only");
+  assert.equal(collapsedText.props.style.color, lightTheme.colors.foregroundMuted, "label is muted grey");
+  assert.equal(collapsedText.props.style.fontWeight, "400");
+  assert.equal(collapsedText.props.style.fontSize, fs(10), "smaller than the 13px session title at default scale");
+  assert.ok(collapsedText.props.style.fontSize < textNodes(renderer, "运行中会话").find((node) => node.props.style.fontWeight === "400")!.props.style.fontSize);
+  assert.equal(collapsedText.props.style.lineHeight, fs(14));
+
+  // Expand idle: ▾ + 收起空闲, same slot geometry, rows appear beneath.
+  await act(async () => {
+    firstToggle.props.onPress({ nativeEvent: { pageX: 30, pageY: 80 } });
+  });
+  assert.equal(toggleByLabel("收起 3 个空闲会话").length, 1, "expanded accessible name reports collapse + count");
+  assert.equal(toggleByLabel("展开 3 个空闲会话").length, 0);
+  assert.equal(toggleByLabel("收起空闲").length, 0, "visible short copy is not the only accessible name");
+  const expanded = toggleByLabel("收起 3 个空闲会话")[0]!;
+  assert.deepEqual(expanded.props.accessibilityState, { expanded: true });
+  const expandedSlot = expanded.findByProps({ testID: "workspace-show-idle-glyph" });
+  const chevronDown = expandedSlot.findAll((node) => String(node.type) === "Icon");
+  assert.equal(chevronDown[0]!.props.name, "ChevronDown", "expanded ▾ chevron");
+  assert.equal(chevronDown[0]!.props.color, lightTheme.colors.foregroundMuted);
+  const expandedText = textNodes(renderer, "收起空闲")[0]!;
+  assert.equal(expandedText.children.join(""), "收起空闲");
+  assert.equal(expandedText.props.style.color, lightTheme.colors.foregroundMuted);
+  assert.equal(sessionRows().length, 5, "idle rows are ordinary SessionRows beneath the micro-fold row");
+  assert.deepEqual(sessionRows().map((node) => node.props.accessibilityLabel.split("，")[0]), [
+    "打开会话 运行中会话", "打开会话 有新结果会话", "打开会话 空闲一", "打开会话 空闲二", "打开会话 空闲三",
+  ]);
+
+  // All-idle workspace uses the identical compact micro-fold row in both states.
+  assert.equal(toggleByLabel("展开 2 个空闲会话").length, 1);
+  const allIdleToggle = toggleByLabel("展开 2 个空闲会话")[0]!;
+  const allIdleSlot = allIdleToggle.findByProps({ testID: "workspace-show-idle-glyph" });
+  assert.equal(allIdleSlot.props.style.width, glyphBox);
+  assert.equal(allIdleSlot.props.style.height, glyphBox);
+  assert.equal(allIdleToggle.props.style.paddingLeft, toggleStyle.paddingLeft);
+  assert.equal(allIdleToggle.props.style.minHeight, toggleStyle.minHeight);
+  assert.equal(allIdleSlot.findAll((node) => String(node.type) === "Icon")[0]!.props.name, "ChevronRight");
+  assert.equal(textNodes(renderer, "2 个空闲")[0]!.children.join(""), "2 个空闲");
+  await act(async () => {
+    allIdleToggle.props.onPress({ nativeEvent: { pageX: 30, pageY: 80 } });
+  });
+  assert.equal(toggleByLabel("收起 2 个空闲会话").length, 1);
+  assert.equal(toggleByLabel("收起 2 个空闲会话")[0]!.findByProps({ testID: "workspace-show-idle-glyph" }).findAll((node) => String(node.type) === "Icon")[0]!.props.name, "ChevronDown");
+
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: R50 pending choices on top-level running and done sessions promote session glyphs, workspace indicators, counts and project/host headers to orange needs_input", async () => {
+  resetHarness();
+  const project = makeProject("p1", "确认项目");
+  const running = makeWorkspace(project, "运行待确认", "running");
+  const done = makeWorkspace(project, "空闲待确认", "done");
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  // Both workspaces are promoted to needs_input, so running-first ties on the
+  // effective indicator and falls through to recent activity: running is newer.
+  (running as any).lastPromptAt = nowIso;
+  (done as any).lastPromptAt = new Date(nowMs - 2000).toISOString();
+  const choicesKey = "session-workbench-choices";
+  const pendingDoc = {
+    version: 1,
+    agentId: "ignored-by-sidebar",
+    nextSeq: 2,
+    archivedAt: null,
+    updatedAt: nowMs,
+    cards: {
+      "card-1": {
+        cardId: "card-1",
+        inputKey: "确认",
+        title: "确认下一步",
+        mode: "multi",
+        allowNote: false,
+        groups: [],
+        items: [{ id: "yes", label: "继续" }],
+        actions: [{ id: "submit", label: "提交", submitsSelections: true }],
+        createdAt: nowMs,
+        expiresAt: nowMs + 120_000,
+        submission: null,
+        resolved: null,
+      },
+    },
+  };
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [running, done];
+  harness.clientState.agents = [
+    makeAgent(running, "ui-run-pending", { title: "运行中待确认", status: "running", lastActivityAt: nowIso, metadata: { [choicesKey]: pendingDoc } }),
+    makeAgent(done, "ui-done-pending", { title: "完成后待确认", status: "idle", lastActivityAt: new Date(nowMs - 1000).toISOString(), metadata: { [choicesKey]: pendingDoc } }),
+  ];
+  // Public getPaseoClient(serverId).agents.list double: one subscribed complete snapshot per online host.
+  const completeSnapshots = harness.clientState.agents.map((agent: any) => ({
+    id: agent.id,
+    status: agent.status,
+    updatedAt: agent.updatedAt,
+    waitingOn: agent.waitingOn ?? null,
+    backgroundWork: { count: 0 },
+    pendingPermissions: [],
+    requiresAttention: agent.requiresAttention === true,
+    attentionReason: agent.attentionReason ?? null,
+    archivedAt: null,
+    background: false,
+    title: agent.title,
+    metadata: agent.metadata,
+  }));
+  harness.paseoClients.h1 = {
+    projects: { list: async () => ({ projects: [project.ref] }) },
+    agents: {
+      list: async (options: any = {}) => {
+        const entries = completeSnapshots.map((agent: any) => ({ agent, project: null }));
+        const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null, totalCount: entries.length };
+        if (!options.subscribe) return { requestId: "ui-struct", entries, pageInfo };
+        const subscription = {
+          subscriptionId: "ui-struct-sub",
+          subscribe(observer: any) {
+            observer.snapshot({ requestId: "ui-struct", subscriptionId: "ui-struct-sub", entries, pageInfo });
+            return () => {};
+          },
+          release: async () => {},
+        };
+        return { requestId: "ui-struct", subscriptionId: "ui-struct-sub", entries, pageInfo, subscription };
+      },
+    },
+  };
+  readySettings({ viewMode: "host", expandedWorkspaceSessions: [running.ref.key, done.ref.key] });
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assertCleanStructure(renderer.toJSON());
+  const warning = lightTheme.colors.statusWarning;
+  const pressables = () => renderer.root.findAll((node) => String(node.type) === "Pressable" && typeof node.props.accessibilityLabel === "string");
+
+  // Both top-level sessions (native running and native done) are listed as official 需处理.
+  const sessionRows = pressables().filter((node) => node.props.accessibilityLabel.startsWith("打开会话 "));
+  assert.deepEqual(sessionRows.map((node) => node.props.accessibilityLabel), [
+    "打开会话 运行中待确认，需处理，刚刚",
+    "打开会话 完成后待确认，需处理，刚刚",
+  ]);
+  for (const row of sessionRows) {
+    const alerts = row.findAll((node) => String(node.type) === "Icon" && node.props.name === "AlertCircle");
+    assert.equal(alerts.length, 1, `${row.props.accessibilityLabel}: warning glyph replaces native spinner/idle circle`);
+    assert.equal(alerts[0]!.props.color, warning, "needs_input orange");
+    assert.equal(row.findAllByType("ActivityIndicator" as any).length, 0, "promoted native running row is no longer a blue spinner");
+    assert.equal(row.findAll((node) => String(node.type) === "Icon" && node.props.name === "Circle").length, 0, "promoted native done row is no longer the idle circle");
+  }
+
+  // Folded/expanded workspace rows: effective indicator and count both orange; done workspace now active 1/1.
+  for (const [title, glyphName] of [["运行待确认", "ActivityIndicator"], ["空闲待确认", "Circle"]]) {
+    const buttons = pressables().filter((node) => node.props.accessibilityLabel.startsWith(`打开工作区 ${title}，`));
+    assert.equal(buttons.length, 1);
+    const button = buttons[0]!;
+    assert.ok(button.props.accessibilityLabel.includes("，等待输入，1 个活跃，共 1 个会话"), `workspace aria reflects effective needs_input: ${button.props.accessibilityLabel}`);
+    const alerts = button.findAll((node) => String(node.type) === "Icon" && node.props.name === "AlertCircle");
+    assert.equal(alerts.length, 1, `${title}: workspace glyph upgrades to warning even though host indicator is ${title === "运行待确认" ? "running" : "done"}`);
+    assert.equal(alerts[0]!.props.color, warning);
+    assert.equal(button.findAll((node) => String(node.type) === "Icon" && node.props.name === glyphName).length, 0);
+    assert.equal(button.findAllByType("ActivityIndicator" as any).length, 0);
+    const outer = button.parent!;
+    const badge = outer.findByProps({ testID: "workspace-session-count" });
+    const texts = badge.findAllByType("Text" as any);
+    assert.deepEqual(texts.map((node: any) => node.children.join("")), ["1", "/1"]);
+    assert.equal(texts[0]!.props.style.color, warning, `${title}: active numerator uses orange`);
+  }
+
+  // Project and host headers: warning glyph and orange summed numerator (2 active of 2).
+  const projectButton = pressables().find((node) => node.props.accessibilityLabel.startsWith("切换项目 确认项目，"))!;
+  const projectAlert = projectButton.findAll((node) => String(node.type) === "Icon" && node.props.name === "AlertCircle");
+  assert.ok(projectAlert.length >= 1 && projectAlert.every((node) => node.props.color === warning), "project header glyph is orange needs_input");
+  const projectCount = projectButton.parent!.findByProps({ testID: "project-count" });
+  const projectTexts = projectCount.findAllByType("Text" as any);
+  assert.deepEqual(projectTexts.map((node: any) => node.children.join("")), ["2", "/2"]);
+  assert.equal(projectTexts[0]!.props.style.color, warning, "project count numerator orange");
+  const hostButton = pressables().find((node) => node.props.accessibilityLabel.startsWith("主机 主机一，"))!;
+  const hostCount = hostButton.findByProps({ testID: "host-count" });
+  const hostTexts = hostCount.findAllByType("Text" as any);
+  assert.deepEqual(hostTexts.map((node: any) => node.children.join("")), ["2", "/2"]);
+  assert.equal(hostTexts[0]!.props.style.color, warning, "host count numerator orange");
+  assert.ok(hostButton.props.accessibilityLabel.includes("2 个活跃，共 2 个会话"));
+
   await unmountStructure(renderer);
 });

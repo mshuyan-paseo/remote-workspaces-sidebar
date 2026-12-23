@@ -39,6 +39,12 @@ export interface OfficialAgentSnapshot {
   readonly backgroundWork?: OfficialAgentBackgroundWork | null;
   readonly background?: boolean;
   readonly archivedAt?: string | null;
+  /**
+   * R50: plugin-owned metadata carried verbatim by the complete `PaseoAgent`
+   * snapshot (not present on the light `PluginAgentSnapshot` projection).
+   * The sidebar only reads `SESSION_WORKBENCH_CHOICES_METADATA_KEY`.
+   */
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
 }
 
 /** Structural subset of `PluginAgentSnapshot` used before complete data arrives. */
@@ -145,6 +151,86 @@ export function deriveOfficialAgentBucket(snapshot: OfficialAgentSnapshot): Offi
 }
 
 /**
+ * R50 (dispatch 186) — authoritative pending-user-choices contract source:
+ * session-workbench/shared/choices.ts (`CHOICES_METADATA_KEY`,
+ * `summarizePendingChoices`). The sidebar has no RPC/polling of its own: it only
+ * reads this exclusive key from the complete PaseoAgent metadata snapshot.
+ */
+export const SESSION_WORKBENCH_CHOICES_METADATA_KEY = "session-workbench-choices";
+
+export interface PendingUserChoicesStatus {
+  readonly pending: boolean;
+  readonly count: number;
+  readonly earliestExpiresAt: number | null;
+}
+
+const EMPTY_PENDING_USER_CHOICES: PendingUserChoicesStatus = Object.freeze({
+  pending: false,
+  count: 0,
+  earliestExpiresAt: null,
+});
+
+function isChoicesRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Pure, fail-closed evaluation of the session-workbench choices document inside
+ * one complete PaseoAgent snapshot at `now`:
+ *   - only non-archived, non-closed sessions are eligible;
+ *   - metadata[key] / doc / doc.cards must be record objects;
+ *   - doc.archivedAt == null (a non-null archivedAt means archived -> never pending);
+ *   - a card is pending iff submission == null && resolved == null &&
+ *     typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > now.
+ * Malformed values, prototype-inherited keys and throwing getters degrade to the
+ * empty status instead of crashing a render.
+ */
+export function pendingUserChoicesStatus(complete: unknown, now: number): PendingUserChoicesStatus {
+  try {
+    if (!isChoicesRecord(complete)) return EMPTY_PENDING_USER_CHOICES;
+    if (complete.status === "closed") return EMPTY_PENDING_USER_CHOICES;
+    if (complete.archivedAt != null) return EMPTY_PENDING_USER_CHOICES;
+    const metadata = complete.metadata;
+    if (!isChoicesRecord(metadata)) return EMPTY_PENDING_USER_CHOICES;
+    if (!Object.prototype.hasOwnProperty.call(metadata, SESSION_WORKBENCH_CHOICES_METADATA_KEY)) {
+      return EMPTY_PENDING_USER_CHOICES;
+    }
+    const doc = metadata[SESSION_WORKBENCH_CHOICES_METADATA_KEY];
+    if (!isChoicesRecord(doc)) return EMPTY_PENDING_USER_CHOICES;
+    if (doc.archivedAt != null) return EMPTY_PENDING_USER_CHOICES;
+    const cards = doc.cards;
+    if (!isChoicesRecord(cards)) return EMPTY_PENDING_USER_CHOICES;
+    if (typeof now !== "number" || !Number.isFinite(now)) return EMPTY_PENDING_USER_CHOICES;
+    let count = 0;
+    let earliestExpiresAt: number | null = null;
+    for (const card of Object.values(cards)) {
+      if (!isChoicesRecord(card)) continue;
+      if (card.submission != null) continue;
+      if (card.resolved != null) continue;
+      const expiresAt = card.expiresAt;
+      if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || !(expiresAt > now)) continue;
+      count += 1;
+      if (earliestExpiresAt === null || expiresAt < earliestExpiresAt) earliestExpiresAt = expiresAt;
+    }
+    if (count === 0) return EMPTY_PENDING_USER_CHOICES;
+    return { pending: true, count, earliestExpiresAt };
+  } catch {
+    // Damaged/hostile metadata must never crash the sidebar or invent a state.
+    return EMPTY_PENDING_USER_CHOICES;
+  }
+}
+
+/** True iff the top-level session still awaits user confirmation at `now`. */
+export function hasPendingUserChoices(complete: unknown, now: number): boolean {
+  return pendingUserChoicesStatus(complete, now).pending;
+}
+
+/** Earliest expiry among active pending cards, or null when none is pending. */
+export function earliestPendingUserChoicesExpiresAt(complete: unknown, now: number): number | null {
+  return pendingUserChoicesStatus(complete, now).earliestExpiresAt;
+}
+
+/**
  * Same official function with only the reduced fields available before the
  * complete snapshot arrives (no waitingOn / pending permission count known).
  */
@@ -171,6 +257,8 @@ export interface OfficialAgentStateDirectoryOptions {
   readonly scheduler?: OfficialRetryScheduler;
   /** Injectable backoff ladder; default is [1000, 2000, 5000, 10000, 30000] ms. */
   readonly retryDelaysMs?: readonly number[];
+  /** Injectable clock for pending-choice expiry evaluation; production uses Date.now. */
+  readonly now?: () => number;
 }
 
 export interface OfficialRetryScheduler {
@@ -197,6 +285,8 @@ interface HostConnection {
 const DEFAULT_PAGE_LIMIT = 200;
 const DEFAULT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 5000, 10000, 30000]);
 const MAX_PAGES_PER_REBUILD = 10000;
+/** Largest delay a browser/Node timer accepts without overflowing to an immediate tick. */
+const MAX_PENDING_TIMER_DELAY_MS = 2_147_483_647;
 
 const DEFAULT_SCHEDULER: OfficialRetryScheduler = {
   setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
@@ -221,6 +311,7 @@ export class OfficialAgentStateDirectory {
   private readonly onChange: (() => void) | undefined;
   private readonly scheduler: OfficialRetryScheduler;
   private readonly retryDelaysMs: readonly number[];
+  private readonly now: () => number;
   private readonly listeners = new Set<() => void>();
   /** Current actual connection attempt/subscription per host (connecting or live). */
   private readonly hosts = new Map<string, HostConnection>();
@@ -231,6 +322,8 @@ export class OfficialAgentStateDirectory {
   /** Consecutive failed attempts for each desired host; cleared only by a complete successful rebuild. */
   private readonly consecutiveFailures = new Map<string, number>();
   private readonly fullStates = new Map<string, OfficialAgentSnapshot>();
+  /** R50: the single lightweight re-evaluation timer for the earliest pending-choice expiry. */
+  private pendingChoicesTimer: unknown = null;
   private disposed = false;
 
   constructor(options: OfficialAgentStateDirectoryOptions) {
@@ -238,6 +331,7 @@ export class OfficialAgentStateDirectory {
     this.pageLimit = options.pageLimit ?? DEFAULT_PAGE_LIMIT;
     this.onChange = options.onChange;
     this.scheduler = options.scheduler ?? DEFAULT_SCHEDULER;
+    this.now = options.now ?? (() => Date.now());
     const ladder = options.retryDelaysMs?.filter((delay) => Number.isFinite(delay) && delay >= 0);
     this.retryDelaysMs = ladder && ladder.length > 0 ? [...ladder] : DEFAULT_RETRY_DELAYS_MS;
   }
@@ -279,8 +373,48 @@ export class OfficialAgentStateDirectory {
   }
 
   private notify(): void {
+    // R50: every snapshot/live update keeps at most one expiry timer armed for
+    // the earliest still-pending card. When it fires it notifies again, so the
+    // sidebar re-evaluates with its fresh clock even without an agent_update.
+    this.refreshPendingChoicesTimer();
     this.onChange?.();
     for (const listener of [...this.listeners]) listener();
+  }
+
+  private clearPendingChoicesTimer(): void {
+    if (this.pendingChoicesTimer === null) return;
+    const handle = this.pendingChoicesTimer;
+    this.pendingChoicesTimer = null;
+    try {
+      this.scheduler.clearTimeout(handle);
+    } catch {
+      // A broken cancel must not keep a stale pending-choice timer entry.
+    }
+  }
+
+  private refreshPendingChoicesTimer(): void {
+    this.clearPendingChoicesTimer();
+    if (this.disposed || this.fullStates.size === 0) return;
+    const now = this.now();
+    if (typeof now !== "number" || !Number.isFinite(now)) return;
+    let earliest: number | null = null;
+    for (const snapshot of this.fullStates.values()) {
+      const expiresAt = earliestPendingUserChoicesExpiresAt(snapshot, now);
+      if (expiresAt !== null && (earliest === null || expiresAt < earliest)) earliest = expiresAt;
+    }
+    if (earliest === null) return;
+    // Pending requires expiresAt > now, so ceil is at least 1ms. Very distant
+    // (still finite) expiry values are clamped to a legal timeout; the wake-up
+    // simply re-evaluates and re-arms instead of spinning or firing early.
+    const delay = Math.max(1, Math.min(MAX_PENDING_TIMER_DELAY_MS, Math.ceil(earliest - now)));
+    let handle: unknown;
+    handle = this.scheduler.setTimeout(() => {
+      if (this.pendingChoicesTimer !== handle) return;
+      this.pendingChoicesTimer = null;
+      if (this.disposed) return;
+      this.notify();
+    }, delay);
+    this.pendingChoicesTimer = handle;
   }
 
   private isCurrent(connection: HostConnection, generation: number): boolean {
@@ -551,6 +685,7 @@ export class OfficialAgentStateDirectory {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearPendingChoicesTimer();
     for (const hostId of [...this.retryTimers.keys()]) this.clearRetryTimer(hostId);
     this.retryTimers.clear();
     this.consecutiveFailures.clear();
