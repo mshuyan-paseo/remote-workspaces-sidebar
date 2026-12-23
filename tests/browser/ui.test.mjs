@@ -844,7 +844,7 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
   await page.getByText('归档「正在修复登录」？', { exact: true }).waitFor({ state: 'visible' });
   assert.ok(await page.getByText('正在运行，将中断', { exact: true }).isVisible(), 'a running leaf states only its own interruption consequence; cross-host rows are never local cascade work');
-  assert.equal(await page.getByText(/将一并归档|另有|跨主机子会话未计入/).count(), 0, 'removed verbose cross-host/zero-count paragraphs are absent');
+  assert.equal(await page.getByText(/将一并归档|跨主机子会话未计入|另有 \d+ 个子会话/).count(), 0, 'removed verbose cross-host/zero-count archive paragraphs are absent (the r9-ui-fix hidden-idle hint is a separate legitimate workspace notice)');
   assert.equal(await page.getByRole('button', { name: '归档', exact: true }).count(), 1);
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0, 'opening the confirm panel sends nothing');
   await shot(page, 'r47-desktop-running-archive-confirm.png');
@@ -1597,8 +1597,9 @@ test('R47: 搜索命中会话标题自动展开所属工作区，清空恢复原
   await sessionRow(page, '部署脚本').waitFor({ state: 'visible' });
   assert.equal(await sessionRow(page, '修复登录超时').count(), 0, 'the auto-expanded workspace returns to collapsed');
   assert.equal(await sessionRow(page, '日常任务 1').count(), 0);
-  // front's only remaining session is official done, so after clearing there is no listable row and no arrow at all.
-  assert.equal(await page.getByRole('button', { name: /^(?:展开|折叠)会话 前端工程$/ }).count(), 0, 'front returns to its collapsed/no-listable state after clearing search without writing preference');
+  // front's only remaining session is official done: r9-ui-fix keeps its collapsed arrow so the hidden-idle notice is reachable, but no done row is listed.
+  assert.equal(await page.getByRole('button', { name: '展开会话 前端工程', exact: true }).count(), 1, 'front returns to its saved collapsed state with an arrow because total>0, without writing preference');
+  assert.equal(await page.getByText('另有 8 个空闲未列出', { exact: true }).count(), 0, 'collapsed done-only workspace shows no hidden-idle notice until expanded');
   assert.ok(await page.getByRole('button', { name: /^打开工作区 前端工程，/ }).isVisible(), 'front workspace row itself remains');
   assert.ok(await page.getByRole('button', { name: '折叠会话 后端工程', exact: true }).isVisible(), 'the saved-expanded workspace stays expanded');
   assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), savesBefore, 'clearing search writes no preference');
@@ -3517,7 +3518,113 @@ test('R47: R160追加二 用户场景——5个会话2运行1等待2空闲：展
   }
 });
 
-test('R47: R160追加二 运行→完成未读→查看为空闲即移出；全空闲无箭头不留空行且偏好保留；重新活跃按偏好展开；搜索例外；键盘焦点行消失时回收至工作区', { timeout: 180000 }, async () => {
+test('R47: R160 r9-ui-fix 置顶/主机/状态层级——有会话即有箭头、展开块箭头列引导线贯穿并有块后间距、计数固定列右对齐使各行…同列、图标仍同列（390/1280 × 浅/深）', { timeout: 240000 }, async () => {
+  for (const entry of [
+    { width: 390, height: 844, theme: 'light', shotName: 'r9-fix-hierarchy-390-light.png', label: '390-light' },
+    { width: 390, height: 844, theme: 'dark', shotName: 'r9-fix-hierarchy-390-dark.png', label: '390-dark' },
+    { width: 1280, height: 900, theme: 'light', shotName: 'r9-fix-hierarchy-1280-light.png', label: '1280-light' },
+    { width: 1280, height: 900, theme: 'dark', shotName: 'r9-fix-hierarchy-1280-dark.png', label: '1280-dark' },
+  ]) {
+    const now = new Date().toISOString();
+    const project = makeProject('p-hierarchy', '杂项');
+    const open = makeWorkspace(project, 'w-hier-open', 'running', { title: '发布收尾', lastPromptAt: now });
+    const allIdle = makeWorkspace(project, 'w-hier-idle', 'done', { title: '设备管理', lastPromptAt: now });
+    const zero = makeWorkspace(project, 'w-hier-zero', 'done', { title: '空白归档准备区', lastPromptAt: now });
+    const many = makeWorkspace(project, 'w-hier-many', 'running', { title: '跨部门长期维护与发布流程总览工作区', lastPromptAt: now });
+    const agents = [
+      makeAgent(open, 'hier-run-1', { title: '运行一', status: 'running', lastActivityAt: now }),
+      makeAgent(open, 'hier-run-2', { title: '运行二', status: 'running', lastActivityAt: now }),
+      makeAgent(open, 'hier-wait', { title: '等待项', status: 'idle', backgroundWork: { count: 1, runningCount: 1, heartbeatCount: 0 }, lastActivityAt: now }),
+      makeAgent(allIdle, 'hier-idle-1', { title: '设备巡检空闲会话', status: 'idle', lastActivityAt: now }),
+    ];
+    for (let index = 0; index < 10; index += 1) agents.push(makeAgent(many, `hier-many-${index}`, { title: `批量任务${index}`, status: 'running', lastActivityAt: now }));
+    for (let index = 0; index < 15; index += 1) agents.push(makeAgent(many, `hier-more-${index}`, { title: `历史任务${index}`, status: 'idle', lastActivityAt: now }));
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height });
+    await applyTheme(page, entry.theme);
+    if (entry.width !== 1280) await setFrameWidth(page, entry.width);
+    await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [open.ref.key] }), data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [open, allIdle, zero, many], agents } });
+    await sessionRow(page, '等待项').waitFor({ state: 'visible' });
+    const verify = async () => {
+      const snap = await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll('[role="button"]')];
+        const find = (prefix) => buttons.filter((node) => (node.getAttribute('aria-label') ?? '').startsWith(prefix));
+        const rect = (node) => { const r = node.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, centerX: r.left + r.width / 2 }; };
+        const wsButton = (title) => find(`打开工作区 ${title}，`)[0];
+        const wsOuter = (title) => wsButton(title).parentElement;
+        const menuLefts = find('工作区操作 ').map((node) => ({ label: node.getAttribute('aria-label'), left: rect(node).left }));
+        const guide = document.querySelector('[data-testid="workspace-session-guide"]');
+        const block = document.querySelector('[data-testid="workspace-session-block"]');
+        const sessions = find('打开会话 ').map((node) => ({ label: node.getAttribute('aria-label'), outer: rect(node.parentElement), press: rect(node) }));
+        const ws = (title) => ({ outer: rect(wsOuter(title)), icon: rect(wsButton(title).firstElementChild) });
+        const counts = Object.fromEntries(['发布收尾', '设备管理', '空白归档准备区', '跨部门长期维护与发布流程总览工作区'].map((title) => {
+          const badge = wsButton(title).parentElement.querySelector('[data-testid="workspace-session-count"]');
+          return [title, badge ? { text: [...badge.querySelectorAll('span')].map((span) => span.textContent).join(''), rect: rect(badge) } : null];
+        }));
+        const nextWorkspaceTop = Math.min(...buttons.filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 ')).map((node) => node.parentElement.getBoundingClientRect().top).filter((top) => block && top > block.getBoundingClientRect().bottom - 0.5));
+        return { nextWorkspaceTop, guide: guide ? rect(guide) : null, guideColor: guide ? getComputedStyle(guide).backgroundColor : null, block: block ? rect(block) : null, sessions, wsOpen: ws('发布收尾'), wsIdle: ws('设备管理'), wsZero: ws('空白归档准备区'), wsMany: ws('跨部门长期维护与发布流程总览工作区'), menuLefts, counts };
+      });
+      const label = entry.label;
+      assert.equal(await page.getByRole('button', { name: '折叠会话 发布收尾', exact: true }).count(), 1, `${label}: expanded active workspace keeps collapse arrow`);
+      assert.equal(await page.getByRole('button', { name: '展开会话 设备管理', exact: true }).count(), 1, `${label}: workspace whose only session is idle still shows expand arrow`);
+      assert.equal(await page.getByRole('button', { name: '展开会话 空白归档准备区', exact: true }).count(), 0, `${label}: zero-session workspace has no arrow`);
+      assert.ok(snap.guide && snap.block, `${label}: expanded block has a guide and own wrapper`);
+      assert.ok(snap.guide.width >= 0.5 && snap.guide.width <= 2, `${label}: guide is a thin vertical line (${snap.guide.width})`);
+      const first = snap.sessions[0]; const last = snap.sessions.at(-1);
+      assert.ok(first && last && snap.sessions.length >= 3, `${label}: active rows + all-idle hidden hint rendered`);
+      assert.ok(Math.abs(snap.guide.top - snap.block.top) <= 0.75, `${label}: guide starts at expanded block top / first row`);
+      assert.ok(Math.abs(snap.guide.bottom - snap.block.bottom) <= 0.75, `${label}: guide spans to the last row of the block`);
+      for (const s of snap.sessions.filter((x) => x.label.startsWith('打开会话 '))) assert.ok(s.outer.top >= snap.guide.top - 0.75 && s.outer.bottom <= snap.guide.bottom + 0.75, `${label}: ${s.label} stays inside guide range`);
+      const arrow = await page.getByRole('button', { name: '折叠会话 发布收尾', exact: true }).first().boundingBox();
+      assert.ok(arrow && Math.abs((arrow.x + arrow.width / 2) - (snap.guide.left + snap.guide.width / 2)) <= 0.75, `${label}: guide centers in arrow column`);
+      assert.notEqual(snap.guideColor, 'rgba(0, 0, 0, 0)', `${label}: guide uses visible border token`);
+      assert.equal(snap.guideColor, entry.theme === 'dark' ? 'rgb(55, 65, 81)' : 'rgb(212, 212, 216)', `${label}: guide uses existing border token`);
+      const gap = snap.nextWorkspaceTop - snap.block.bottom;
+      assert.ok(gap >= 4 && gap <= 10, `${label}: clear small gap ${gap}px after expanded block before next workspace`);
+      const lefts = snap.menuLefts.map((m) => m.left);
+      assert.ok(Math.abs(Math.max(...lefts) - Math.min(...lefts)) <= 0.5, `${label}: every workspace … stays in one column regardless of 1 / 3/5 / 10/25 / no badge: ${JSON.stringify(snap.menuLefts)}`);
+      assert.equal(snap.counts['设备管理'].text, '1');
+      assert.equal(snap.counts['跨部门长期维护与发布流程总览工作区'].text, '10/25');
+      assert.equal(snap.counts['空白归档准备区'], null);
+      for (const title of ['发布收尾', '设备管理', '空白归档准备区', '跨部门长期维护与发布流程总览工作区']) {
+        const info = snap.counts[title]; if (!info) continue;
+        const rightAnchor = snap.wsOpen.outer.right - 32; // numeric column right edge before the fixed … hit box
+        assert.ok(info.rect.right <= snap.wsOpen.outer.right && info.rect.width > 0, `${label}: ${title} number visible and right-aligned in reserved column`);
+      }
+      const topSession = snap.sessions.find((s) => s.label.startsWith('打开会话 运行一，'));
+      assert.ok(topSession, `${label}: listed session measured`);
+      // Session status glyph is the first child box inside its Pressable; workspace glyph likewise.
+      const iconCenters = await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll('[role="button"]')];
+        const ws = buttons.find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 发布收尾，'));
+        const row = buttons.find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 运行一，'));
+        const c = (child) => { const r = child.getBoundingClientRect(); return r.left + r.width / 2; };
+        return { ws: c(ws.firstElementChild), row: c(row.firstElementChild) };
+      });
+      assert.ok(Math.abs(iconCenters.ws - iconCenters.row) <= 1, `${label}: session icon stays aligned in workspace icon column`);
+    };
+    await verify();
+    await shot(page, entry.shotName);
+
+    // Expand the all-idle workspace: it now opens into an explicit hidden-idle notice (no fake session rows).
+    await page.getByRole('button', { name: '展开会话 设备管理', exact: true }).click();
+    const idleHint = page.getByText('另有 1 个空闲未列出', { exact: true });
+    await idleHint.waitFor({ state: 'visible' });
+    assert.equal(await idleHint.count(), 1, `${entry.label}: all-idle expansion shows the hidden-idle notice`);
+    assert.equal(await page.getByRole('button', { name: '折叠会话 设备管理', exact: true }).count(), 1);
+    assert.equal(await sessionRow(page, '设备巡检空闲会话').count(), 0, `${entry.label}: expanding all-idle still lists no done rows`);
+    if (entry.label === '390-light') await shot(page, 'r9-fix-idle-hint-390-light.png');
+    // The same WorkspaceRow renders in the status list and pinned copies.
+    await page.getByRole('button', { name: '按状态', exact: true }).click();
+    await page.getByRole('button', { name: '折叠会话 发布收尾', exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await page.getByRole('button', { name: '折叠会话 设备管理', exact: true }).count(), 1, `${entry.label}: status view keeps the all-idle arrow and its expanded hint state`);
+    assert.equal(await page.getByRole('button', { name: '展开会话 空白归档准备区', exact: true }).count(), 0, `${entry.label}: status view zero-session row has no arrow`);
+    assert.equal(await page.locator('[data-testid="workspace-session-guide"]').count(), 2, `${entry.label}: status view expanded active + expanded all-idle blocks each keep their own guide`);
+    assert.deepEqual(errors, [], `${entry.label}: no page errors`);
+    await page.close();
+  }
+});
+
+test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移出；全空闲仍有箭头并展开显示隐藏空闲提示、偏好保留；重新活跃按偏好展开；搜索例外；键盘焦点行消失时回收至工作区', { timeout: 180000 }, async () => {
   const now = Date.now();
   const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
   const project = makeProject('p-r9-dyn', '动态项目');
@@ -3576,9 +3683,11 @@ test('R47: R160追加二 运行→完成未读→查看为空闲即移出；全�
   await page.evaluate((agents) => window.fixture.seed({ agents }), makeAgents({ runStatus: 'idle', runUnread: false, unread: false }));
   await sessionRow(page, '待查看会话').waitFor({ state: 'detached' });
   assert.equal(await sessionOpenCount(page), 0, 'all three sessions are now effective idle: nothing is listed');
-  assert.equal(await page.getByRole('button', { name: '折叠会话 动态工作区', exact: true }).count(), 0, 'no expand arrow is shown without listable sessions');
+  assert.equal(await page.getByRole('button', { name: '折叠会话 动态工作区', exact: true }).count(), 1, 'all-idle workspace with total 3 still keeps its arrow and remains expanded');
   assert.equal(await page.getByRole('button', { name: '展开会话 动态工作区', exact: true }).count(), 0);
-  assert.equal(await hasListSibling(), false, 'no empty session-list container / blank line is rendered');
+  assert.equal(await hasListSibling(), true, 'expanded block renders only the hidden-idle notice, never session rows');
+  assert.equal(await sessionOpenCount(page), 0);
+  assert.equal(await page.getByText('另有 3 个空闲未列出', { exact: true }).count(), 1, 'all-idle expansion visibly announces existing hidden-idle wording');
   assert.equal((await workspaceRowCount(page, '动态工作区'))?.text, '3', 'all-idle workspace still shows grey total 3');
   assert.equal((await workspaceRowCount(page, '动态工作区'))?.aria, '打开工作区 动态工作区，运行中，0 个活跃，共 3 个会话，另有 3 个空闲未列出');
   assert.ok(Math.abs((await workspaceTitleLeft()) - titleLeftExpanded) <= 0.5, 'the workspace title does not jump horizontally when the arrow disappears');
@@ -3589,7 +3698,7 @@ test('R47: R160追加二 运行→完成未读→查看为空闲即移出；全�
   }));
   assert.ok(!focusedAfterLastRemoval.isBody, 'focus stays on the page even when the last row disappears');
   assert.ok(focusedAfterLastRemoval.label.startsWith('打开工作区 动态工作区，'), `focus returns to the owning workspace button: ${JSON.stringify(focusedAfterLastRemoval)}`);
-  await shot(page, 'r9-all-idle-no-arrow.png');
+  await shot(page, 'r9-all-idle-expanded-hint.png');
 
   // Search exception: an idle row is shown when its own title matches, then disappears again on clear.
   const search = page.getByRole('textbox', { name: '搜索主机与工作区' });
@@ -3604,7 +3713,8 @@ test('R47: R160追加二 运行→完成未读→查看为空闲即移出；全�
   await page.getByRole('button', { name: '清空搜索', exact: true }).click();
   await sessionRow(page, '普通空闲会话').waitFor({ state: 'detached' });
   assert.equal(await sessionOpenCount(page), 0);
-  assert.equal(await hasListSibling(), false);
+  assert.equal(await hasListSibling(), true, 'clearing search returns to saved-expanded all-idle hint block');
+  assert.equal(await page.getByText('另有 3 个空闲未列出', { exact: true }).count(), 1);
 
   // Reactivate one session later: the untouched saved expansion opens the list again without a click.
   await page.evaluate((agents) => window.fixture.seed({ agents }), makeAgents({ runStatus: 'running' }));

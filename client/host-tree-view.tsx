@@ -740,6 +740,7 @@ function SessionTreeNodes({
 
 function SessionList({
   tree,
+  hiddenIdleCount,
   theme,
   compact,
   onOpenSession,
@@ -753,6 +754,7 @@ function SessionList({
   onBlurSession,
 }: {
   tree: SessionTree;
+  hiddenIdleCount: number;
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
   onOpenSession: (ref: AgentRef) => void;
@@ -775,7 +777,7 @@ function SessionList({
   const [showAll, setShowAll] = useState(false);
   const allocation = allocateVisibleRoots(tree, showAll || autoExpanded);
   return (
-    <View style={{ marginBottom: 2 }}>
+    <View>
       <SessionTreeNodes
         nodes={allocation.roots}
         theme={theme}
@@ -817,9 +819,29 @@ function SessionList({
           </Text>
         </Pressable>
       )}
+      {hiddenIdleCount > 0 && (
+        <Text
+          testID="workspace-hidden-idle-notice"
+          style={{
+            paddingLeft: sessionContentLeft(fs, compact, coarse),
+            paddingRight: 8,
+            paddingVertical: 3,
+            fontSize: fs(11),
+            lineHeight: fs(15),
+            color: theme.colors.foregroundMuted,
+          }}
+        >
+          {`另有 ${hiddenIdleCount} 个空闲未列出`}
+        </Text>
+      )}
     </View>
   );
 }
+
+/** r9-ui-fix: fixed numeric column keeps every workspace … trigger on one vertical line. */
+const WORKSPACE_COUNT_COLUMN_WIDTH = 34;
+/** r9-ui-fix: breathing room after an expanded session block before the next workspace row. */
+const SESSION_BLOCK_BOTTOM_GAP = 6;
 
 const NO_SESSION_HOST_LABELS: ReadonlyMap<string, string> = new Map();
 const NOOP_OPEN_SESSION_MENU = (_ref: AgentRef, _anchor: AnchorRect) => {};
@@ -983,7 +1005,9 @@ const WorkspaceRow = memo(function WorkspaceRow({
     searching,
     workspaceOwnMatch,
   );
-  const hasListableSessions = Boolean(activeSessionTree && activeSessionTree.roots.length > 0);
+  // r9-ui-fix: any session (including an all-idle workspace) earns an arrow so its
+  // expanded hidden-idle notice is reachable; only a zero-session workspace has none.
+  const hasSessionsForArrow = Boolean(sessionSummary && sessionSummary.total > 0);
   const idleNotice = hiddenIdleCount > 0 ? `，另有 ${hiddenIdleCount} 个空闲未列出` : "";
   const statusText = badgeLabel ?? metaStatusLabel ?? visual.label;
   const accessibilityLabel =
@@ -994,7 +1018,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   // While search is force-expanding a title hit, the arrow only toggles a
   // session-local temporary collapse; the saved preference is neither read as
   // an override nor written. Clearing/changing the search restores saved state.
-  const sessionsOpen = hasListableSessions
+  const sessionsOpen = hasSessionsForArrow
     && (autoExpandSessions ? !temporarilyCollapsedBySearch : savedSessionsExpanded);
   // R160: the session summary text is gone from the second line. Only context
   // (host/project, branch, diff) and a host-provided custom done label remain;
@@ -1018,7 +1042,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
         backgroundColor: active ? theme.colors.surface2 : visual.rowTint,
       }}
     >
-      {hasListableSessions && (
+      {hasSessionsForArrow && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${sessionsOpen ? "折叠" : "展开"}会话 ${title}`}
@@ -1058,7 +1082,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
           gap: WORKSPACE_ROW_GAP,
           // Without an arrow the reserved slot stays inside this Pressable, so
           // its blank area still opens the workspace and titles stay aligned.
-          paddingLeft: hasListableSessions ? 0 : workspaceArrowSlotWidth(compact, coarse),
+          paddingLeft: hasSessionsForArrow ? 0 : workspaceArrowSlotWidth(compact, coarse),
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
           minHeight: rowMinimumHeight(compact, coarse),
@@ -1149,8 +1173,16 @@ const WorkspaceRow = memo(function WorkspaceRow({
           <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
         </Pressable>
       </View>
-      {hasSessionCount && sessionSummary && (
-        <View style={{ marginLeft: coarse ? 6 : 4, flexShrink: 0 }}>
+      <View
+        style={{
+          marginLeft: coarse ? 6 : 4,
+          width: fs(WORKSPACE_COUNT_COLUMN_WIDTH),
+          flexShrink: 0,
+          alignItems: "flex-end",
+          justifyContent: "center",
+        }}
+      >
+        {hasSessionCount && sessionSummary && (
           <CountBadge
             activeCount={sessionSummary.active}
             totalCount={sessionSummary.total}
@@ -1159,24 +1191,42 @@ const WorkspaceRow = memo(function WorkspaceRow({
             testID="workspace-session-count"
             theme={theme}
           />
-        </View>
-      )}
+        )}
+      </View>
     </View>
-    {sessionsOpen && activeSessionTree && activeSessionTree.roots.length > 0 && (
-      <SessionList
-        tree={activeSessionTree}
-        theme={theme}
-        compact={compact}
-        onOpenSession={onOpenSession}
-        hostLabels={hostLabels}
-        nowMs={nowMs}
-        autoExpanded={autoExpandSessions && !temporarilyCollapsedBySearch}
-        onOpenMenu={onOpenSessionMenu}
-        workspaceFocusRef={workspaceFocusRef}
-        registerSessionFocusTarget={registerSessionFocusTarget}
-        onFocusSession={onFocusSession}
-        onBlurSession={onBlurSession}
-      />
+    {sessionsOpen && activeSessionTree && (activeSessionTree.roots.length > 0 || hiddenIdleCount > 0) && (
+      <View
+        testID="workspace-session-block"
+        style={{ position: "relative", marginBottom: SESSION_BLOCK_BOTTOM_GAP }}
+      >
+        <View
+          testID="workspace-session-guide"
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: WORKSPACE_ROW_PADDING_LEFT + workspaceArrowSlotWidth(compact, coarse) / 2 - 0.5,
+            top: 0,
+            bottom: 0,
+            width: 1,
+            backgroundColor: theme.colors.border,
+          }}
+        />
+        <SessionList
+          tree={activeSessionTree}
+          hiddenIdleCount={hiddenIdleCount}
+          theme={theme}
+          compact={compact}
+          onOpenSession={onOpenSession}
+          hostLabels={hostLabels}
+          nowMs={nowMs}
+          autoExpanded={autoExpandSessions && !temporarilyCollapsedBySearch}
+          onOpenMenu={onOpenSessionMenu}
+          workspaceFocusRef={workspaceFocusRef}
+          registerSessionFocusTarget={registerSessionFocusTarget}
+          onFocusSession={onFocusSession}
+          onBlurSession={onBlurSession}
+        />
+      </View>
     )}
     </>
   );
