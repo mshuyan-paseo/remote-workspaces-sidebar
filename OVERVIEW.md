@@ -171,6 +171,7 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 
 ### Unreleased
 
+- 派单 149（共享脱敏母版定稿同步，仅推 dev 不发版）：经 `sync-gates --apply --repos remote-workspaces-sidebar` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 错误/告警展示与连接日志出口不变，全量门禁通过（typecheck/build:check/npm test/check-requirements/check-docs/check-log-sanitize/sync-gates --check）。
 - 派单 146-N 返工（仅测试基础设施 `tests/project-remover-ws.test.mjs`，生产代码零改动，仅推 dev 不发版、不改版本号、不打 tag）：
   - 修复 `driveUntil` 用 2000 次 `setImmediate` 轮数（约 12–20 ms）等待真实 `paseo.pid`/凭据 I/O、机械盘繁忙即误败的问题：改为以未被 mock 的 `performance.now()` 单调时钟给 30 秒真实时间上限，原循环体与断言不变；`waitForSocket`（旧 5000 轮约 21 ms）同口径改真实 30 秒上限，`driveClock` 增加同口径真实时间保护。首次失败后进程不退出的根因由失败/超时清理处理：`cleanupTimedOutDrive(t)` 关闭挂起 FakeDaemonSocket（pending reader 拒绝、生产 finally 正常收尾）、迟到 socket 标记中止、`mock.timers.reset()` 恢复真实计时器。
   - 新增 D146-N 对抗回归：给真实生产 `paseo.pid` 的 `fs.promises.readFile` 加 150 ms 真实延迟，旧 2000 轮算法 16.7 ms 即放弃并红，新实现等待约 158 ms 后通过；另有真实时间上限命中后的清理回归。证据见 `artifacts/self-check-133/fix-146/`。
