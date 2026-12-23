@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.12.4（2026-12-23）
 
 ### R70 / 派单 172：侧边栏整体配色收敛调优（基于 v0.12.3 `ffd4de7`）
 
