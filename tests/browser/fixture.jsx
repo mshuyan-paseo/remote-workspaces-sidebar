@@ -57,7 +57,7 @@ window.fixture.mount = () => {
   if (viewRoot) viewRoot.unmount();
   viewRoot = createRoot(document.getElementById('root'));
   viewRoot.render(
-    <SidebarViewFrame><Component {...props} theme={controls.theme ?? theme} /></SidebarViewFrame>,
+    <SidebarViewFrame><Component {...props} active={{ workspace: controls.activeWorkspace ?? null, agent: null }} theme={controls.theme ?? theme} /></SidebarViewFrame>,
   );
 };
 window.fixture.unmount = () => { if (viewRoot) { viewRoot.unmount(); viewRoot = null; } };

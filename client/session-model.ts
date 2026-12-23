@@ -45,6 +45,8 @@ export interface SessionRowSnapshot {
   readonly background: boolean;
   readonly title: string | null;
   readonly lastActivityAt: string;
+  /** Public light snapshot updatedAt; compared against the last complete snapshot only while the host connection is invalid. */
+  readonly updatedAt?: string;
   readonly requiresAttention: boolean;
   readonly attentionReason: SessionAttentionReason | null;
   /**
@@ -75,6 +77,7 @@ interface EncodedSessionWire {
   readonly background: boolean;
   readonly title: string | null;
   readonly lastActivityAt: string;
+  readonly updatedAt: string;
   readonly requiresAttention: boolean;
   readonly attentionReason: string | null;
 }
@@ -147,6 +150,7 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
       background: Boolean(agent.background),
       title: typeof agent.title === "string" ? agent.title : null,
       lastActivityAt: typeof agent.lastActivityAt === "string" ? agent.lastActivityAt : "",
+      updatedAt: typeof agent.updatedAt === "string" ? agent.updatedAt : "",
       requiresAttention: Boolean(agent.requiresAttention),
       attentionReason: agent.attentionReason ?? null,
     };
@@ -202,6 +206,7 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     background: parsed.background,
     title: parsed.title,
     lastActivityAt: parsed.lastActivityAt,
+    updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined,
     requiresAttention: parsed.requiresAttention,
     attentionReason: parsed.attentionReason as SessionAttentionReason | null,
   };
@@ -237,25 +242,48 @@ export function sessionStateBucket(session: SessionStatusSource): SessionStatusK
  * Attaches the official bucket to each row exactly once per (row, bucket):
  * - complete snapshot known → `deriveAgentStateBucket` over its full fields;
  * - otherwise → the same function over the public reduced fields.
- * While a light projection is newer than its last known complete snapshot the
- * stale complete snapshot is kept as "last known" (never flashes reduced idle
- * before a waitingOn/pending-permission update arrives). Unchanged bucket keeps
- * the cached decorated row identity so only the affected workspace re-renders.
+ * Authority (r9-fix): while `liveHostIds` says this host's connection is valid,
+ * the complete snapshot always wins even if the light projection is newer, so
+ * a live row never flashes reduced idle before waitingOn arrives. Once the
+ * connection is invalid/failed/offline, the retained complete snapshot is used
+ * only when it is not older than the light updatedAt; newer light data is
+ * evaluated by the same official function over reduced fields. Omitting
+ * `liveHostIds` treats supplied complete snapshots as live (plain model use).
+ * Unchanged bucket keeps the cached decorated row identity so only affected
+ * workspaces re-render.
  */
 export function decorateSessionStates(
   rows: readonly SessionRowSnapshot[],
   fullStates?: SessionStateMap | null,
+  liveHostIds?: ReadonlySet<string> | null,
 ): readonly SessionRowSnapshot[] {
   if (rows.length === 0) return rows;
   return rows.map((row) => {
     const complete = fullStates?.get(agentStateKey(row.hostId, row.id));
-    const bucket = complete ? deriveOfficialAgentBucket(complete) : deriveReducedSessionBucket(row);
+    let bucket: SessionStatusKind;
+    if (complete) {
+      const connectionLive = liveHostIds ? liveHostIds.has(row.hostId) : true;
+      const completeMs = timestampMs(complete.updatedAt);
+      const reducedMs = timestampMs(row.updatedAt ?? row.lastActivityAt);
+      const completeIsOlder = reducedMs > 0 && reducedMs > completeMs;
+      bucket = !connectionLive && completeIsOlder
+        ? deriveReducedSessionBucket(row)
+        : deriveOfficialAgentBucket(complete);
+    } else {
+      bucket = deriveReducedSessionBucket(row);
+    }
     const previous = decoratedRowCache.get(row);
     if (previous && previous.bucket === bucket) return previous.row;
     const decorated = Object.freeze({ ...row, stateBucket: bucket });
     decoratedRowCache.set(row, { bucket, row: decorated });
     return decorated;
   });
+}
+
+function timestampMs(value: string | null | undefined): number {
+  if (typeof value !== "string" || value.length === 0) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {
@@ -682,6 +710,8 @@ export interface SessionIndexOptions {
   readonly searchTerms?: readonly string[];
   /** R160 addendum 4: last known complete PaseoAgent snapshots keyed hostId+agentId. */
   readonly fullAgentStates?: SessionStateMap | null;
+  /** r9-fix: hosts whose current complete subscription is live; absent hosts use freshness fallback. */
+  readonly liveAgentHostIds?: ReadonlySet<string> | null;
 }
 
 export interface WorkspaceSessionsView {
@@ -741,7 +771,7 @@ export function buildSessionIndex(
   // R160 addendum 4: attach the official bucket from complete snapshots (or
   // the same official function over reduced fields) before any grouping.
   // There is deliberately no parent/child state propagation here.
-  const decoratedRows = decorateSessionStates(rows, options.fullAgentStates);
+  const decoratedRows = decorateSessionStates(rows, options.fullAgentStates, options.liveAgentHostIds);
   const grouped = new Map<string, SessionRowSnapshot[]>();
   for (const row of decoratedRows) {
     if (row.background && !options.showBackgroundSessions) continue;

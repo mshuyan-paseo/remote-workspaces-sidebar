@@ -293,6 +293,31 @@ const flush = async () => {
   await new Promise((resolve) => setImmediate(resolve));
 };
 
+function createRetryClock() {
+  let nextId = 0;
+  const pending = new Map();
+  return {
+    scheduler: {
+      setTimeout(callback, delayMs) {
+        nextId += 1;
+        pending.set(nextId, { callback, delayMs });
+        return nextId;
+      },
+      clearTimeout(handle) { pending.delete(handle); },
+    },
+    pendingDelays() { return [...pending.values()].map((task) => task.delayMs); },
+    async runNext() {
+      const next = pending.entries().next().value;
+      if (!next) throw new Error("no pending retry timer");
+      const [id, task] = next;
+      pending.delete(id);
+      await task.callback();
+      await flush();
+      return task.delayMs;
+    },
+  };
+}
+
 test("official-state: directory subscribes once per online host, paginates every page incl. background, and applies only incremental updates", async () => {
   const localAgents = [
     completeAgent("local-1", { status: "running", updatedAt: at(10) }),
@@ -369,12 +394,13 @@ test("official-state: directory subscribes once per online host, paginates every
   assert.equal(directory.states.size, 0);
 });
 
-test("official-state: offline releases only that host and keeps last known state; reconnect rebuilds; unmount releases all; errors do not spin", async () => {
+test("official-state: offline releases only that host and keeps last known state; reconnect rebuilds; unmount releases all; failures retry on scheduled backoff only", async () => {
   const perAgent = [completeAgent("waiting-idle", { status: "idle", waitingOn: 2, updatedAt: at(8) }), completeAgent("running", { status: "running", updatedAt: at(7) })];
   const local = createFakeHost("local-host", perAgent);
   const remote = createFakeHost("remote-host", [completeAgent("remote-agent", { status: "running", updatedAt: at(6) })]);
   const byHost = new Map([[local.serverId, local], [remote.serverId, remote]]);
-  const directory = new OfficialAgentStateDirectory({ getClient: (serverId) => byHost.get(serverId).api, pageLimit: 20 });
+  const clock = createRetryClock();
+  const directory = new OfficialAgentStateDirectory({ getClient: (serverId) => byHost.get(serverId).api, pageLimit: 20, scheduler: clock.scheduler });
   directory.setOnlineHosts(["local-host", "remote-host"]);
   await flush();
   const remoteKey = agentStateKey("remote-host", "remote-agent");
@@ -406,7 +432,7 @@ test("official-state: offline releases only that host and keeps last known state
   reconnectHost.pushUpsert(completeAgent("remote-new", { status: "running", updatedAt: at(0) }));
   assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("remote-host", "remote-new"))), "running", "new subscription delivers live updates");
 
-  // A broken subscription on an online host releases itself once and does not poll/retry in a loop.
+  // A broken subscription on an online host releases itself once, never hot-spins; the directory owns one scheduled retry.
   const failing = createFakeHost("flaky-host", [completeAgent("f1", { status: "running" })]);
   byHost.set("flaky-host", failing);
   directory.setOnlineHosts(["local-host", "remote-host", "flaky-host"]);
@@ -414,14 +440,20 @@ test("official-state: offline releases only that host and keeps last known state
   const flakyCalls = failing.calls.length;
   failing.failActive();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(failing.calls.length, flakyCalls, "no timer/polling retry after subscription error");
+  assert.equal(failing.calls.length, flakyCalls, "no immediate tight-loop retry after subscription error");
   assert.equal(failing.released, 1);
   assert.equal(directory.hasSubscription("flaky-host"), false);
-  // Host status change/reconnect offers it again → rebuilt.
+  assert.deepEqual(clock.pendingDelays(), [1000], "exactly one backoff timer is pending, even while the desired online set is unchanged");
+  // Reapplying the same online list is idempotent and does not duplicate the scheduled rebuild.
   directory.setOnlineHosts(["local-host", "remote-host", "flaky-host"]);
   await flush();
+  assert.equal(failing.calls.length, flakyCalls);
+  assert.deepEqual(clock.pendingDelays(), [1000]);
+  // The scheduled retry rebuilds even though the caller never announced a host status transition.
+  await clock.runNext();
   assert.equal(failing.subscriptions.length, 2);
   assert.equal(directory.hasSubscription("flaky-host"), true);
+  assert.equal(directory.isHostLive("flaky-host"), true);
 
   // Component unmount: every remaining subscription released, state instance dropped, late events ignored.
   directory.dispose();
@@ -432,17 +464,18 @@ test("official-state: offline releases only that host and keeps last known state
   assert.equal(directory.states.size, 0);
   assert.equal(directory.hasSubscription("remote-host"), false);
 
-  // Initial subscribe rejection is cleaned up and can be rebuilt on a later host transition.
+  // Initial subscribe rejection is cleaned up and retried automatically on the backoff ladder.
   const rejecting = createFakeHost("reject-host", [completeAgent("x")], { rejectSubscribe: true });
   byHost.set("reject-host", rejecting);
-  const second = new OfficialAgentStateDirectory({ getClient: (serverId) => byHost.get(serverId).api });
+  const secondClock = createRetryClock();
+  const second = new OfficialAgentStateDirectory({ getClient: (serverId) => byHost.get(serverId).api, scheduler: secondClock.scheduler });
   second.setOnlineHosts(["reject-host"]);
   await flush();
   assert.equal(rejecting.calls.length, 1);
   assert.equal(rejecting.subscriptions.length, 0);
   assert.equal(second.hasSubscription("reject-host"), false);
-  second.setOnlineHosts(["reject-host"]);
-  await flush();
+  assert.deepEqual(secondClock.pendingDelays(), [1000], "first list failure while desired online is retryable");
+  await secondClock.runNext();
   assert.equal(rejecting.calls.length, 2);
   assert.equal(rejecting.subscriptions.length, 1);
   assert.equal(second.hasSubscription("reject-host"), true);

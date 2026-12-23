@@ -2583,6 +2583,110 @@ const readSessionVisual = (page, title) => sessionRow(page, title).evaluate((row
   };
 });
 
+test('R47: R160追加五 工作区标题一律600、会话标题仍400；选中背景与未选中仍清晰可辨（1280/390 × 浅/深真实Chromium计算样式）', { timeout: 240000 }, async () => {
+  const LIGHT = { foreground: 'rgb(9, 9, 11)', selectedBg: 'rgb(228, 228, 231)' };
+  const DARK = { foreground: 'rgb(249, 250, 251)', selectedBg: 'rgb(55, 65, 81)' };
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light', colors: LIGHT, shotName: 'r9-weight-1280-light.png' },
+    { width: 1280, height: 900, theme: 'dark', colors: DARK, shotName: 'r9-weight-1280-dark.png' },
+    { width: 390, height: 844, theme: 'light', colors: LIGHT, shotName: 'r9-weight-390-light.png' },
+    { width: 390, height: 844, theme: 'dark', colors: DARK, shotName: 'r9-weight-390-dark.png' },
+  ]) {
+    const context = `${entry.width}/${entry.theme}`;
+    const now = new Date().toISOString();
+    const project = makeProject('p-weight', '字重项目');
+    const selected = makeWorkspace(project, 'w-weight-selected', 'running', { title: '选中的运行工作区', lastPromptAt: now });
+    const unreadTitle = makeWorkspace(project, 'w-weight-unread', 'done', { title: '未读标题工作区', lastPromptAt: now });
+    const running = makeWorkspace(project, 'w-weight-running', 'running', { title: '未选中的运行工作区', lastPromptAt: now });
+    const attention = makeWorkspace(project, 'w-weight-attention', 'attention', { title: '未选中的待查看工作区', lastPromptAt: now });
+    const done = makeWorkspace(project, 'w-weight-done', 'done', { title: '无会话的已完成工作区', lastPromptAt: now });
+    const agents = [
+      makeAgent(selected, 'w-sel-running', { title: '选中区运行会话', status: 'running', lastActivityAt: now }),
+      makeAgent(selected, 'w-sel-attention', { title: '选中区待看会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: now }),
+      makeAgent(unreadTitle, 'w-unread-attention', { title: '未读标题待看会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: now }),
+      makeAgent(running, 'w-run-session', { title: '未选区运行会话', status: 'running', lastActivityAt: now }),
+      makeAgent(attention, 'w-needs-session', { title: '待处理会话', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: now }),
+    ];
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height });
+    await applyTheme(page, entry.theme);
+    if (entry.width !== 1280) await setFrameWidth(page, entry.width);
+    await page.evaluate((ref) => { window.fixture.activeWorkspace = ref; }, selected.ref);
+    await seedAndMount(page, {
+      prefs: defaultPrefs({
+        viewMode: 'host',
+        expandedWorkspaceSessions: [selected.ref.key, running.ref.key],
+      }),
+      data: {
+        hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+        projects: [project],
+        workspaces: [selected, unreadTitle, running, attention, done],
+        agents,
+      },
+    });
+    await sessionRow(page, '未选区运行会话').waitFor({ state: 'visible' });
+    const report = await page.evaluate(() => {
+      const workspaces = [...document.querySelectorAll('[role="button"]')]
+        .filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 '))
+        .map((button) => {
+          const title = (button.getAttribute('aria-label') ?? '').slice('打开工作区 '.length).split('，')[0];
+          const titleNode = [...button.querySelectorAll('span')].find((span) => span.textContent === title);
+          const outer = button.parentElement;
+          const style = getComputedStyle(titleNode);
+          const outerStyle = getComputedStyle(outer);
+          const rect = button.getBoundingClientRect();
+          return {
+            title,
+            weight: style.fontWeight,
+            color: style.color,
+            background: outerStyle.backgroundColor,
+            rowHeight: rect.height,
+            titleWidth: titleNode.getBoundingClientRect().width,
+            frameWidth: document.querySelector('[data-testid="sidebar-view-frame"]').getBoundingClientRect().width,
+          };
+        });
+      const sessions = [...document.querySelectorAll('[role="button"]')]
+        .filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 '))
+        .map((button) => {
+          const title = (button.getAttribute('aria-label') ?? '').slice('打开会话 '.length).split('，')[0];
+          const titleNode = [...button.querySelectorAll('span')].find((span) => span.textContent === title);
+          const style = getComputedStyle(titleNode);
+          return { title, weight: style.fontWeight, color: style.color };
+        });
+      return { workspaces, sessions };
+    });
+    assert.deepEqual(Object.fromEntries(report.workspaces.map((ws) => [ws.title, ws.weight])), {
+      选中的运行工作区: '600',
+      未读标题工作区: '600',
+      未选中的运行工作区: '600',
+      未选中的待查看工作区: '600',
+      无会话的已完成工作区: '600',
+    }, `${context}: every workspace title is 600 — selected, unselected active/attention/unread-title, and quiet done/no-session rows alike`);
+    for (const ws of report.workspaces) {
+      assert.equal(ws.color, entry.colors.foreground, `${context} ${ws.title}: foreground colour unchanged`);
+      assert.ok(ws.titleWidth > 0 && ws.rowHeight >= 28, `${context} ${ws.title}: title remains laid out`);
+    }
+    assert.deepEqual(Object.fromEntries(report.sessions.map((row) => [row.title, row.weight])), {
+      选中区运行会话: '400',
+      选中区待看会话: '400',
+      未选区运行会话: '400',
+    }, `${context}: every session title remains regular 400 (official running/attention states)`);
+    for (const row of report.sessions) assert.equal(row.color, entry.colors.foreground);
+    const byTitle = Object.fromEntries(report.workspaces.map((ws) => [ws.title, ws]));
+    const selectedRow = byTitle['选中的运行工作区'];
+    assert.equal(selectedRow.background, entry.colors.selectedBg, `${context}: selected workspace keeps the existing surface2 highlight`);
+    for (const unselected of ['未读标题工作区', '未选中的运行工作区', '未选中的待查看工作区', '无会话的已完成工作区']) {
+      assert.notEqual(byTitle[unselected].background, selectedRow.background, `${context} ${unselected}: unselected row background differs from selected highlight`);
+    }
+    assert.notEqual(byTitle['未选中的运行工作区'].background, 'rgba(0, 0, 0, 0)', `${context}: unselected active status still has its native row tint`);
+    assert.equal(byTitle['无会话的已完成工作区'].background, 'rgba(0, 0, 0, 0)', `${context}: unselected quiet row stays transparent`);
+    const expectedFrameWidth = entry.width === 1280 ? 300 : entry.width;
+    for (const ws of report.workspaces) assert.equal(ws.frameWidth, expectedFrameWidth, `${context}: sidebar frame keeps its desktop 300px lane / mobile ${entry.width}px width`);
+    await shot(page, entry.shotName);
+    assert.deepEqual(errors, [], `${context}: no page errors`);
+    await page.close();
+  }
+});
+
 /** R160 addenda 3/4: mixed official full/reduced data across four online hosts. */
 function r9GroupCountScene() {
   const now = Date.now();
@@ -2808,6 +2912,33 @@ test('R47: R160追加三/四 官方完整会话驱动状态与计数——置顶
   await shot(dark.page, 'r9-group-counts-1280-dark.png');
   assert.deepEqual(dark.errors, []);
   await dark.page.close();
+
+  // r9-fix: complete the 390/desktop × light/dark matrix for the grouped-count screenshots.
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light', colors: LIGHT, shotName: 'r9-group-counts-1280-light.png' },
+    { width: 390, height: 844, theme: 'dark', colors: DARK, shotName: 'r9-group-counts-390-dark.png' },
+  ]) {
+    const context = `group-counts ${entry.width}/${entry.theme}`;
+    const pageBundle = await openPage({ width: entry.width, height: entry.height });
+    if (entry.theme === 'dark') await applyTheme(pageBundle.page, 'dark');
+    if (entry.width !== 1280) await setFrameWidth(pageBundle.page, entry.width);
+    await seedAndMount(pageBundle.page, { prefs: defaultPrefs({ viewMode: 'host' }), data: scene.data });
+    await waitWorkspaceCount(pageBundle.page, '文档站', '1/3');
+    await expectHeader(pageBundle.page, '切换置顶分组', 'pinned-count', { text: '1/2', color: entry.colors.running, muted: entry.colors.muted, aria: '切换置顶分组，1 个活跃，共 2 个会话' });
+    await expectHeader(pageBundle.page, '主机 公司-pc，', 'host-count', { text: '2/5', color: entry.colors.warning, muted: entry.colors.muted, aria: '主机 公司-pc，2 个活跃，共 5 个会话' });
+    assert.equal((await headerCount(pageBundle.page, '切换项目 核心项目', 'project-count'))?.text, '2/5');
+    await expectHeader(pageBundle.page, '主机 家-pc，', 'host-count', { text: '1/3', color: entry.colors.waiting, muted: entry.colors.muted, aria: '主机 家-pc，1 个活跃，共 3 个会话' });
+    await expectHeader(pageBundle.page, '主机 公司-笔记本，', 'host-count', { text: '1/1', color: entry.colors.running, muted: entry.colors.muted, aria: '主机 公司-笔记本，1 个活跃，共 1 个会话' });
+    await expectHeader(pageBundle.page, '主机 公司-pc-cage，', 'host-count', { text: '1/10', color: entry.colors.danger, muted: entry.colors.muted, aria: '主机 公司-pc-cage，1 个活跃，共 10 个会话' });
+    const docs = await workspaceRowCount(pageBundle.page, '文档站');
+    const host = await headerCount(pageBundle.page, '主机 公司-pc，', 'host-count');
+    assert.equal(docs?.text, '1/3');
+    assert.equal(docs?.spans[0].color, entry.colors.warning);
+    assert.ok(docs && host && Math.abs(docs.right - host.right) <= 0.5, `${context}: workspace and host right edges align`);
+    await shot(pageBundle.page, entry.shotName);
+    assert.deepEqual(pageBundle.errors, [], `${context}: no page errors`);
+    await pageBundle.page.close();
+  }
 
   // --- loading/0 sessions: no invented 0/0 or workspace count; digits appear only when session rows arrive ---
   const loading = await openPage({ width: 1280, height: 900 });
@@ -3177,7 +3308,7 @@ const readR9Alignment = (page) => page.evaluate(() => {
   return { workspaces };
 });
 
-function assertR9Alignment(report, context) {
+function assertR9Alignment(report, context, expectedTitleColor = 'rgb(9, 9, 11)') {
   assert.ok(report.workspaces.length >= 4, `${context}: every expanded workspace list is measured (${report.workspaces.length})`);
   const canonicalBoundaries = [];
   let chain = null;
@@ -3200,9 +3331,9 @@ function assertR9Alignment(report, context) {
     for (const row of ws.rows) {
       assert.equal(row.titleWeight, '400', `${context} ${ws.title}: session title ${row.title} uses regular weight even for active/error/unread states`);
       assert.equal(row.titleColor, ws.titleColor, `${context}: session title colour stays the existing foreground token`);
-      assert.equal(row.titleColor, 'rgb(9, 9, 11)', `${context}: light theme foreground colour is unchanged`);
+      assert.equal(row.titleColor, expectedTitleColor, `${context}: theme foreground colour is unchanged`);
     }
-    assert.equal(ws.titleWeight, ws.title === '未读工作区' ? '400' : '500', `${context} ${ws.title}: workspace title keeps its existing weight (${ws.titleWeight})`);
+    assert.equal(ws.titleWeight, '600', `${context} ${ws.title}: workspace title is always 600 (active or inactive, native done or active)`);
     if (ws.title === '主机工作区') {
       const byTitle = Object.fromEntries(ws.rows.map((row) => [row.title, row]));
       const parent = byTitle['对齐父会话'];
@@ -3260,6 +3391,27 @@ test('R47: R160追加一 顶层会话图标与工作区图标同列、标题对�
       if (width === 390 && viewMode === 'host') autoTitleFont390 = report.workspaces.find((ws) => ws.title === '主机工作区').rows[0].titleFontSize;
       if (viewMode === 'host') await shot(page, `r9-align-${width}-${viewMode}-auto.png`);
       if (width === 390 && viewMode === 'status') await shot(page, 'r9-align-390-status-auto.png');
+      assert.deepEqual(errors, [], `${context}: no page errors`);
+      await page.close();
+    }
+  }
+
+  // r9-fix: re-shoot alignment in the other theme too — 390 and desktop × light/dark, host and status.
+  for (const width of [1280, 390]) {
+    const viewport = width === 390 ? { width: 390, height: 844 } : { width: 1280, height: 900 };
+    for (const viewMode of ['host', 'status']) {
+      const context = `${width}/${viewMode}/auto-dark`;
+      const { page, errors } = await openPage(viewport);
+      await applyTheme(page, 'dark');
+      if (width !== 1280) await setFrameWidth(page, width);
+      await seedAndMount(page, { prefs: defaultPrefs({ viewMode, textSize: 'auto', expandedWorkspaceSessions: expanded }), data: fixture.data });
+      await page.getByRole('button', { name: /^打开工作区 / }).first().waitFor({ state: 'visible' });
+      const report = await readR9Alignment(page);
+      const metrics = assertR9Alignment(report, context, 'rgb(249, 250, 251)');
+      const lightMetrics = autoReports.get(`${width}/${viewMode}/auto`);
+      assert.ok(Math.abs(metrics.boundary - lightMetrics.boundary) <= 0.5, `${context}: dark theme keeps the same canonical session text boundary`);
+      assert.ok(Math.abs(metrics.chain.step - lightMetrics.chain.step) <= 0.01, `${context}: dark theme keeps the same shared indent step`);
+      await shot(page, `r9-align-${width}-${viewMode}-auto-dark.png`);
       assert.deepEqual(errors, [], `${context}: no page errors`);
       await page.close();
     }
@@ -3327,10 +3479,12 @@ function r9ListScene() {
   };
 }
 
-test('R47: R160追加二 用户场景——5个会话2运行1等待2空闲：展开只列3个非空闲，计数仍3/5并注明另有2个空闲未列出（390浅色/桌面深色截图）', { timeout: 180000 }, async () => {
+test('R47: R160追加二 用户场景——5个会话2运行1等待2空闲：展开只列3个非空闲，计数仍3/5并注明另有2个空闲未列出（390/桌面浅色与深色截图）', { timeout: 180000 }, async () => {
   for (const entry of [
     { width: 390, height: 844, theme: 'light', shotName: 'r9-list-390-light.png', runningColor: 'rgb(37, 99, 235)', waitingColor: 'rgb(14, 116, 144)', mutedColor: 'rgb(113, 113, 122)' },
     { width: 1280, height: 900, theme: 'dark', shotName: 'r9-list-desktop-dark.png', runningColor: 'rgb(96, 165, 250)', waitingColor: 'rgb(34, 211, 238)', mutedColor: 'rgb(156, 163, 175)' },
+    { width: 1280, height: 900, theme: 'light', shotName: 'r9-list-desktop-light.png', runningColor: 'rgb(37, 99, 235)', waitingColor: 'rgb(14, 116, 144)', mutedColor: 'rgb(113, 113, 122)' },
+    { width: 390, height: 844, theme: 'dark', shotName: 'r9-list-390-dark.png', runningColor: 'rgb(96, 165, 250)', waitingColor: 'rgb(34, 211, 238)', mutedColor: 'rgb(156, 163, 175)' },
   ]) {
     const context = `${entry.width}/${entry.theme}`;
     const scene = r9ListScene();

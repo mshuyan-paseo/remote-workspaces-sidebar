@@ -1078,7 +1078,8 @@ const WorkspaceRow = memo(function WorkspaceRow({
                 minWidth: fs(WORKSPACE_TITLE_MIN_WIDTH),
                 fontSize: fs(12),
                 lineHeight: fs(16),
-                fontWeight: active ? "600" : visual.isActive ? "500" : "400",
+                // r9-fix: workspace titles are always bold 600; selection stays distinguishable by the row background.
+                fontWeight: "600",
                 color: theme.colors.foreground,
               }}
             >
@@ -2861,6 +2862,7 @@ export function HostTreeSidebarView({
       showBackgroundSessions: prefs.showBackgroundSessions,
       searchTerms,
       fullAgentStates: officialDirectoryRef.current?.states,
+      liveAgentHostIds: officialDirectoryRef.current?.liveHostIds,
     },
     sessionIndexCacheRef.current,
   );

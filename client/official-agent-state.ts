@@ -167,32 +167,69 @@ export interface OfficialAgentStateDirectoryOptions {
   readonly getClient: (serverId: string) => OfficialAgentsClient;
   readonly pageLimit?: number;
   readonly onChange?: () => void;
+  /** Injectable timer scheduler; production uses global setTimeout/clearTimeout. */
+  readonly scheduler?: OfficialRetryScheduler;
+  /** Injectable backoff ladder; default is [1000, 2000, 5000, 10000, 30000] ms. */
+  readonly retryDelaysMs?: readonly number[];
+}
+
+export interface OfficialRetryScheduler {
+  setTimeout(callback: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
 }
 
 interface HostConnection {
   readonly hostId: string;
   generation: number;
   stopped: boolean;
+  /** True only while this connection holds a live subscription; invalid/failed connections are false. */
+  live: boolean;
   unsubscribe: (() => void) | null;
   subscription: OfficialAgentSubscription | null;
+  /** Agent ids updated/removed by realtime agent_update after this connection was established. */
+  readonly realtimeAgentIds: Set<string>;
+  /** Agent ids positively seen in this rebuild (snapshot baseline + later pages + realtime deltas). */
+  readonly observedAgentIds: Set<string>;
+  /** True once a subscription snapshot actually carried an entries array. */
+  sawBaseline: boolean;
 }
 
 const DEFAULT_PAGE_LIMIT = 200;
+const DEFAULT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 5000, 10000, 30000]);
+const MAX_PAGES_PER_REBUILD = 10000;
+
+const DEFAULT_SCHEDULER: OfficialRetryScheduler = {
+  setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
 
 /**
  * One subscription per online host; complete snapshots keyed hostId+agentId.
  * - first page: `agents.list({includeBackground:true, filter:{includeArchived:false, includeBackground:true}, page:{limit}, subscribe:{}})`
  * - remaining pages: same query with `page.cursor=nextCursor` until `hasMore` is false
  * - live: subscription `agent_update` upsert (complete agent) / remove (agentId)
- * - offline host / unmount: unsubscribe + release, retaining last known states for cached rows
- * - reconnect (host listed online again): fresh subscription rebuilt from page one.
+ * - failure while the host is still desired online: automatic rebuild after
+ *   1s, 2s, 5s, 10s, then every 30s; a complete successful rebuild resets the ladder
+ * - offline host / unmount: cancel timer, unsubscribe + release, retaining last
+ *   known states for cached rows (states are not dropped just because offline)
+ * - rebuild success: after every page was read, drop this host's snapshots that
+ *   are absent from the complete new directory; partial rebuilds never clean up.
  */
 export class OfficialAgentStateDirectory {
   private readonly getClient: (serverId: string) => OfficialAgentsClient;
   private readonly pageLimit: number;
   private readonly onChange: (() => void) | undefined;
+  private readonly scheduler: OfficialRetryScheduler;
+  private readonly retryDelaysMs: readonly number[];
   private readonly listeners = new Set<() => void>();
+  /** Current actual connection attempt/subscription per host (connecting or live). */
   private readonly hosts = new Map<string, HostConnection>();
+  /** Independently tracked desired online set: failure never removes a host from here. */
+  private readonly desiredHostIds = new Set<string>();
+  /** At most one pending reconnect per desired host. */
+  private readonly retryTimers = new Map<string, unknown>();
+  /** Consecutive failed attempts for each desired host; cleared only by a complete successful rebuild. */
+  private readonly consecutiveFailures = new Map<string, number>();
   private readonly fullStates = new Map<string, OfficialAgentSnapshot>();
   private disposed = false;
 
@@ -200,16 +237,38 @@ export class OfficialAgentStateDirectory {
     this.getClient = options.getClient;
     this.pageLimit = options.pageLimit ?? DEFAULT_PAGE_LIMIT;
     this.onChange = options.onChange;
+    this.scheduler = options.scheduler ?? DEFAULT_SCHEDULER;
+    const ladder = options.retryDelaysMs?.filter((delay) => Number.isFinite(delay) && delay >= 0);
+    this.retryDelaysMs = ladder && ladder.length > 0 ? [...ladder] : DEFAULT_RETRY_DELAYS_MS;
   }
 
-  /** Last known complete snapshots, keyed `agentStateKey(hostId, agentId)`. */
+  /** Last known complete snapshots (retained across offline/failure), keyed `agentStateKey(hostId, agentId)`. */
   get states(): ReadonlyMap<string, OfficialAgentSnapshot> {
     return this.fullStates;
   }
 
-  /** True while a live subscription is held for this online host (diagnostics/tests). */
+  /**
+   * Hosts whose current connection is valid/complete-authoritative this render.
+   * An invalid connection is absent even though its last known snapshots remain
+   * in `states` for not-older-than-reduced fallback.
+   */
+  get liveHostIds(): ReadonlySet<string> {
+    const live = new Set<string>();
+    for (const connection of this.hosts.values()) {
+      if (!connection.stopped && connection.live) live.add(connection.hostId);
+    }
+    return live;
+  }
+
+  /** True only while a live subscription is held for this desired online host. */
   hasSubscription(hostId: string): boolean {
-    return this.hosts.has(hostId) && !this.hosts.get(hostId)!.stopped;
+    return this.isHostLive(hostId);
+  }
+
+  /** Whether complete snapshots for this host are authoritative right now. */
+  isHostLive(hostId: string): boolean {
+    const connection = this.hosts.get(hostId);
+    return Boolean(connection && !connection.stopped && connection.live);
   }
 
   subscribe(listener: () => void): () => void {
@@ -228,30 +287,81 @@ export class OfficialAgentStateDirectory {
     return !this.disposed && !connection.stopped && connection.generation === generation && this.hosts.get(connection.hostId) === connection;
   }
 
-  /** Adds subscriptions for newly online hosts, releases hosts that are no longer online. */
-  setOnlineHosts(hostIds: readonly string[]): void {
-    if (this.disposed) return;
-    const desired = new Set(hostIds.filter((id) => typeof id === "string" && id.length > 0));
-    for (const connection of [...this.hosts.values()]) {
-      if (!desired.has(connection.hostId)) this.stopConnection(connection);
-    }
-    for (const hostId of desired) {
-      if (this.hosts.has(hostId)) continue;
-      const connection: HostConnection = {
-        hostId,
-        generation: 0,
-        stopped: false,
-        unsubscribe: null,
-        subscription: null,
-      };
-      this.hosts.set(hostId, connection);
-      void this.startConnection(connection);
+  private clearRetryTimer(hostId: string): void {
+    if (!this.retryTimers.has(hostId)) return;
+    const handle = this.retryTimers.get(hostId);
+    this.retryTimers.delete(hostId);
+    try {
+      this.scheduler.clearTimeout(handle);
+    } catch {
+      // A broken cancel must not keep a stale timer entry.
     }
   }
 
-  private stopConnection(connection: HostConnection): void {
-    if (connection.stopped) return;
+  private connectHost(hostId: string): void {
+    if (this.disposed || !this.desiredHostIds.has(hostId) || this.hosts.has(hostId)) return;
+    const connection: HostConnection = {
+      hostId,
+      generation: 0,
+      stopped: false,
+      live: false,
+      unsubscribe: null,
+      subscription: null,
+      realtimeAgentIds: new Set<string>(),
+      observedAgentIds: new Set<string>(),
+      sawBaseline: false,
+    };
+    this.hosts.set(hostId, connection);
+    void this.startConnection(connection);
+  }
+
+  private scheduleRetry(hostId: string): void {
+    if (this.disposed || !this.desiredHostIds.has(hostId) || this.hosts.has(hostId) || this.retryTimers.has(hostId)) return;
+    const failures = this.consecutiveFailures.get(hostId) ?? 0;
+    const delayMs = this.retryDelaysMs[Math.min(failures, this.retryDelaysMs.length - 1)]!;
+    this.consecutiveFailures.set(hostId, failures + 1);
+    let handle: unknown;
+    handle = this.scheduler.setTimeout(() => {
+      if (this.retryTimers.get(hostId) !== handle) return;
+      this.retryTimers.delete(hostId);
+      if (this.disposed || !this.desiredHostIds.has(hostId) || this.hosts.has(hostId)) return;
+      this.connectHost(hostId);
+    }, delayMs);
+    this.retryTimers.set(hostId, handle);
+  }
+
+  /**
+   * Adds subscriptions for newly online hosts and releases hosts that are no
+   * longer desired. This desired set is separate from actual connections:
+   * connection failure never removes a host from it, so retries can fire with
+   * the online-host list unchanged. Repeated calls are idempotent.
+   */
+  setOnlineHosts(hostIds: readonly string[]): void {
+    if (this.disposed) return;
+    const desired = new Set(hostIds.filter((id) => typeof id === "string" && id.length > 0));
+    for (const hostId of [...this.desiredHostIds]) {
+      if (desired.has(hostId)) continue;
+      this.desiredHostIds.delete(hostId);
+      this.clearRetryTimer(hostId);
+      this.consecutiveFailures.delete(hostId);
+      const connection = this.hosts.get(hostId);
+      if (connection) this.stopConnection(connection);
+    }
+    for (const hostId of desired) {
+      if (!this.desiredHostIds.has(hostId)) {
+        this.desiredHostIds.add(hostId);
+        this.consecutiveFailures.delete(hostId);
+      }
+      if (!this.hosts.has(hostId) && !this.retryTimers.has(hostId)) this.connectHost(hostId);
+    }
+  }
+
+  /** Releases transport resources for one actual connection; does not touch desired online state. */
+  private stopConnection(connection: HostConnection, notify = true): boolean {
+    if (connection.stopped) return false;
+    const wasLive = connection.live;
     connection.stopped = true;
+    connection.live = false;
     connection.generation += 1;
     const unsubscribe = connection.unsubscribe;
     connection.unsubscribe = null;
@@ -273,7 +383,18 @@ export class OfficialAgentStateDirectory {
       }
     }
     if (this.hosts.get(connection.hostId) === connection) this.hosts.delete(connection.hostId);
-    if (this.onChange) this.onChange();
+    if (wasLive && notify && !this.disposed) this.notify();
+    return wasLive;
+  }
+
+  /** Invalidates one current connection, releases it, and schedules its single retry if still desired. */
+  private failConnection(connection: HostConnection, generation: number): void {
+    if (!this.isCurrent(connection, generation)) return;
+    const hostId = connection.hostId;
+    const wasLive = this.stopConnection(connection, false);
+    if (this.disposed) return;
+    if (this.desiredHostIds.has(hostId)) this.scheduleRetry(hostId);
+    if (wasLive) this.notify();
   }
 
   private listOptions(subscribe: boolean, cursor?: string): OfficialAgentListOptions {
@@ -292,37 +413,65 @@ export class OfficialAgentStateDirectory {
       const client = this.getClient(hostId);
       const first = await client.agents.list(this.listOptions(true));
       if (!this.isCurrent(connection, generation)) {
-        if (first.subscription) void first.subscription.release().catch(() => undefined);
+        if (first.subscription) {
+          try {
+            void first.subscription.release().catch(() => undefined);
+          } catch {
+            // Already-released stale transport.
+          }
+        }
         return;
       }
       const subscription = first.subscription;
       if (!subscription) throw new Error(`agents.list subscription missing for ${hostId}`);
       connection.subscription = subscription;
-      connection.unsubscribe = subscription.subscribe({
+      // The subscription is now live; snapshots are authoritative. A complete
+      // rebuild is only declared after every page has also been read below.
+      connection.live = true;
+      const unsubscribe = subscription.subscribe({
         snapshot: (snapshot) => {
           if (!this.isCurrent(connection, generation)) return;
-          this.applyEntries(hostId, snapshot.entries ?? first.entries ?? []);
+          // Never fall back to the stale first-page payload when entries are absent.
+          if (!Array.isArray(snapshot?.entries)) return;
+          this.applySnapshotEntries(connection, snapshot.entries);
         },
         update: (message) => {
           if (!this.isCurrent(connection, generation)) return;
-          this.applyUpdate(hostId, message);
+          this.applyUpdate(connection, message);
         },
         error: () => {
-          if (this.isCurrent(connection, generation)) this.stopConnection(connection);
+          this.failConnection(connection, generation);
         },
       });
+      if (!this.isCurrent(connection, generation)) {
+        try {
+          unsubscribe();
+        } catch {
+          // Subscription already failed synchronously.
+        }
+        return;
+      }
+      connection.unsubscribe = unsubscribe;
+      // Validity changed (false→true) even if a snapshot happens to be empty.
+      this.notify();
       let pageInfo = first.pageInfo;
       let pages = 1;
-      const maxPages = 10000;
-      while (pageInfo?.hasMore && pageInfo.nextCursor && pages < maxPages) {
+      while (pageInfo?.hasMore) {
+        if (!pageInfo.nextCursor) throw new Error(`agents.list page cursor missing for ${hostId}`);
+        if (pages >= MAX_PAGES_PER_REBUILD) throw new Error(`agents.list page limit exceeded for ${hostId}`);
         const page = await client.agents.list(this.listOptions(false, pageInfo.nextCursor));
         if (!this.isCurrent(connection, generation)) return;
-        this.applyEntries(hostId, page.entries ?? []);
+        if (!Array.isArray(page.entries)) throw new Error(`agents.list page entries missing for ${hostId}`);
+        this.applyPageEntries(connection, page.entries);
         pageInfo = page.pageInfo;
         pages += 1;
       }
+      if (!this.isCurrent(connection, generation)) return;
+      // Complete rebuild success: only now remove snapshots absent from the new directory.
+      if (connection.sawBaseline) this.cleanupAbsentSnapshots(hostId, connection.observedAgentIds);
+      this.consecutiveFailures.delete(hostId);
     } catch {
-      if (this.isCurrent(connection, generation)) this.stopConnection(connection);
+      this.failConnection(connection, generation);
     }
   }
 
@@ -339,32 +488,74 @@ export class OfficialAgentStateDirectory {
     return true;
   }
 
-  private applyEntries(hostId: string, entries: readonly OfficialAgentListEntry[]): void {
+  /** First/complete subscription snapshot baseline. Missing entries are ignored by the caller. */
+  private applySnapshotEntries(connection: HostConnection, entries: readonly OfficialAgentListEntry[]): void {
+    connection.sawBaseline = true;
     let changed = false;
     for (const entry of entries) {
-      if (entry && entry.agent && this.upsert(hostId, entry.agent)) changed = true;
+      const agent = entry?.agent;
+      if (!agent || typeof agent.id !== "string" || !agent.id) continue;
+      // Never let an older snapshot body overwrite a realtime update received on this connection.
+      if (connection.realtimeAgentIds.has(agent.id)) continue;
+      connection.observedAgentIds.add(agent.id);
+      if (this.upsert(connection.hostId, agent)) changed = true;
     }
     if (changed) this.notify();
   }
 
-  private applyUpdate(hostId: string, message: OfficialAgentSubscriptionMessage): void {
+  /** Cursor pages can arrive after realtime updates; ids touched live after establishment always win. */
+  private applyPageEntries(connection: HostConnection, entries: readonly OfficialAgentListEntry[]): void {
+    let changed = false;
+    for (const entry of entries) {
+      const agent = entry?.agent;
+      if (!agent || typeof agent.id !== "string" || !agent.id) continue;
+      if (connection.realtimeAgentIds.has(agent.id)) continue;
+      connection.observedAgentIds.add(agent.id);
+      if (this.upsert(connection.hostId, agent)) changed = true;
+    }
+    if (changed) this.notify();
+  }
+
+  private cleanupAbsentSnapshots(hostId: string, observedAgentIds: ReadonlySet<string>): void {
+    const prefix = `${hostId}\u0000`;
+    let removed = false;
+    for (const key of [...this.fullStates.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      const agentId = key.slice(prefix.length);
+      if (observedAgentIds.has(agentId)) continue;
+      this.fullStates.delete(key);
+      removed = true;
+    }
+    if (removed) this.notify();
+  }
+
+  private applyUpdate(connection: HostConnection, message: OfficialAgentSubscriptionMessage): void {
     if (!message || message.type !== "agent_update") return;
     const payload = message.payload;
     if (!payload || typeof payload !== "object") return;
     if (payload.kind === "upsert" && payload.agent) {
-      if (this.upsert(hostId, payload.agent)) this.notify();
+      if (typeof payload.agent.id !== "string" || !payload.agent.id) return;
+      connection.realtimeAgentIds.add(payload.agent.id);
+      connection.observedAgentIds.add(payload.agent.id);
+      if (this.upsert(connection.hostId, payload.agent)) this.notify();
       return;
     }
     if (payload.kind === "remove" && typeof payload.agentId === "string" && payload.agentId) {
-      if (this.fullStates.delete(agentStateKey(hostId, payload.agentId))) this.notify();
+      connection.realtimeAgentIds.add(payload.agentId);
+      connection.observedAgentIds.delete(payload.agentId);
+      if (this.fullStates.delete(agentStateKey(connection.hostId, payload.agentId))) this.notify();
     }
   }
 
-  /** Releases every subscription (component unmount). Last known snapshots are dropped with the instance. */
+  /** Cancels retries and releases every subscription (component unmount). Snapshots are dropped with the instance. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const connection of [...this.hosts.values()]) this.stopConnection(connection);
+    for (const hostId of [...this.retryTimers.keys()]) this.clearRetryTimer(hostId);
+    this.retryTimers.clear();
+    this.consecutiveFailures.clear();
+    this.desiredHostIds.clear();
+    for (const connection of [...this.hosts.values()]) this.stopConnection(connection, false);
     this.hosts.clear();
     this.fullStates.clear();
     this.listeners.clear();

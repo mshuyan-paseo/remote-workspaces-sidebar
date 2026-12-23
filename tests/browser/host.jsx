@@ -64,6 +64,8 @@ export const controls = window.fixture = {
   // explicit array lets tests withhold/advance complete data independently.
   fullAgents: null,
   agentApi: { calls: [], subscriptions: [], released: 0 },
+  // r9-fix: optional selected workspace for real computed-style checks.
+  activeWorkspace: null,
 };
 const fullAgentSubscriptions = new Set();
 function notifyFullAgentSubscriptions() {
