@@ -58,6 +58,7 @@ import {
   formatSessionSummary,
   sessionArchiveWarning,
   sessionDisplayTitle,
+  sessionKey,
   sessionOriginHostId,
   sessionStatusKind,
   sessionStatusLabel,
@@ -429,6 +430,7 @@ function SessionStatusIcon({
 }) {
   const fs = useScaleSize();
   if (kind === "running") return <StatusGlyph indicator="running" theme={theme} size="row" />;
+  if (kind === "waiting") return <StatusGlyph indicator="waiting" theme={theme} size="row" />;
   if (kind === "needs_attention") return <StatusGlyph indicator="needs_input" theme={theme} size="row" />;
   if (kind === "error") return <StatusGlyph indicator="failed" theme={theme} size="row" />;
   const boxSize = rowGlyphBoxSize(fs);
@@ -649,12 +651,13 @@ function SessionTreeNodes({
   return (
     <>
       {flattened.map((node) => {
+        const rowKey = sessionKey(node.row.hostId, node.row.id);
         const reservedMenuHeight =
-          menuReservation?.target === "session" && menuReservation.rowKey === node.row.ref.key
+          menuReservation?.target === "session" && menuReservation.rowKey === rowKey
             ? menuReservation.height
             : 0;
         return (
-          <View key={node.row.ref.key}>
+          <View key={rowKey}>
             <SessionRow
               session={node.row}
               depth={node.depth}
@@ -2790,7 +2793,9 @@ export function HostTreeSidebarView({
     if (!menuAction || menuMeasuredHeight === null) return null;
     return {
       target: menuAction.target,
-      rowKey: menuAction.ref.key,
+      rowKey: menuAction.target === "session"
+        ? sessionKey(menuAction.ref.hostId, menuAction.ref.id)
+        : menuAction.ref.key,
       // Measured panel plus the same trigger→panel gap the popover uses.
       height: menuMeasuredHeight + ANCHOR_POPOVER_GAP,
     };

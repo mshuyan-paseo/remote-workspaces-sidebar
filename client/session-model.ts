@@ -98,7 +98,7 @@ function hasOpenAgentTabLabel(labels: PluginAgentSnapshot["labels"]): boolean {
  * string, so a store projection over 1000 sessions stays cheap.
  */
 export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDescriptor {
-  const key = `session:${agent.ref.key}`;
+  const key = `session:${sessionKey(agent.hostId, agent.id)}`;
   let title = encodedTitleCache.get(agent);
   if (title === undefined) {
     const wire: EncodedSessionWire = {
@@ -198,9 +198,9 @@ export function sessionDisplayTitle(session: Pick<SessionRowSnapshot, "title">):
   return trimmed ? trimmed : UNTITLED_SESSION_LABEL;
 }
 
-export type SessionStatusKind = "needs_attention" | "error" | "running" | "initializing" | "new_result" | "idle";
+export type SessionStatusKind = "needs_attention" | "error" | "running" | "waiting" | "initializing" | "new_result" | "idle";
 
-type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason">;
+type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason" | "backgroundWork">;
 
 /**
  * Single status mapping for icons, labels, ordering, row budget and summary.
@@ -213,6 +213,12 @@ type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttentio
  * - lifecycle `error` or an `error` reason is `error`;
  * - plain `running` / `initializing` keep their existing kinds (a still-running
  *   turn outranks a finished notification that has not been read yet);
+ * - counted public `backgroundWork.count > 0` is active waiting: it follows
+ *   running and precedes generic finished attention/initializing, exactly as
+ *   the host's `isWaitingOnAnything` check precedes `requiresAttention`.
+ *   `PluginAgentSnapshot` has no public `waitingOn` field, so only the public
+ *   `backgroundWork.count` (already projected by the host through
+ *   `countedBackgroundWork`) is read here; no internal/raw daemon state is read;
  * - `finished` + `requiresAttention` is the quiet `new_result` unread marker;
  * - remaining idle/closed rows are neutral `idle`, never error or done.
  *
@@ -227,9 +233,21 @@ export function sessionStatusKind(session: SessionStatusSource): SessionStatusKi
   // swallowed: they fall here as needs-attention as well.
   if (reason !== null && reason !== "finished" && reason !== "error") return "needs_attention";
   if (reason === "error" || session.status === "error") return "error";
-  // Legacy/generic signal with no reason at all stays loud rather than being lost.
-  if (session.requiresAttention && reason === null) return "needs_attention";
-  if (session.status === "running") return "running";
+  const backgroundCount = Number(session.backgroundWork?.count ?? 0);
+  const waitingOnPublicBackground = Number.isFinite(backgroundCount) && backgroundCount > 0;
+  if (session.status === "running") {
+    // Keep the legacy no-reason attention warning; real host running+finished
+    // (or any known reason) stays running even when background work remains.
+    return session.requiresAttention && reason === null ? "needs_attention" : "running";
+  }
+  // Legacy/generic signal with no reason is the plugin's warning stand-in for
+  // generic attention. Host waiting precedes that generic attention bucket.
+  if (session.requiresAttention && reason === null) return waitingOnPublicBackground ? "waiting" : "needs_attention";
+  // Host deriveAgentStateBucket order after running: waitingOn/backgroundWork
+  // → waiting, before generic requiresAttention (finished unread). Because the
+  // public snapshot exposes no waitingOn, backgroundWork.count is the only
+  // public waiting signal available here.
+  if (waitingOnPublicBackground) return "waiting";
   if (session.status === "initializing") return "initializing";
   if (reason === "finished") return session.requiresAttention ? "new_result" : "idle";
   if (session.requiresAttention) return "needs_attention";
@@ -240,6 +258,7 @@ const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {
   needs_attention: "需处理",
   error: "出错",
   running: "运行中",
+  waiting: "等待中",
   initializing: "启动中",
   new_result: "有新结果",
   idle: "空闲",
@@ -249,7 +268,11 @@ export function sessionStatusLabel(session: SessionStatusSource): string {
   return SESSION_STATUS_LABELS[sessionStatusKind(session)];
 }
 
-/** Plain idle/closed rows and quiet new-result rows count against the recent-five budget. */
+/**
+ * Plain idle/closed rows and quiet new-result rows count against the recent-five
+ * budget. Active waiting (like running/initializing/attention/error) is exempt:
+ * it is still live work, so it neither occupies nor hides behind idle slots.
+ */
 export function sessionIsIdleLimited(session: SessionStatusSource): boolean {
   const kind = sessionStatusKind(session);
   return kind === "idle" || kind === "new_result";
@@ -311,26 +334,54 @@ const SESSION_KIND_PRIORITY: Record<SessionStatusKind, number> = {
   needs_attention: 0,
   error: 1,
   running: 2,
-  initializing: 3,
-  new_result: 4,
-  idle: 5,
+  waiting: 3,
+  initializing: 4,
+  new_result: 5,
+  idle: 6,
 };
 
 /**
- * Ordering: needs-attention, error, running, initializing, unread new results,
- * then plain idle/closed; rows in the same kind use most recent activity, with
- * the stable agent identity as the tie-breaker.
+ * Ordering: needs-attention, error, running, waiting, initializing, unread new
+ * results, then plain idle/closed; rows in the same kind use most recent
+ * activity, with the host-qualified stable session key as the tie-breaker.
  */
 function priorityBucket(session: SessionStatusSource): number {
   return SESSION_KIND_PRIORITY[sessionStatusKind(session)];
 }
 
-function agentIdentity(ref: { readonly hostId: string; readonly id: string }): string {
-  return `${ref.hostId}\u0000${ref.id}`;
+/**
+ * The one session identity used for session keys (own row, React key, menu
+ * reservation, caches) and for parent keys (a parent address is its host + id).
+ * Bare agent ids are never identity: different hosts may legitimately expose
+ * the same id after cloning/restoring daemon data.
+ */
+export function sessionKey(hostId: string, id: string): string {
+  return `${hostId}\u0000${id}`;
 }
 
-function rowIdentity(row: SessionRowSnapshot): string {
-  return agentIdentity(row);
+/**
+ * One host-qualified parent→children relation index shared by the display
+ * forest and archive-impact prediction. Children are keyed by the full parent
+ * address (`parentAgent.hostId + parentAgent.id`); rows by their own address.
+ */
+export interface SessionRelationIndex {
+  readonly rowsByKey: ReadonlyMap<string, SessionRowSnapshot>;
+  readonly childrenByParent: ReadonlyMap<string, readonly SessionRowSnapshot[]>;
+}
+
+export function indexSessionRelations(rows: readonly SessionRowSnapshot[]): SessionRelationIndex {
+  const rowsByKey = new Map<string, SessionRowSnapshot>();
+  const childrenByParent = new Map<string, SessionRowSnapshot[]>();
+  for (const row of rows) {
+    rowsByKey.set(sessionKey(row.hostId, row.id), row);
+    const parent = row.parentAgent;
+    if (!parent) continue;
+    const parentKey = sessionKey(parent.hostId, parent.id);
+    const bucket = childrenByParent.get(parentKey);
+    if (bucket) bucket.push(row);
+    else childrenByParent.set(parentKey, [row]);
+  }
+  return { rowsByKey, childrenByParent };
 }
 
 function compareSessionRows(left: SessionRowSnapshot, right: SessionRowSnapshot): number {
@@ -340,8 +391,8 @@ function compareSessionRows(left: SessionRowSnapshot, right: SessionRowSnapshot)
   const leftTime = parseActivityMs(left.lastActivityAt);
   const rightTime = parseActivityMs(right.lastActivityAt);
   if (leftTime !== rightTime) return rightTime - leftTime;
-  const leftId = rowIdentity(left);
-  const rightId = rowIdentity(right);
+  const leftId = sessionKey(left.hostId, left.id);
+  const rightId = sessionKey(right.hostId, right.id);
   return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
 }
 
@@ -402,24 +453,25 @@ function reusableNode(
  */
 export function buildSessionTree(rows: readonly SessionRowSnapshot[]): SessionTree {
   const sorted = [...rows].sort(compareSessionRows);
-  const byIdentity = new Map<string, SessionRowSnapshot>();
-  for (const row of sorted) byIdentity.set(rowIdentity(row), row);
+  // Same host-qualified parent/child index the archive prediction consumes.
+  const relations = indexSessionRelations(sorted);
   const orderIndex = new Map<string, number>();
-  sorted.forEach((row, index) => orderIndex.set(rowIdentity(row), index));
+  sorted.forEach((row, index) => orderIndex.set(sessionKey(row.hostId, row.id), index));
 
   const effectiveParent = new Map<string, string | null>();
-  for (const row of sorted) {
-    const id = rowIdentity(row);
-    let parentId: string | null = null;
-    const parent = row.parentAgent;
-    if (parent && parent.hostId === row.hostId) {
-      const candidateId = agentIdentity(parent);
-      const candidate = byIdentity.get(candidateId);
-      if (candidate && candidate.workspace.key === row.workspace.key) {
-        parentId = candidateId;
-      }
+  for (const row of sorted) effectiveParent.set(sessionKey(row.hostId, row.id), null);
+  // Only same-host parents present in this visible row set and living in the
+  // same workspace own a child. Cross-host or foreign-workspace relations stay
+  // top-level even though the shared relation index already grouped them by
+  // the parent's address.
+  for (const [parentKey, children] of relations.childrenByParent) {
+    const parent = relations.rowsByKey.get(parentKey);
+    if (!parent) continue;
+    for (const child of children) {
+      if (child.hostId !== parent.hostId) continue;
+      if (child.workspace.key !== parent.workspace.key) continue;
+      effectiveParent.set(sessionKey(child.hostId, child.id), parentKey);
     }
-    effectiveParent.set(id, parentId);
   }
 
   // Cycle detection with an explicit visiting/done state. When a back edge
@@ -427,7 +479,7 @@ export function buildSessionTree(rows: readonly SessionRowSnapshot[]): SessionTr
   // order loses its parent pointer, turning the cycle into a rooted tree.
   const state = new Map<string, 1 | 2>();
   for (const row of sorted) {
-    const start = rowIdentity(row);
+    const start = sessionKey(row.hostId, row.id);
     if (state.has(start)) continue;
     const path: string[] = [];
     const positionInPath = new Map<string, number>();
@@ -452,22 +504,7 @@ export function buildSessionTree(rows: readonly SessionRowSnapshot[]): SessionTr
     for (const visited of path) state.set(visited, 2);
   }
 
-  const roots: SessionRowSnapshot[] = [];
-  const childrenByParent = new Map<string, SessionRowSnapshot[]>();
-  for (const row of sorted) {
-    const id = rowIdentity(row);
-    const parentId = effectiveParent.get(id) ?? null;
-    if (parentId === null) {
-      roots.push(row);
-      continue;
-    }
-    let children = childrenByParent.get(parentId);
-    if (!children) {
-      children = [];
-      childrenByParent.set(parentId, children);
-    }
-    children.push(row);
-  }
+  const roots = sorted.filter((row) => effectiveParent.get(sessionKey(row.hostId, row.id)) === null);
 
   // Iterative post-order build: a deep, acyclic parent chain must not overflow
   // the JavaScript call stack. Children still finish before their parent, so
@@ -482,10 +519,16 @@ export function buildSessionTree(rows: readonly SessionRowSnapshot[]): SessionTr
   const rootNodes: SessionNode[] = [];
   const stack: BuildFrame[] = [];
   const pushFrame = (row: SessionRowSnapshot, depth: number): void => {
+    const rowKey = sessionKey(row.hostId, row.id);
+    // The shared raw index is filtered through the post-cycle effective parent;
+    // no second parent/id lookup table is constructed here.
+    const childRows = (relations.childrenByParent.get(rowKey) ?? []).filter(
+      (child) => effectiveParent.get(sessionKey(child.hostId, child.id)) === rowKey,
+    );
     stack.push({
       row,
       depth,
-      childRows: childrenByParent.get(rowIdentity(row)) ?? [],
+      childRows,
       nextChild: 0,
       childNodes: [],
     });
@@ -521,8 +564,9 @@ export interface VisibleRootAllocation {
 /**
  * Applies the recent-five budget to top-level rows only. Exempt roots (self or
  * any descendant needs attention / error / running / initializing) are always
- * kept. Plain idle/closed rows AND quiet new-result rows share the five slots,
- * so finished-unread notifications cannot flood the default list; descendants
+ * kept (including active background `waiting`, which is still live work).
+ * Plain idle/closed rows AND quiet new-result rows share the five slots, so
+ * finished-unread notifications cannot flood the default list; descendants
  * never consume budget slots of their own.
  */
 export function allocateVisibleRoots(tree: SessionTree, showAll: boolean): VisibleRootAllocation {
@@ -686,42 +730,50 @@ export interface SessionArchiveImpact {
  * separately counts the surviving rows below them. Cross-host rows live in
  * another host's registry and are not reached. `rows` must be the unfiltered
  * snapshot (background and hidden rows included), not a workspace's visible
- * rows. Both traversals use explicit stacks, so minified chains cannot overflow
- * the call stack; `visited` also makes parent cycles terminate.
+ * rows. Rows and parent addresses use the same host-qualified `sessionKey` and
+ * shared `indexSessionRelations` as the display forest, so equal bare ids on
+ * different hosts never share a bucket or visited entry. Both traversals use
+ * explicit stacks, so minified chains cannot overflow the call stack;
+ * `visited` also makes parent cycles terminate.
  */
 export function computeSessionArchiveImpact(
   rows: readonly SessionRowSnapshot[],
   parent: Pick<SessionRowSnapshot, "hostId" | "id" | "workspaceId">,
 ): SessionArchiveImpact {
-  const childrenByParent = new Map<string, SessionRowSnapshot[]>();
-  for (const row of rows) {
-    if (!row.parentAgent) continue;
-    const bucket = childrenByParent.get(row.parentAgent.id);
-    if (bucket) bucket.push(row);
-    else childrenByParent.set(row.parentAgent.id, [row]);
-  }
-  const visited = new Set<string>([parent.id]);
+  // The same host-qualified relation index used by buildSessionTree. Every
+  // lookup and visited entry below is a full session key, never a bare id.
+  const { childrenByParent } = indexSessionRelations(rows);
+  const visited = new Set<string>([sessionKey(parent.hostId, parent.id)]);
   const collectSubtree = (root: SessionRowSnapshot): number => {
-    if (visited.has(root.id)) return 0;
+    const rootKey = sessionKey(root.hostId, root.id);
+    if (visited.has(rootKey)) return 0;
     let count = 0;
     const pending = [root];
     while (pending.length > 0) {
       const current = pending.pop()!;
-      if (visited.has(current.id)) continue;
-      visited.add(current.id);
+      const currentKey = sessionKey(current.hostId, current.id);
+      if (visited.has(currentKey)) continue;
+      visited.add(currentKey);
       count += 1;
-      const children = childrenByParent.get(current.id);
+      // Descendants belong to this branch only when their parent address is
+      // this exact host+id row, not an unrelated same-id row on another host.
+      const children = childrenByParent.get(currentKey);
       if (children) for (const child of children) pending.push(child);
     }
     return count;
   };
   const impact = { children: 0, running: 0, crossHost: 0, detached: 0, detachedDescendants: 0 };
-  type ImpactFrame = { readonly parentId: string; readonly parentHostId: string; readonly parentWorkspaceId: string };
-  const pending: ImpactFrame[] = [{ parentId: parent.id, parentHostId: parent.hostId, parentWorkspaceId: parent.workspaceId }];
+  type ImpactFrame = { readonly parentKey: string; readonly parentHostId: string; readonly parentWorkspaceId: string };
+  const pending: ImpactFrame[] = [{
+    parentKey: sessionKey(parent.hostId, parent.id),
+    parentHostId: parent.hostId,
+    parentWorkspaceId: parent.workspaceId,
+  }];
   while (pending.length > 0) {
     const frame = pending.pop()!;
-    for (const child of childrenByParent.get(frame.parentId) ?? []) {
-      if (visited.has(child.id)) continue;
+    for (const child of childrenByParent.get(frame.parentKey) ?? []) {
+      const childKey = sessionKey(child.hostId, child.id);
+      if (visited.has(childKey)) continue;
       // The host's registry is per daemon: a child living on another host is never scanned.
       if (child.hostId !== frame.parentHostId) {
         impact.crossHost += collectSubtree(child);
@@ -734,10 +786,10 @@ export function computeSessionArchiveImpact(
         impact.detachedDescendants += branchSize - 1;
         continue;
       }
-      visited.add(child.id);
+      visited.add(childKey);
       impact.children += 1;
       if (child.status === "running") impact.running += 1;
-      pending.push({ parentId: child.id, parentHostId: child.hostId, parentWorkspaceId: child.workspaceId });
+      pending.push({ parentKey: childKey, parentHostId: child.hostId, parentWorkspaceId: child.workspaceId });
     }
   }
   return impact;

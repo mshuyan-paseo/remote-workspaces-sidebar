@@ -1617,6 +1617,163 @@ test('R47: closed finished 未读以低调有新结果标记计入上限，close
   await mobile.page.close();
 });
 
+test('R47: R3-02 后台等待按宿主Clock等待态显示，优先于有新结果且不占五条名额（桌面与390）', { timeout: 120000 }, async () => {
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const p1 = makeProject('p1', '等待项目');
+  const ws = makeWorkspace(p1, 'w-waiting', 'running', { title: '等待状态一览', lastPromptAt: iso(1) });
+  const agents = [
+    makeAgent(ws, 'wait-permission', { title: '等待授权', status: 'closed', requiresAttention: true, attentionReason: 'permission', lastActivityAt: iso(1000) }),
+    makeAgent(ws, 'wait-error', { title: '上次失败', status: 'closed', requiresAttention: true, attentionReason: 'error', lastActivityAt: iso(900) }),
+    makeAgent(ws, 'wait-running-bg', { title: '运行中并有后台', status: 'running', backgroundWork: { count: 2 }, lastActivityAt: iso(50) }),
+    makeAgent(ws, 'wait-running-plain', { title: '正在运行', status: 'running', lastActivityAt: iso(60) }),
+    makeAgent(ws, 'wait-initializing', { title: '启动中仍在等待', status: 'initializing', backgroundWork: { count: 1 }, lastActivityAt: iso(2) }),
+    makeAgent(ws, 'wait-finished', { title: '结束但后台未停', status: 'idle', requiresAttention: true, attentionReason: 'finished', backgroundWork: { count: 1 }, lastActivityAt: iso(3) }),
+    makeAgent(ws, 'wait-idle', { title: '空闲但有后台', status: 'idle', backgroundWork: { count: 2 }, lastActivityAt: iso(350) }),
+    makeAgent(ws, 'wait-closed', { title: '休眠但后台仍跑', status: 'closed', backgroundWork: { count: 3 }, lastActivityAt: iso(400) }),
+    makeAgent(ws, 'wait-init-plain', { title: '普通启动中', status: 'initializing', lastActivityAt: iso(4) }),
+    makeAgent(ws, 'wait-true-new', { title: '真正的新结果', status: 'idle', requiresAttention: true, attentionReason: 'finished', backgroundWork: { count: 0 }, lastActivityAt: iso(30) }),
+  ];
+  for (let i = 1; i <= 8; i += 1) {
+    agents.push(makeAgent(ws, `wait-idle-tail-${i}`, { title: `普通空闲任务 ${String(i).padStart(2, '0')}`, status: 'idle', lastActivityAt: iso(100 + i) }));
+  }
+  const data = { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents };
+  const verifyWaiting = async (page, viewportLabel) => {
+    assert.ok(await page.getByText('18 个会话 · 2 运行中', { exact: true }).isVisible(), `${viewportLabel}: waiting tasks count in total but never as running`);
+    await page.getByRole('button', { name: '展开会话 等待状态一览', exact: true }).click();
+    await sessionRow(page, '等待授权').waitFor({ state: 'visible' });
+    const expectedVisible = [
+      '等待授权', '上次失败', '运行中并有后台', '正在运行',
+      '启动中仍在等待', '结束但后台未停', '空闲但有后台', '休眠但后台仍跑',
+      '普通启动中', '真正的新结果',
+      '普通空闲任务 01', '普通空闲任务 02', '普通空闲任务 03', '普通空闲任务 04',
+    ];
+    assert.deepEqual(await sessionTitlesInOrder(page), expectedVisible,
+      `${viewportLabel}: permission > error > running > waiting(Clock) > initializing > real new result > idle; waiting outranks initializing/new-result/idle regardless of age`);
+    assert.equal(await page.getByRole('button', { name: /^打开会话 / }).count(), 14, `${viewportLabel}: nine exempt rows + five limited slots`);
+    assert.equal(await sessionRow(page, '普通空闲任务 05').count(), 0, `${viewportLabel}: older idle rows remain behind show more`);
+    const inspect = (title) => sessionRow(page, title).evaluate((row) => ({
+      icons: [...row.querySelectorAll('[data-icon]')].map((node) => node.getAttribute('data-icon')),
+      clockColor: (() => {
+        const clock = row.querySelector('[data-icon="Clock"]');
+        return clock ? getComputedStyle(clock).color : null;
+      })(),
+      spinner: row.querySelectorAll('[data-activity-indicator="true"]').length,
+      dots: row.querySelectorAll('[data-testid="session-new-result-dot"]').length,
+      label: row.getAttribute('aria-label') ?? '',
+    }));
+    for (const title of ['启动中仍在等待', '结束但后台未停', '空闲但有后台', '休眠但后台仍跑']) {
+      const waiting = await inspect(title);
+      assert.ok(waiting.icons.includes('Clock'), `${viewportLabel} ${title}: host waiting Clock glyph is rendered`);
+      assert.deepEqual(waiting.icons, ['Clock'], `${viewportLabel} ${title}: static Clock only, not warning/error/spinner/idle circle/done check`);
+      assert.equal(waiting.clockColor, 'rgb(14, 116, 144)', `${viewportLabel} ${title}: calm cyan waiting color from the shared indicatorVisual("waiting")`);
+      assert.equal(waiting.spinner, 0);
+      assert.equal(waiting.dots, 0, `${viewportLabel} ${title}: background waiting must not render the quiet new-result dot`);
+      assert.ok(waiting.label.includes('，等待中，'), `${viewportLabel} ${title}: accessible label follows host Waiting → 等待中`);
+    }
+    const runningBusy = await inspect('运行中并有后台');
+    assert.equal(runningBusy.spinner, 1, `${viewportLabel}: running outranks waiting while the turn is still running`);
+    assert.ok(runningBusy.label.includes('，运行中，') && runningBusy.dots === 0);
+    const realNew = await inspect('真正的新结果');
+    assert.equal(realNew.dots, 1);
+    assert.ok(realNew.label.includes('，有新结果，') && !realNew.icons.includes('Clock'));
+    await shot(page, `r47-r5-waiting-${viewportLabel}.png`);
+    await page.getByRole('button', { name: '显示更多', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length === 18);
+    assert.ok((await inspect('休眠但后台仍跑')).icons.includes('Clock'), `${viewportLabel}: waiting survives show all with the same Clock style`);
+    assert.ok((await inspect('普通空闲任务 08')).label.includes('，空闲，'), `${viewportLabel}: ordinary idle remains neutral`);
+  };
+  const desktop = await openPage({ width: 1280, height: 900 });
+  await seedAndMount(desktop.page, { data });
+  await verifyWaiting(desktop.page, 'desktop');
+  assert.deepEqual(desktop.errors, []);
+  await desktop.page.close();
+  const mobile = await openPage({ width: 390, height: 844 });
+  await setFrameWidth(mobile.page, 390);
+  await seedAndMount(mobile.page, { data });
+  await verifyWaiting(mobile.page, 'mobile-390');
+  const frame = await mobile.page.locator('[data-testid="sidebar-view-frame"]').boundingBox();
+  assert.ok(frame && frame.width === 390, '390 frame');
+  assert.deepEqual(mobile.errors, []);
+  await mobile.page.close();
+});
+
+test('R47: R3-01 跨主机同ID会话各自独立渲染/跳转/归档，影响计数不串主机', { timeout: 120000 }, async () => {
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  const nowIso = new Date().toISOString();
+  const p1 = makeProject('p1', '主机一项目', 'h1');
+  const p2 = makeProject('p2', '主机二项目', 'h2');
+  const w1 = makeWorkspace(p1, 'w-one', 'done', { title: '主机一工作区' });
+  const w2 = makeWorkspace(p2, 'w-two', 'done', { title: '主机二工作区' });
+  const h1Root = makeAgent(w1, 'same', { title: '甲主机根会话', status: 'idle', lastActivityAt: nowIso });
+  const h1Dup = makeAgent(w1, 'dup', { title: '甲主机本机子会话', status: 'idle', parentAgent: h1Root.ref, lastActivityAt: nowIso });
+  const h1Grandchild = makeAgent(w1, 'lc', { title: '甲主机孙会话', status: 'idle', parentAgent: h1Dup.ref, lastActivityAt: nowIso });
+  const h2SameRoot = makeAgent(w2, 'same', { title: '乙主机同名根', status: 'idle', lastActivityAt: nowIso });
+  const h2SameChild = makeAgent(w2, 'uc', { title: '乙主机同名根的子会话', status: 'idle', parentAgent: h2SameRoot.ref, lastActivityAt: nowIso });
+  const h2RemoteDup = makeAgent(w2, 'dup', { title: '乙主机跨主机子会话', status: 'running', parentAgent: h1Root.ref, lastActivityAt: nowIso });
+  const h2RemoteChild = makeAgent(w2, 'rc', { title: '乙主机跨主机孙会话', status: 'idle', parentAgent: h2RemoteDup.ref, lastActivityAt: nowIso });
+  await seedAndMount(page, {
+    data: {
+      hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'online' }],
+      projects: [p1, p2], workspaces: [w1, w2],
+      agents: [h1Root, h1Dup, h1Grandchild, h2SameRoot, h2SameChild, h2RemoteDup, h2RemoteChild],
+    },
+  });
+  await page.getByRole('button', { name: '展开会话 主机一工作区', exact: true }).click();
+  await page.getByRole('button', { name: '展开会话 主机二工作区', exact: true }).click();
+  await sessionRow(page, '甲主机本机子会话').waitFor({ state: 'visible' });
+  await sessionRow(page, '乙主机跨主机子会话').waitFor({ state: 'visible' });
+  assert.equal(await sessionRow(page, '甲主机根会话').count(), 1);
+  assert.equal(await sessionRow(page, '乙主机同名根').count(), 1);
+  // Both bare "dup" rows coexist; the h2 cross-host row shows its h1 origin.
+  assert.ok((await sessionRow(page, '乙主机跨主机子会话').getAttribute('aria-label')).includes('来自 主机一'));
+  await sessionRow(page, '乙主机跨主机子会话').click();
+  await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.hostId === 'h2' && ref.id === 'dup'));
+  assert.deepEqual(await page.evaluate(() => window.fixture.openedAgents.at(-1)), h2RemoteDup.ref, 'row jump passes the full h2 agent ref, not bare dup');
+
+  const openArchiveDialog = async (title) => {
+    await page.getByRole('button', { name: `会话操作 ${title}`, exact: true }).click();
+    await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+    await page.getByText(`归档会话「${title}」？`, { exact: true }).waitFor({ state: 'visible' });
+  };
+  const cancelDialog = async (title) => {
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByText(`归档会话「${title}」？`, { exact: true }).waitFor({ state: 'detached' });
+  };
+
+  // h1 root id "same": local h1 L→LC (2 archived) + one entire h2 branch
+  // Rrem→RC (2 cross-host). h2 unrelated root also named "same" is excluded.
+  await openArchiveDialog('甲主机根会话');
+  assert.ok(await page.getByText('将一并归档 2 个子会话，其中 0 个正在运行。', { exact: true }).isVisible());
+  assert.ok(await page.getByText('另有 2 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).isVisible());
+  await shot(page, 'r47-r5-cross-host-id-root.png');
+  await cancelDialog('甲主机根会话');
+
+  // h2 unrelated root id "same" owns only uc; it must not absorb h1's rows.
+  await openArchiveDialog('乙主机同名根');
+  assert.ok(await page.getByText('将一并归档 1 个子会话，其中 0 个正在运行。', { exact: true }).isVisible());
+  assert.equal(await page.getByText('另有 1 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).count(), 0);
+  await cancelDialog('乙主机同名根');
+
+  // h1 local child id "dup" owns only LC; h2's same-id Rrem/RC branch is not
+  // its child. Confirming removes exactly the h1 ref and leaves h2 visible.
+  await openArchiveDialog('甲主机本机子会话');
+  assert.ok(await page.getByText('将一并归档 1 个子会话，其中 0 个正在运行。', { exact: true }).isVisible());
+  assert.equal(await page.getByText(/另有 \d+ 个跨主机子会话未计入/).count(), 0, 'no foreign branch belongs to h1 dup');
+  await shot(page, 'r47-r5-cross-host-id-dup.png');
+  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.agentArchiveCalls.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.agentArchiveCalls[0]), {
+    key: h1Dup.ref.key, id: 'dup', hostId: 'h1',
+  });
+  await sessionRow(page, '甲主机本机子会话').waitFor({ state: 'detached' });
+  await sessionRow(page, '乙主机跨主机子会话').waitFor({ state: 'visible' });
+  assert.equal(await sessionRow(page, '乙主机跨主机子会话').count(), 1, 'archiving h1 dup never removes h2 same-id row');
+  assert.ok((await sessionRow(page, '乙主机跨主机子会话').getAttribute('aria-label')).includes('，运行中，'));
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
 test('R47: 设置页显示后台会话开关默认关闭并持久化，开启后展示后台会话', { timeout: 90000 }, async () => {
   const { page, errors } = await openPage();
   const now = Date.now();

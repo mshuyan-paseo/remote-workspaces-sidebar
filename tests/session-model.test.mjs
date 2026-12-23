@@ -20,6 +20,7 @@ import {
   formatSessionSummary,
   sessionArchiveWarning,
   sessionDisplayTitle,
+  sessionIsIdleLimited,
   sessionOriginHostId,
   sessionStatusKind,
   sessionStatusLabel,
@@ -181,6 +182,98 @@ test("session-model: attention semantics are independent of idle/closed and pres
     "idle",
     "a stale finished reason without requiresAttention is already read and stays neutral idle",
   );
+});
+
+test("session-model: public backgroundWork waiting follows host precedence, stays exempt from the five-row budget and is never counted as running", () => {
+  const waitingCases = [
+    makeRow("idle-work", { status: "idle", backgroundWork: { count: 1 } }),
+    makeRow("closed-work", { status: "closed", backgroundWork: { count: 2 } }),
+    makeRow("idle-finished-work", { status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 1 } }),
+    makeRow("closed-finished-work", { status: "closed", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 2 } }),
+    makeRow("legacy-finished-work", { status: "idle", requiresAttention: false, attentionReason: "finished", backgroundWork: { count: 1 } }),
+    makeRow("initializing-work", { status: "initializing", backgroundWork: { count: 1 } }),
+    makeRow("initializing-finished-work", { status: "initializing", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 1 } }),
+  ];
+  for (const row of waitingCases) {
+    assert.equal(sessionStatusKind(row), "waiting", `${row.id}: backgroundWork.count>0 maps to waiting before generic attention/initializing`);
+    assert.equal(sessionStatusLabel(row), "等待中", `${row.id}: label follows the host waiting state`);
+    assert.equal(sessionIsIdleLimited(row), false, `${row.id}: active background waiting is exempt from the idle/new-result budget`);
+  }
+
+  // Host precedence: permission → error → running → waiting. Explicit error
+  // lifecycle/reason keeps this plugin's stricter error presentation.
+  const permission = makeRow("permission-busy", { status: "idle", requiresAttention: true, attentionReason: "permission", backgroundWork: { count: 3 } });
+  const lifecycleError = makeRow("error-busy", { status: "error", backgroundWork: { count: 3 } });
+  const reasonError = makeRow("reason-error-busy", { status: "idle", requiresAttention: true, attentionReason: "error", backgroundWork: { count: 3 } });
+  const running = makeRow("running-busy", { status: "running", backgroundWork: { count: 3 } });
+  const runningUnread = makeRow("running-unread-busy", { status: "running", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 1 } });
+  assert.equal(sessionStatusKind(permission), "needs_attention");
+  assert.equal(sessionStatusKind(lifecycleError), "error");
+  assert.equal(sessionStatusKind(reasonError), "error");
+  assert.equal(sessionStatusKind(running), "running");
+  assert.equal(sessionStatusKind(runningUnread), "running");
+  for (const row of [permission, lifecycleError, reasonError, running, runningUnread]) {
+    assert.equal(sessionIsIdleLimited(row), false, `${row.id}: permission/error/running remain exempt while busy`);
+  }
+
+  // Public zero-work controls retain their quiet states.
+  assert.equal(sessionStatusKind(makeRow("idle-zero", { status: "idle", backgroundWork: { count: 0 } })), "idle");
+  assert.equal(sessionStatusKind(makeRow("unread-zero", { status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 0 } })), "new_result");
+  assert.equal(sessionStatusKind(makeRow("initializing-zero", { status: "initializing", backgroundWork: { count: 0 } })), "initializing");
+  assert.equal(sessionStatusKind(makeRow("closed-zero", { status: "closed", backgroundWork: { count: 0 } })), "idle");
+
+  const idleTail = Array.from({ length: 8 }, (_, index) =>
+    makeRow(`idleTail${index + 1}`, { status: "idle", lastActivityAt: at(20 + index) }));
+  const rows = [
+    makeRow("idleNewest", { status: "idle", lastActivityAt: at(1) }),
+    makeRow("waitingWarm", { status: "closed", backgroundWork: { count: 2 }, lastActivityAt: at(2) }),
+    makeRow("waitingUnread", { status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 1 }, lastActivityAt: at(3) }),
+    makeRow("initPlain", { status: "initializing", lastActivityAt: at(4) }),
+    makeRow("newUnread", { status: "idle", requiresAttention: true, attentionReason: "finished", lastActivityAt: at(5) }),
+    makeRow("waitingOld", { status: "idle", backgroundWork: { count: 1 }, lastActivityAt: at(400) }),
+    makeRow("runningOld", { status: "running", lastActivityAt: at(500) }),
+    makeRow("runningBusy", { status: "running", backgroundWork: { count: 4 }, lastActivityAt: at(700) }),
+    makeRow("errorOld", { status: "error", lastActivityAt: at(600) }),
+    makeRow("permissionOld", { status: "closed", requiresAttention: true, attentionReason: "permission", lastActivityAt: at(1000) }),
+    ...idleTail,
+  ];
+  const tree = buildSessionTree(rows);
+  const expectedOrder = [
+    "permissionOld", "errorOld", "runningOld", "runningBusy",
+    "waitingWarm", "waitingUnread", "waitingOld",
+    "initPlain", "newUnread", "idleNewest", ...idleTail.map((row) => row.id),
+  ];
+  assert.deepEqual(ids(tree.roots), expectedOrder,
+    "host order: permission > error > running > waiting > initializing > new result > idle; waitingFinished is never new_result and runningBusy stays running");
+  const capped = allocateVisibleRoots(tree, false);
+  assert.deepEqual(ids(capped.roots), [
+    "permissionOld", "errorOld", "runningOld", "runningBusy",
+    "waitingWarm", "waitingUnread", "waitingOld",
+    "initPlain", "newUnread", "idleNewest",
+    "idleTail1", "idleTail2", "idleTail3",
+  ], "all old waiting rows remain visible: waiting is exempt and consumes none of the five recent limited slots");
+  assert.equal(capped.hiddenCount, 5, "only newUnread + two newer idle rows consume three of five slots; the remaining five idle rows wait behind show more");
+  const waitingParent = makeRow("waitingParent", { status: "idle", lastActivityAt: at(300) });
+  const waitingChild = makeRow("waitingChild", {
+    status: "idle", backgroundWork: { count: 1 }, parentAgent: waitingParent.ref, lastActivityAt: at(500),
+  });
+  const familyRows = [waitingParent, waitingChild];
+  for (let i = 1; i <= 6; i += 1) familyRows.push(makeRow(`familyIdle${i}`, { lastActivityAt: at(i) }));
+  const familyTree = buildSessionTree(familyRows);
+  const waitingParentNode = familyTree.roots.find((node) => node.row.id === "waitingParent");
+  assert.ok(waitingParentNode);
+  assert.equal(waitingParentNode.exempt, true, "an idle parent inherits exemption from its background-waiting child");
+  assert.equal(sessionStatusKind(waitingParentNode.children[0].row), "waiting");
+  const familyVisible = allocateVisibleRoots(familyTree, false);
+  assert.ok(ids(familyVisible.roots).includes("waitingChild") === false, "the waiting child is nested, never a separate top-level slot");
+  assert.ok(ids(familyVisible.roots).includes("waitingParent"), "the parent and its live waiting descendant stay visible");
+  assert.deepEqual(summarizeSessions(rows), { total: 18, running: 2 }, "waiting and error rows are not counted as running; total still includes every visible row");
+  assert.deepEqual(summarizeSessions([
+    makeRow("idle-bg", { status: "idle", backgroundWork: { count: 2 } }),
+    makeRow("running-bg", { status: "running", backgroundWork: { count: 3 } }),
+    makeRow("running-unread-bg", { status: "running", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 1 } }),
+    makeRow("error-bg", { status: "error", backgroundWork: { count: 1 } }),
+  ]), { total: 4, running: 2 });
 });
 
 test("session-model: needs-attention, error, running, initializing, new results, then idle by recent activity", () => {
@@ -556,6 +649,80 @@ test("session-model: archive impact counts only directly detached children and r
     detached: 0,
     detachedDescendants: 0,
   });
+});
+
+test("session-model: R3-01 host-qualified session/parent keys keep archive impact identical for forward, reverse and shuffled multi-host snapshots", () => {
+  const EMPTY_IMPACT = { children: 0, running: 0, crossHost: 0, detached: 0, detachedDescendants: 0 };
+  const treeKeys = (tree) => flatten(tree.roots).map((node) => `${node.row.hostId}:${node.row.id}@${node.depth}`);
+
+  // Case 1 (review): two unrelated roots on h1/h2 both have bare id "same"
+  // and each owns its own child. Neither child belongs to the other root.
+  const p1 = makeRow("same", { hostId: "h1", workspaceId: "w1" });
+  const c1 = makeRow("c1", { hostId: "h1", workspaceId: "w1", parentAgent: agentRef("h1", "same") });
+  const p2 = makeRow("same", { hostId: "h2", workspaceId: "w2" });
+  const c2 = makeRow("c2", { hostId: "h2", workspaceId: "w2", parentAgent: agentRef("h2", "same") });
+  const case1Orders = [
+    [p1, c1, p2, c2],
+    [c2, p2, c1, p1],
+    [p1, p2, c1, c2],
+    [c1, p2, p1, c2],
+  ];
+  for (const order of case1Orders) {
+    const label = `same-root order ${order.map((row) => `${row.hostId}:${row.id}`).join(",")}`;
+    assert.deepEqual(computeSessionArchiveImpact(order, p1), { ...EMPTY_IMPACT, children: 1 }, label);
+    assert.deepEqual(computeSessionArchiveImpact(order, p2), { ...EMPTY_IMPACT, children: 1 }, label);
+    const tree = buildSessionTree(order);
+    assert.deepEqual(tree.roots.map((node) => `${node.row.hostId}:${node.row.id}`), ["h1:same", "h2:same"], label);
+    assert.deepEqual(treeKeys(tree), ["h1:same@0", "h1:c1@1", "h2:same@0", "h2:c2@1"], label);
+  }
+
+  // Case 2 (review): h1's local child and h2's cross-host child both have bare
+  // id "dup". h1 archives L→LC (2); h2's Rrem→RC is one foreign branch of 2
+  // rows. Archiving Rrem on h2 sees only its own local RC child.
+  const root = makeRow("root", { hostId: "h1", workspaceId: "w1" });
+  const localDup = makeRow("dup", { hostId: "h1", workspaceId: "w1", parentAgent: agentRef("h1", "root") });
+  const localDupChild = makeRow("lc", { hostId: "h1", workspaceId: "w1", parentAgent: agentRef("h1", "dup") });
+  const remoteDup = makeRow("dup", { hostId: "h2", workspaceId: "w2", parentAgent: agentRef("h1", "root") });
+  const remoteDupChild = makeRow("rc", { hostId: "h2", workspaceId: "w2", parentAgent: agentRef("h2", "dup") });
+  const case2Orders = [
+    [root, localDup, localDupChild, remoteDup, remoteDupChild],
+    [root, remoteDup, remoteDupChild, localDup, localDupChild],
+    [remoteDupChild, remoteDup, localDupChild, localDup, root],
+    [localDupChild, remoteDup, localDup, root, remoteDupChild],
+  ];
+  for (const order of case2Orders) {
+    const label = `dup-child order ${order.map((row) => `${row.hostId}:${row.id}`).join(",")}`;
+    assert.deepEqual(computeSessionArchiveImpact(order, root), { ...EMPTY_IMPACT, children: 2, crossHost: 2 }, `${label}: host1 cascade + foreign branch`);
+    assert.deepEqual(computeSessionArchiveImpact(order, remoteDup), { ...EMPTY_IMPACT, children: 1 }, `${label}: Rrem only owns RC on h2`);
+    const tree = buildSessionTree(order);
+    assert.equal(flatten(tree.roots).length, 5, `${label}: every row appears once`);
+    assert.deepEqual(treeKeys(tree), ["h1:root@0", "h1:dup@1", "h1:lc@2", "h2:dup@0", "h2:rc@1"], label);
+  }
+
+  // Deeper collision sweep: bare ids "dup", "x2" and "c" recur on three
+  // hosts. Only h1's local branch and h1's single foreign branch count.
+  const deepRoot = makeRow("root", { hostId: "h1", workspaceId: "w1" });
+  const deepA = makeRow("a", { hostId: "h1", workspaceId: "w1", parentAgent: agentRef("h1", "root") });
+  const deepB = makeRow("b", { hostId: "h1", workspaceId: "w1", status: "running", parentAgent: agentRef("h1", "a") });
+  const deepC = makeRow("c", { hostId: "h1", workspaceId: "w1", parentAgent: agentRef("h1", "b") });
+  const unrelatedRoot = makeRow("u", { hostId: "h2", workspaceId: "w2" });
+  const unrelatedX = makeRow("dup", { hostId: "h2", workspaceId: "w2", parentAgent: agentRef("h2", "u") });
+  const unrelatedY = makeRow("x2", { hostId: "h2", workspaceId: "w2", parentAgent: agentRef("h2", "dup") });
+  const unrelatedZ = makeRow("c", { hostId: "h2", workspaceId: "w2", parentAgent: agentRef("h2", "x2") });
+  const foreignQ = makeRow("dup", { hostId: "h3", workspaceId: "w3", parentAgent: agentRef("h1", "root") });
+  const foreignS = makeRow("x2", { hostId: "h3", workspaceId: "w3", parentAgent: agentRef("h3", "dup") });
+  const foreignT = makeRow("c", { hostId: "h3", workspaceId: "w3", parentAgent: agentRef("h3", "x2") });
+  const deepRows = [deepRoot, deepA, deepB, deepC, unrelatedRoot, unrelatedX, unrelatedY, unrelatedZ, foreignQ, foreignS, foreignT];
+  const deepOrders = [
+    deepRows,
+    [...deepRows].reverse(),
+    [foreignQ, deepRoot, unrelatedZ, deepA, foreignT, unrelatedX, deepC, unrelatedRoot, foreignS, deepB, unrelatedY],
+  ];
+  for (const order of deepOrders) {
+    assert.deepEqual(computeSessionArchiveImpact(order, deepRoot), { ...EMPTY_IMPACT, children: 3, running: 1, crossHost: 3 }, "deep h1 local + h3 foreign branch; h2 unrelated same-id branch excluded");
+    assert.deepEqual(computeSessionArchiveImpact(order, unrelatedRoot), { ...EMPTY_IMPACT, children: 3 }, "h2 unrelated root counts only its own descendants");
+    assert.deepEqual(computeSessionArchiveImpact(order, foreignQ), { ...EMPTY_IMPACT, children: 2 }, "h3 direct branch counts only its h3 descendants");
+  }
 });
 
 test("session-model: explicit stacks build 6000-level trees and count deep archive branches without overflowing", () => {
