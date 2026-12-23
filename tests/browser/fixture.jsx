@@ -10,6 +10,8 @@ import { createRoot } from 'react-dom/client';
 import contribute from '../../index.client';
 import { AnchorMenu } from '../../client/anchor-menu';
 import { controls, SidebarViewFrame, theme } from 'browser-test-host';
+import { registerRenameRpcExecutor } from '../../client/rename-rpc-pool.ts';
+import { renameSessionRpc } from '../../shared/contracts.ts';
 
 const record = (api) => (def) => { controls.registrations.push({ api, def }); return () => {}; };
 const client = {
@@ -19,6 +21,10 @@ const client = {
     if (contract.name === 'remote-workspaces-sidebar.remove-project') {
       controls.removeCalls.push(parsed);
       return Promise.resolve(controls.removeImpl(parsed)).then((result) => contract.output.parse(result));
+    }
+    if (contract.name === 'remote-workspaces-sidebar.rename-session') {
+      controls.renameCalls.push(parsed);
+      return Promise.resolve(controls.renameImpl(parsed)).then((result) => contract.output.parse(result));
     }
     return Promise.reject(new Error('unexpected rpc ' + contract.name));
   },
@@ -32,6 +38,12 @@ const client = {
 };
 
 window.stopContributing = contribute(client);
+const extraRenameRegistrations = [];
+controls.registerRenameExecutor = (serverId) => {
+  const registration = registerRenameRpcExecutor((input) => client.rpc(renameSessionRpc, input));
+  registration.setServerId(serverId);
+  extraRenameRegistrations.push(registration);
+};
 
 const props = {
   theme,

@@ -11,3 +11,17 @@ export const removeProjectRpc = defineRpc({
     removedWorkspaceIds: z.array(z.string()),
   }),
 });
+
+export const renameSessionRpc = defineRpc({
+  name: "remote-workspaces-sidebar.rename-session",
+  input: z.object({
+    agentId: z.string(),
+    title: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    code: z.string(),
+    message: z.string(),
+    outcomeUnknown: z.boolean().optional(),
+  }),
+});

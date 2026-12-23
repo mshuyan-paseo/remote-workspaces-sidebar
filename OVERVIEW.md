@@ -106,3 +106,5 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 测试使用 Node 24 原生 type stripping 直接导入 `.ts` 文件，因此被测模块不使用 `enum` 与构造函数参数属性。发布流程见 [RELEASING.md](./RELEASING.md)。
 
 - R9-ui-fix（2026-12-23，v0.12.1，用户手机置顶区截图新报；先于会话重命名单独提交）：有会话 total>0 即画箭头，全空闲展开显示已有隐藏提示；展开块箭头列 border 令牌1px引导线+块后6px间距；计数固定列右对齐（34px经字号缩放）使1、3/5、10/25/空槽的…同列。不改图标同列/600/400字重/行高热区；真实Chromium390、1280浅深四组合覆盖。
+
+- R67（v0.12.2）：会话…菜单新增重命名（Pencil，复制ID后/分隔线前），共享 RenameEditor/Footer；目标主机插件RPC用公开 execCommand（argv/shell:false/超时）执行官方 paseo agent update --name，客户端按serverId只路由目标executor；trim1..200/控制字符校验；英文双引号 `"` 在 Windows `.cmd` 实际执行通道由目标主机服务端前置明确拒收并保留草稿（绝不静默丢引号、不依赖内部打包路径），POSIX 直接 `paseo` 与直接非 `.cmd/.bat` 可执行文件允许原样透传，中文引号可用；离线旧版归档不存在超时明确提示，失败保留输入，标题以宿主推送为真值。

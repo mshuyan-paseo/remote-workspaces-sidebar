@@ -37,6 +37,8 @@ export const controls = window.fixture = {
   archiveImpl: null,
   removeCalls: [],
   removeImpl: async () => ({ removedWorkspaceIds: [] }),
+  renameCalls: [],
+  renameImpl: async () => ({ ok: true, code: 'renamed', message: '会话名称已更新。' }),
   rpcCalls: [],
   toasts: [],
   copied: [],
@@ -381,6 +383,11 @@ export function useRpc(contract) {
       const result = await controls.removeImpl(parsed);
       return contract.output.parse(result);
     }
+    if (contract.name === 'remote-workspaces-sidebar.rename-session') {
+      controls.renameCalls.push(parsed);
+      const result = await controls.renameImpl(parsed);
+      return contract.output.parse(result);
+    }
     throw new Error('unexpected rpc ' + contract.name);
   }, [contract.name]);
 }
@@ -485,7 +492,7 @@ export const View = forwardRef(function View({ children, style, testID, onLayout
   );
 });
 
-export function Text({ children, style, numberOfLines, accessibilityRole, accessibilityLabel }) {
+export function Text({ children, style, numberOfLines, accessibilityRole, accessibilityLabel, testID }) {
   const resolved = rnStyle(style);
   // RN lineHeight is an absolute px value; React DOM treats a numeric
   // line-height as a unitless multiplier — convert to keep pixel fidelity.
@@ -493,7 +500,7 @@ export function Text({ children, style, numberOfLines, accessibilityRole, access
   const clamp = numberOfLines
     ? { display: '-webkit-box', WebkitLineClamp: numberOfLines, WebkitBoxOrient: 'vertical', overflow: 'hidden', textOverflow: 'ellipsis' }
     : {};
-  return <span role={accessibilityRole} aria-label={accessibilityLabel} style={{ whiteSpace: 'pre-wrap', ...resolved, ...clamp }}>{children}</span>;
+  return <span role={accessibilityRole} aria-label={accessibilityLabel} data-testid={testID} style={{ whiteSpace: 'pre-wrap', ...resolved, ...clamp }}>{children}</span>;
 }
 
 // R9: RN-web Pressable forwards its ref to a focusable host node (tabIndex 0
@@ -545,15 +552,16 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
   );
 });
 
-export function TextInput({ value, defaultValue, onChangeText, placeholder, accessibilityLabel, editable, style }) {
+export function TextInput({ value, defaultValue, onChangeText, placeholder, accessibilityLabel, editable, style, autoFocus, maxLength, onKeyPress, onSubmitEditing, testID }) {
   return (
-    <input aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false}
+    <input aria-label={accessibilityLabel} data-testid={testID} placeholder={placeholder} disabled={editable === false} autoFocus={autoFocus} maxLength={maxLength}
       // RN-web TextInput has no browser-default frame or white background: the
       // host theme paints the surrounding surface (needed for faithful dark
       // theme screenshots). Explicit border/background props in style still win.
       style={{ boxSizing: 'border-box', border: 'none', outline: 'none', backgroundColor: 'transparent', ...rnStyle(style) }}
       {...(value !== undefined ? { value } : { defaultValue })}
-      onChange={(event) => onChangeText?.(event.target.value)} />
+      onChange={(event) => onChangeText?.(event.target.value)}
+      onKeyDown={(event) => { onKeyPress?.({ nativeEvent: { key: event.key } }); if (event.key === 'Enter') onSubmitEditing?.(); }} />
   );
 }
 

@@ -827,8 +827,8 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   };
   await openMenu('正在修复登录');
   const menuItems = await page.getByRole('menuitem').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label')));
-  assert.deepEqual(menuItems, ['打开', '复制会话 ID', '归档会话'], 'session menu offers only the three required actions');
-  assert.equal(await page.getByRole('menuitem', { name: /重命名|中断/ }).count(), 0);
+  assert.deepEqual(menuItems, ['打开', '复制会话 ID', '重命名', '归档会话'], 'session menu places rename after copy ID and before the divider/archive');
+  assert.equal(await page.getByRole('menuitem', { name: /中断/ }).count(), 0);
   await page.getByRole('menuitem', { name: '复制会话 ID', exact: true }).click();
   await page.waitForFunction(() => window.fixture.copied.includes('a-run'));
   await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'show' && toast.message === '已复制会话 ID'));
@@ -3728,4 +3728,130 @@ test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移
   await shot(page, 'r9-reactivated-restores-expanded.png');
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test('R67 session rename: “…” adds 重命名 after 复制会话 ID with matching Pencil/spacing, compact dialog prefill/edit/blank/same/Enter/Esc/duplicate-submit protection/error retention/host-pushed success, local child + cross-host independent records, 1280/390 light/dark no overflow (keyboard viewport simulated on390)', { timeout: 240000 }, async () => {
+  const ID = '123e4567-e89b-42d3-a456-426614174000';
+  const CHILD = '123e4567-e89b-42d3-a456-426614174001';
+  const REMOTE = '123e4567-e89b-42d3-a456-426614174002';
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light', shot: 'r67-rename-menu-1280-light.png', dialogShot: 'r67-rename-dialog-1280-light.png' },
+    { width: 1280, height: 900, theme: 'dark', shot: 'r67-rename-menu-1280-dark.png', dialogShot: 'r67-rename-dialog-1280-dark.png' },
+    { width: 390, height: 844, theme: 'light', shot: 'r67-rename-menu-390-light.png', dialogShot: 'r67-rename-dialog-390-light.png' },
+    { width: 390, height: 844, theme: 'dark', shot: 'r67-rename-menu-390-dark.png', dialogShot: 'r67-rename-dialog-390-dark.png' },
+  ]) {
+    const label = `${entry.width}/${entry.theme}`;
+    const now = new Date().toISOString();
+    const project = makeProject('p-r67', '重命名项目');
+    const localWs = makeWorkspace(project, 'w-r67-local', 'running', { title: '本机工作区', pinnedAt: now, lastPromptAt: now });
+    const remoteProject = makeProject('p-r67-remote', '远端项目', 'h2');
+    const remoteWs = makeWorkspace(remoteProject, 'w-r67-remote', 'done', { title: '远端工作区', lastPromptAt: now });
+    const root = makeAgent(localWs, ID, { title: '本机原始标题', status: 'running', lastActivityAt: now });
+    const child = makeAgent(localWs, CHILD, { title: '子会话原标题', status: 'idle', requiresAttention: true, attentionReason: 'finished', parentAgent: root.ref, lastActivityAt: now });
+    const remoteSameId = makeAgent(remoteWs, REMOTE, { title: '跨主机同名会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: now });
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height });
+    await applyTheme(page, entry.theme);
+    if (entry.width !== 1280) await setFrameWidth(page, entry.width);
+    await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [localWs.ref.key, remoteWs.ref.key] }), data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }, { serverId: 'h2', label: '家-pc', status: 'online' }], projects: [project, remoteProject], workspaces: [localWs, remoteWs], agents: [root, child, remoteSameId] } });
+    await sessionRow(page, '子会话原标题').waitFor({ state: 'visible' });
+    // Workspace rename visual reference (Pencil + item spacing/glyph).
+    await page.getByRole('button', { name: '工作区操作 本机工作区', exact: true }).first().click();
+    const wsRenameStyle = await page.getByRole('menuitem', { name: '重命名', exact: true }).evaluate((node) => { const s = getComputedStyle(node); return { gap: s.gap, minHeight: s.minHeight, paddingLeft: s.paddingLeft, paddingTop: s.paddingTop, icon: node.firstElementChild?.outerHTML ?? '' }; });
+    await page.getByRole('button', { name: '关闭菜单', exact: true }).click();
+    const trigger = page.getByRole('button', { name: '会话操作 子会话原标题', exact: true }).first();
+    const triggerBefore = await trigger.boundingBox();
+    await trigger.click();
+    await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'visible' });
+    const items = await page.getByRole('menuitem').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('aria-label')));
+    assert.deepEqual(items, ['打开', '复制会话 ID', '重命名', '归档会话']);
+    const renameStyle = await page.getByRole('menuitem', { name: '重命名', exact: true }).evaluate((node) => { const s = getComputedStyle(node); return { gap: s.gap, minHeight: s.minHeight, paddingLeft: s.paddingLeft, paddingTop: s.paddingTop, icon: node.firstElementChild?.outerHTML ?? '' }; });
+    assert.deepEqual(renameStyle, wsRenameStyle, `${label}: session rename shares workspace Pencil icon, item size and spacing`);
+    const itemRects = await page.getByRole('menuitem').evaluateAll((nodes) => nodes.map((n) => { const r = n.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; }));
+    for (const r of itemRects) assert.ok(r.left >= -0.5 && r.right <= entry.width + 0.5 && r.top >= -0.5 && r.bottom <= entry.height + 0.5, `${label}: menu item stays inside viewport`);
+    assert.deepEqual(await trigger.boundingBox(), triggerBefore, `${label}: opening … never moves trigger`);
+    await shot(page, entry.shot);
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+    const input = page.getByRole('textbox', { name: '重命名会话', exact: true });
+    await input.waitFor({ state: 'visible' });
+    assert.equal(await input.inputValue(), '子会话原标题', `${label}: prefilled current title`);
+    const save = () => page.getByRole('button', { name: /^(?:保存|保存中…)$/, exact: true });
+    // Blank/whitespace: disabled, Enter sends nothing.
+    await input.fill('   ');
+    assert.equal(await save().isDisabled(), true, `${label}: blank title cannot submit`);
+    await page.getByText('会话标题不能为空。', { exact: true }).waitFor({ state: 'visible' });
+    assert.ok(await page.getByText('会话标题不能为空。', { exact: true }).isVisible());
+    await input.press('Enter');
+    assert.equal((await page.evaluate(() => window.fixture.renameCalls.length)), 0);
+    // Unchanged + Save closes directly without request.
+    await input.fill('子会话原标题');
+    await save().click();
+    await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => window.fixture.renameCalls.length), 0, `${label}: unchanged title closes without request`);
+    // Failure retains draft and shows short sanitized server message.
+    await trigger.click();
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+    await input.waitFor({ state: 'visible' });
+    const quoteBoundaryMessage = 'Windows 端官方命令行暂不支持英文双引号，请改用中文引号或去掉后重试。';
+    await page.evaluate((message) => { window.fixture.renameImpl = async () => ({ ok: false, code: 'windows_cmd_quote', message }); }, quoteBoundaryMessage);
+    await input.fill('  保留的"子"会话新名  ');
+    await save().click();
+    const errorNode = page.getByTestId('rename-error');
+    await errorNode.waitFor({ state: 'visible' });
+    const shownBoundary = (await errorNode.textContent()).trim();
+    assert.ok(shownBoundary === quoteBoundaryMessage || shownBoundary === `操作失败：${quoteBoundaryMessage}`, `${label}: readable sanitized Windows quote boundary shown inline through shared funnel (${shownBoundary})`);
+    assert.equal(await input.inputValue(), '  保留的"子"会话新名  ', `${label}: explicit .cmd quote rejection keeps exact draft incl. quotes for editing`);
+    assert.deepEqual(await page.evaluate(() => window.fixture.renameCalls.at(-1)), { agentId: CHILD, title: '保留的"子"会话新名' }, `${label}: failed call sent trimmed draft once to the child id`);
+    // Escape closes without request.
+    await input.press('Escape');
+    await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
+    // Pending submit: button shows 保存中… disabled; repeated Enter cannot double-send. Host push is the only title authority.
+    await trigger.click();
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+    await input.waitFor({ state: 'visible' });
+    await input.fill('  子会话新标题  ');
+    if (entry.width === 390) {
+      // Browser-simulated software keyboard reduces visual viewport height while input is focused.
+      await page.setViewportSize({ width: 390, height: 520 }); await page.waitForTimeout(150);
+      const vis = await save().evaluate((node) => { const r = node.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, vh: innerHeight, vw: innerWidth }; });
+      assert.ok(vis.top >= 0 && vis.bottom <= vis.vh + 0.5 && vis.left >= 0 && vis.right <= vis.vw + 0.5, `${label}: keyboard-shrunk viewport keeps Save visible (${JSON.stringify(vis)})`);
+      const inputBox = await input.boundingBox(); assert.ok(inputBox && inputBox.y >= 0 && inputBox.y + inputBox.height <= 520, `${label}: input remains visible above keyboard`);
+      await shot(page, 'r67-rename-dialog-390-keyboard-sim.png');
+      await page.setViewportSize({ width: 390, height: 844 }); await page.waitForTimeout(100);
+    }
+    await page.evaluate(() => { window.fixture.renameImpl = (input) => new Promise((resolve) => { window.__r67Pending = { input, resolve }; }); });
+    await save().click();
+    await save().waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '保存中…', exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await save().isDisabled(), true, `${label}: pending submit disables save`);
+    assert.equal(await input.isDisabled(), true, `${label}: pending submit disables editing`);
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('input[aria-label="重命名会话"]').count(), 1, `${label}: dialog stays open while pending`);
+    await shot(page, entry.dialogShot);
+    assert.deepEqual(errors, [], `${label}: no page errors during dialog`);
+    // Only now host pushes its real updated record for local child.
+    await page.evaluate(() => { const p = window.__r67Pending; const next = window.fixture.agents.map((a) => a.hostId === 'h1' && a.id === p.input.agentId ? { ...a, title: p.input.title } : a); window.fixture.seed({ agents: next }); p.resolve({ ok: true, code: 'renamed', message: '会话名称已更新。' }); });
+    await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
+    await sessionRow(page, '子会话新标题').waitFor({ state: 'visible' });
+    assert.equal(await sessionRow(page, '子会话新标题').getAttribute('aria-label').then((x) => x.includes('有新结果')), true, `${label}: host-pushed title replaces row text and keeps official status`);
+    assert.equal(await page.getByRole('button', { name: '会话操作 子会话新标题', exact: true }).count(), 2, `${label}: pinned + project copies share one host-pushed title`);
+    assert.ok((await page.getByText('子会话新标题', { exact: true }).count()) >= 2, `${label}: pinned and ordinary rows both refreshed by host push`);
+    // Cross-host identical ID: explicit menu on h2 row sends that id/title; only h2 record changes, h1 root untouched.
+    await page.evaluate(() => { window.fixture.registerRenameExecutor('h2'); });
+    if (await page.getByRole('button', { name: '会话操作 跨主机同名会话', exact: true }).count() === 0) {
+      const seen = await page.getByRole('button', { name: /^会话操作 / }).evaluateAll((nodes) => nodes.map((n) => n.getAttribute('aria-label')));
+      throw new Error(`${label}: remote session missing; visible menus=${JSON.stringify(seen)} agents=${await page.evaluate(() => window.fixture.agents.length)}`);
+    }
+    await page.getByRole('button', { name: '会话操作 跨主机同名会话', exact: true }).click();
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+    await input.waitFor({ state: 'visible' });
+    assert.equal(await input.inputValue(), '跨主机同名会话');
+    await input.fill('远端手动标题');
+    await page.evaluate(() => { window.fixture.renameImpl = async (input) => { const next = window.fixture.agents.map((a) => a.hostId === 'h2' && a.id === input.agentId ? { ...a, title: input.title } : a); window.fixture.seed({ agents: next }); return { ok: true, code: 'renamed', message: '会话名称已更新。' }; }; });
+    await save().click();
+    await sessionRow(page, '远端手动标题').waitFor({ state: 'visible' });
+    assert.equal(await sessionRow(page, '本机原始标题').count(), 1, `${label}: renaming h2 same-ID row never changes h1 row`);
+    assert.deepEqual(await page.evaluate(() => window.fixture.renameCalls.at(-1)), { agentId: REMOTE, title: '远端手动标题' }, `${label}: h2 menu routed its own agent id/title to its own host executor`);
+    assert.deepEqual(errors, [], `${label}: no page errors`);
+    await page.close();
+  }
 });

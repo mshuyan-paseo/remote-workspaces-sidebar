@@ -236,6 +236,26 @@
   - `tests/browser/ui.test.mjs` :: `R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移出；全空闲仍有箭头并展开显示隐藏空闲提示、偏好保留；重新活跃按偏好展开；搜索例外；键盘焦点行消失时回收至工作区`
   - `tests/browser/ui.test.mjs` :: `R47: R160追加五 工作区标题一律600、会话标题仍400；选中背景与未选中仍清晰可辨（1280/390 × 浅/深真实Chromium计算样式）`
   - `tests/browser/ui.test.mjs` :: `R47: R160追加三/四 官方完整会话驱动状态与计数——置顶/主机/项目/状态标题数字等于其下工作区行数字之和，颜色取全组最紧急官方活跃桶（390/桌面深色/搜索/折叠/隐藏后台/0会话）`
+### REQ-08：会话“…”菜单重命名（R67，v0.12.2）
+- 状态：`active`
+- 来源：用户“会话也要有重命名的功能”与主控更正：0.22.3 `update_agent_request.name` 即会话标题，公开入口 `paseo agent update <id> --name <标题>`；SDK public PaseoApi 无直接方法，不走 internal/私有协议/直改文件。
+- 原始需求：会话菜单在“复制会话 ID”之后、分隔线之前增加“重命名”，Pencil/文字/间距同工作区；紧凑对话框复用工作区重命名组件，预填、编辑、确认/取消、Enter提交/Esc取消、提交中防重复；空/控制字符/超200不可提交，trim后同原名直接关闭不发；失败保留输入并走共享脱敏短中文；本机跨主机、子会话/置顶/搜索、运行/空闲/关闭会话均适用；成功后只以宿主真实推送为准；离线、旧插件无RPC、归档/不存在、超时明确提示，结果未知不自动重发；390模拟键盘不遮输入/按钮，真机单列。
+- 验收场景与真实宿主契约：
+  1. 服务端 `server/session-rename.ts` 定位宿主自带CLI：优先 `PASEO_CLI`，其次运行包 `resources/bin/paseo.cmd`（POSIX `paseo`），最后PATH/PATHEXT；找不到/ENOENT固定中文 `cli_missing`。用 `@getpaseo/plugin/server` 公开 `execCommand`，`shell:false,windowsHide:true,timeout:12000,maxBuffer:1MiB`，不调用internal、不拼shell。0.22.3 public PaseoApi无直接改名。
+  2. `shared/session-rename.ts`：标题trim后1～200字符，空/超长/控制字符（CR/LF/NUL等）两端拒绝；agentId仅完整UUID；argv固定 `["agent","update","--json","--name="+title,"--",agentId]`，`--name=`和`--`防前导横线被当选项。**主控裁决方案1（英文双引号边界）**：Windows `.cmd` 通道经公开 `execCommand` 不能原样传递 ASCII 英文双引号，绝不静默改字、绝不硬编码调用 `app.asar.unpacked` 内部打包路径；`renameSessionOnHost` 在解析出实际将执行的本机命令后、spawn前检查 `platform==="win32"` 且命令以 `.cmd`/`.bat` 结尾（不区分大小写）且标题含 `"`，返回 `ok:false,code:"windows_cmd_quote"` 与固定脱敏中文“Windows 端官方命令行暂不支持英文双引号，请改用中文引号或去掉后重试。”，客户端经共享脱敏漏斗展示（按共享规则可能带统一“操作失败：”前缀）并保留原draft供编辑；中文弯引号“”等照常允许。共享校验保持平台中立，由目标主机服务端按实际执行的宿主机平台/命令类型判定：POSIX/Linux/macOS direct `paseo` 不拒收、英文双引号原样作为单个argv值透传（跨主机改 cage 不被误杀）；Windows真实 `.exe` 等非 `.cmd/.bat` 直接可执行也不误拒。实测隔离宿主机 hostile title `-A & calc.exe | 100% %PATH% ^ "quoted" --flag` 的 `& | % ^`、前导横线等安全且未被 cmd 解释执行；仅英文双引号在该 `.cmd` 通道由前置校验明确拒收，从未到达进程。
+  3. 客户端 `client/rename-rpc-pool.ts`/`index.client.tsx` 每个插件实例注册 `renameSessionRpc` executor 并标 serverId；只调用与目标hostId精确匹配的executor，不向其它主机转发/不故障转移/不自动重试。离线→offline；在线无目标executor或旧版unknown rpc→unsupported中文；超时/transport断开→outcomeUnknown且仅一次、不重发；服务端错误固定脱敏中文无stderr/路径。
+  4. `client/host-tree-view.tsx` 提取共享 `RenameFooter`/`RenameEditor`，工作区与 `SessionPopoverMenu action.kind==="rename"` 共用输入/字体/边框/按钮/Enter/Esc/保存中禁用。菜单顺序打开、复制会话 ID、重命名(Pencil)、分隔线、归档；宽244紧凑。会话用 `sessionRenameDraftState`，预填，空白禁用且提示“会话标题不能为空。”，未改动保存/Enter直接关闭零RPC，pending“保存中…”禁用不可编辑且重复键盘不发送；失败保留原draft、错误走共享脱敏并固定中文；Esc/取消关闭不发送。成功toast后关闭，不乐观写标题；由宿主推送 `agent_update` 同步列表/页签/置顶/搜索，不在本地另存标题。
+  5. 隔离真实宿主：全新 `PASEO_HOME`、端口6791、开发模式官方daemon mock/ten-second-stream，只动自建会话 `0190f390-5b5a-4568-97e5-628f4d8e87c7`。官方CLI改名成功并inspected宿主真值；重启后标题保留；重启后 `Status=closed` 仍改名成功；再重启新标题保留。只读源码 `updateAgentCommand` name.trim→updateAgentMetadata({title})；live setTitle trim→persistSnapshot({title})→emitState；普通snapshot `resolveSnapshotFields` 保留 existing.title。未发现自动命名覆盖手动标题路径；mock无真实自动命名模型，真实provider自动命名覆盖未实测。已关闭/持久化会话改名有效；归档与否以官方CLI结果分类提示。
+  6. 真实Chromium 1280/390×浅/深：菜单顺序、Pencil HTML与gap/minHeight/padding同工作区、不溢出、触发按钮不移位；预填/空白禁用/原名零请求/失败保留draft/脱敏提示/Esc/pending防重复/宿主push同步置顶与普通副本且状态保持；h1子会话与h2相同UUID分别按目标主机路由不串。390聚焦后setViewportSize高520模拟键盘仍输入与保存按钮在视口内并截图；真机键盘/IME属device-only。截图 `r67-rename-menu-{1280,390}-{light,dark}.png`、`r67-rename-dialog-*`、`r67-rename-dialog-390-keyboard-sim.png`。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/session-rename.test.mjs` :: `R67 session-rename: title trim, 1..200 host limit, blank/overlong/NUL rejected; same trimmed title needs no submit`
+  - `tests/session-rename.test.mjs` :: `R67 session-rename: argv arrays only; Windows metacharacters and leading-dash titles stay one value`
+  - `tests/session-rename.test.mjs` :: `R67 session-rename: ASCII double quote is explicitly rejected before spawn on actual Windows .cmd channel, never silently dropped; POSIX direct paseo and Windows direct exe keep it verbatim`
+  - `tests/session-rename.test.mjs` :: `R67 session-rename: locator prefers bundled PASEO_CLI/resources, falls back PATH with .cmd handling, never invents a command`
+  - `tests/session-rename.test.mjs` :: `R67 session-rename: missing CLI and hostile/invalid input never spawn; timeout/not-found/archived/CLI failures are explicit and sanitized`
+  - `tests/session-rename.test.mjs` :: `R67 session-rename: target-host-only routing uses exact executor, no relay/failover/retry; offline/old-plugin clear messages; transport uncertainty never resends`
+  - `tests/browser/ui.test.mjs` :: `R67 session rename: “…” adds 重命名 after 复制会话 ID with matching Pencil/spacing, compact dialog prefill/edit/blank/same/Enter/Esc/duplicate-submit protection/error retention/host-pushed success, local child + cross-host independent records, 1280/390 light/dark no overflow (keyboard viewport simulated on390)`
 ## 非目标与显式取舍
 
 - 只使用公开插件 API，不依赖 Paseo 内部状态、React Fiber 或 DOM 结构（客户端跨 RN/Web）。

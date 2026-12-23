@@ -1,9 +1,10 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { HostTreeSidebarView } from "./client/host-tree-view.tsx";
 import { registerRemovalRpcExecutor } from "./client/removal-rpc-pool.ts";
+import { asRenameSessionInvoke, registerRenameRpcExecutor } from "./client/rename-rpc-pool.ts";
 import { createServerIdResolver, type ServerIdResolver } from "./client/server-id-resolver.ts";
 import { HostTreeSettingsScreen } from "./client/settings-screen.tsx";
-import { removeProjectRpc } from "./shared/contracts.ts";
+import { removeProjectRpc, renameSessionRpc } from "./shared/contracts.ts";
 
 export default function contribute(client: PluginClientContext) {
   // Every host's plugin instance contributes an executor bound to its own
@@ -14,12 +15,17 @@ export default function contribute(client: PluginClientContext) {
     resolver.refresh();
     return client.rpc(removeProjectRpc, input);
   });
+  // R67: only the host that owns this contribution may execute the local official CLI.
+  const renameRegistration = registerRenameRpcExecutor(asRenameSessionInvoke((input) => client.rpc(renameSessionRpc, input)));
   const resolver: ServerIdResolver = createServerIdResolver({
     fetchSelfServerId: async () => {
       const directory = await client.paseo.hosts.list();
       return directory?.self?.serverId;
     },
-    onResolved: (selfId) => rpcRegistration.setServerId(selfId),
+    onResolved: (selfId) => {
+      rpcRegistration.setServerId(selfId);
+      renameRegistration.setServerId(selfId);
+    },
   });
   // Bounded startup retries; until an id arrives the entry still serves as a
   // last-resort executor with a null serverId.
@@ -29,6 +35,7 @@ export default function contribute(client: PluginClientContext) {
     () => {
       resolver.cancel();
       rpcRegistration.unregister();
+      renameRegistration.unregister();
     },
     client.addSidebarView({
       id: "host-tree",

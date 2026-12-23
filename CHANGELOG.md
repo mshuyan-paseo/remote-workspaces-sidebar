@@ -2,6 +2,13 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased
+
+### R67：会话菜单重命名（目标主机官方 CLI）
+
+- 会话“…”菜单新增“重命名”，位于“复制会话 ID”之后、分隔线之前，复用工作区 Pencil 图标、菜单间距与共享紧凑改名对话框；预填当前标题，支持保存/取消/Enter/Esc、提交中禁用防重复，空白/控制字符/超200不可提交，trim后原名直接关闭不发请求。
+- 目标会话所在主机的插件服务端通过公开 `@getpaseo/plugin/server#execCommand`（shell:false、argv数组、超时）执行该机官方 `paseo agent update --json --name=<标题> -- <agentId>`；定位宿主 `PASEO_CLI`/随包资源/PATH，不走 internal/私有RPC/直改文件。客户端只选择目标 serverId executor，不转发其它主机、不自动重发；离线/插件过旧未就绪/已归档不存在/超时结果未知分别中文提示，失败保留输入，标题只由宿主推送/持久化为真值。
+- 真实隔离 daemon 验证已完成关闭的持久化会话可改名、重启后保留；真实 Chromium 1280/390 浅深验证菜单/对话框/键盘缩小可视区域。**Windows `.cmd` 参数边界（主控裁决方案1）**：使用官方公开 `.cmd` 通道时，ASCII 英文双引号 `"` 与 CR/LF/控制字符均明确拒收，绝不静默改字；英文双引号返回脱敏中文“Windows 端官方命令行暂不支持英文双引号，请改用中文引号或去掉后重试。”，界面保留草稿，中文引号可用。`& | % ^`、前导横线安全作为标题值，不解释为命令或选项；不依赖或硬编码 `app.asar.unpacked` 内部打包路径。边界由目标主机服务端按实际执行平台与命令类型判定：POSIX/Linux/macOS 直接 `paseo`（如 cage）及 Windows 直接非 `.cmd/.bat` 可执行文件可原样透传英文双引号，共享客户端校验保持平台中立，避免误杀跨主机合法改名。
 ## v0.12.1（2026-12-23）
 
 ### r9-ui-fix：工作区层级辨识、展开引导线与计数固定列

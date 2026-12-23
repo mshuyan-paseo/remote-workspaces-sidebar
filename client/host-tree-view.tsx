@@ -26,6 +26,8 @@ import {
 import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
+import { asRenameSessionInvoke, executeSessionRename, getRenameRpcPoolEntries } from "./rename-rpc-pool.ts";
+import { sessionRenameDraftState } from "../shared/session-rename.ts";
 import { formatUiError } from "../shared/ui-error.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
 import { type ProjectListReadiness, createProjectListReadiness } from "./project-list-readiness.ts";
@@ -39,7 +41,7 @@ import {
   Text,
   View,
 } from "react-native";
-import { removeProjectRpc } from "../shared/contracts.ts";
+import { removeProjectRpc, renameSessionRpc } from "../shared/contracts.ts";
 import {
   EMPTY_SESSION_SUMMARY,
   type SessionSummary,
@@ -133,6 +135,7 @@ type MenuAction =
   | { target: "workspace"; kind: "rename"; ref: WorkspaceRef; draft: string; anchor: AnchorRect }
   | { target: "workspace"; kind: "archive"; ref: WorkspaceRef; anchor: AnchorRect }
   | { target: "session"; kind: "menu"; ref: AgentRef; anchor: AnchorRect }
+  | { target: "session"; kind: "rename"; ref: AgentRef; draft: string; anchor: AnchorRect }
   | { target: "session"; kind: "archive"; ref: AgentRef; anchor: AnchorRect }
   | {
       target: "project";
@@ -1862,6 +1865,47 @@ function AnchoredActionMenu({
   );
 }
 
+/** R67: one compact inline rename editor/footer shared by workspace and session actions. */
+function RenameFooter({ theme, busy, canSubmit, onCancel, onSubmit, submitLabel = "保存" }: {
+  theme: PluginSidebarViewProps["theme"]; busy: boolean; canSubmit: boolean; onCancel: () => void; onSubmit: () => void; submitLabel?: string;
+}) {
+  return (
+    <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6, paddingHorizontal: 6, paddingBottom: 4, paddingTop: 4 }}>
+      <AnchorCompactButton theme={theme} label="取消" borderColor={theme.colors.border} backgroundColor="transparent" textColor={theme.colors.foreground} disabled={busy} onPress={onCancel} />
+      <AnchorCompactButton theme={theme} label={busy ? "保存中…" : submitLabel} borderColor={theme.colors.accent} backgroundColor={theme.colors.accent} textColor={theme.colors.accentForeground} disabled={busy || !canSubmit} onPress={onSubmit} />
+    </View>
+  );
+}
+
+function RenameEditor({ heading, draft, placeholder, error, theme, busy, onChange, onCancel, onSubmit }: {
+  heading: string; draft: string; placeholder: string; error: string | null; theme: PluginSidebarViewProps["theme"]; busy: boolean; onChange: (text: string) => void; onCancel: () => void; onSubmit: () => void;
+}) {
+  const fs = useScaleSize();
+  return (
+    <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 4, gap: 4 }}>
+      <Text numberOfLines={1} style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}>{heading}</Text>
+      <TextInput
+        accessibilityLabel={heading}
+        testID="rename-session-input"
+        value={draft}
+        onChangeText={onChange}
+        placeholder={placeholder}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        editable={!busy}
+        autoFocus
+        maxLength={1000}
+        onKeyPress={(event: { nativeEvent?: { key?: string } }) => {
+          const key = event?.nativeEvent?.key;
+          if (key === "Escape" && !busy) onCancel();
+          if (key === "Enter") onSubmit();
+        }}
+        style={{ borderWidth: 1, borderColor: error ? theme.colors.statusDanger : theme.colors.border, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, fontSize: fs(12), color: theme.colors.foreground, backgroundColor: theme.colors.surface1 }}
+      />
+      {error ? <Text testID="rename-error" style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusDanger }}>{error}</Text> : null}
+    </View>
+  );
+}
+
 function WorkspacePopoverMenu({
   action,
     theme,
@@ -1971,33 +2015,16 @@ function WorkspacePopoverMenu({
     paddingBottom: 4,
     paddingTop: 4,
   };
+  const submitWorkspaceRename = () => {
+    if (busy || action.kind !== "rename") return;
+    void runAction(async () => {
+      const next = action.draft.trim();
+      await paseo.workspaces.ref(action.ref).setTitle(next || null);
+      toast.show("名称已更新", { variant: "success" });
+    });
+  };
   const renameFooter = (
-    <View style={footerRowStyle}>
-      <AnchorCompactButton
-        theme={theme}
-        label="取消"
-        borderColor={theme.colors.border}
-        backgroundColor="transparent"
-        textColor={theme.colors.foreground}
-        disabled={busy}
-        onPress={onClose}
-      />
-      <AnchorCompactButton
-        theme={theme}
-        label={busy ? "保存中…" : "保存"}
-        borderColor={theme.colors.accent}
-        backgroundColor={theme.colors.accent}
-        textColor={theme.colors.accentForeground}
-        disabled={busy}
-        onPress={() =>
-          void runAction(async () => {
-            const next = action.kind === "rename" ? action.draft.trim() : "";
-            await paseo.workspaces.ref(action.ref).setTitle(next || null);
-            toast.show("名称已更新", { variant: "success" });
-          })
-        }
-      />
-    </View>
+    <RenameFooter theme={theme} busy={busy} canSubmit onCancel={onClose} onSubmit={submitWorkspaceRename} />
   );
   const archiveFooter = (
     <View style={footerRowStyle}>
@@ -2111,31 +2138,7 @@ function WorkspacePopoverMenu({
       )}
 
       {action.kind === "rename" && (
-        <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 4, gap: 4 }}>
-          <Text
-            numberOfLines={1}
-            style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
-          >
-            重命名工作区
-          </Text>
-          <TextInput
-            value={action.draft}
-            onChangeText={(text) => onChangeAction({ ...action, draft: text })}
-            placeholder="输入新名称（留空则恢复默认）"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            editable={!busy}
-            style={{
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              borderRadius: 6,
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              fontSize: fs(12),
-              color: theme.colors.foreground,
-              backgroundColor: theme.colors.surface1,
-            }}
-          />
-        </View>
+        <RenameEditor heading="重命名工作区" draft={action.draft} placeholder="输入新名称（留空则恢复默认）" error={null} theme={theme} busy={busy} onChange={(text) => onChangeAction({ ...action, draft: text })} onCancel={onClose} onSubmit={submitWorkspaceRename} />
       )}
 
       {action.kind === "archive" && (
@@ -2206,6 +2209,8 @@ function SessionPopoverMenu({
   const paseo = usePaseo();
   const toast = useToast();
   const session = useAgent(action.ref);
+  const hosts = useHosts();
+  const renameSession = useRpc(renameSessionRpc);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [outcomeUnknown, setOutcomeUnknown] = useState(false);
@@ -2272,10 +2277,52 @@ function SessionPopoverMenu({
     }
   };
 
-  const width = action.kind === "archive" ? 244 : 190;
+  const renameState = action.kind === "rename" ? sessionRenameDraftState(action.draft, title) : null;
+  const submitSessionRename = async () => {
+    if (action.kind !== "rename" || busy || outcomeUnknown) return;
+    if (!renameState?.valid) return;
+    if (!renameState.changed) {
+      onClose();
+      return;
+    }
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const result = await executeSessionRename({
+        targetServerId: action.ref.hostId,
+        hosts,
+        poolEntries: getRenameRpcPoolEntries(),
+        fallbackInvoke: asRenameSessionInvoke(renameSession),
+        input: { agentId: action.ref.id, title: renameState.title },
+      });
+      if (result.ok) {
+        toast.show(result.message, { variant: "success" });
+        onClose();
+        return;
+      }
+      const message = formatUiError(result.message);
+      if (result.outcomeUnknown) setOutcomeUnknown(true);
+      setErrorMessage(message);
+      toast.error(message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const submitFromKeyboard = () => {
+    if (action.kind !== "rename" || busy || outcomeUnknown || !renameState?.valid) return;
+    if (!renameState.changed) {
+      onClose();
+      return;
+    }
+    void submitSessionRename();
+  };
+
+  const width = action.kind === "menu" ? 190 : 244;
   const estimatedHeight = action.kind === "menu"
-    ? 158
-    : 94 + (archiveSummary ? 19 : 0) + (errorMessage ? 34 : 0);
+    ? 190
+    : action.kind === "rename"
+      ? 108 + (errorMessage ? 34 : 0)
+      : 94 + (archiveSummary ? 19 : 0) + (errorMessage ? 34 : 0);
   const footerRowStyle = {
     flexDirection: "row" as const,
     justifyContent: "flex-end" as const,
@@ -2311,6 +2358,15 @@ function SessionPopoverMenu({
       />
     </View>
   );
+  const renameFooter = (
+    <RenameFooter
+      theme={theme}
+      busy={busy}
+      canSubmit={Boolean(renameState?.valid && !outcomeUnknown)}
+      onCancel={onClose}
+      onSubmit={() => void submitSessionRename()}
+    />
+  );
 
   return (
     <AnchorMenu
@@ -2320,7 +2376,7 @@ function SessionPopoverMenu({
         busy={busy}
         theme={theme}
         onClose={onClose}
-        footer={action.kind === "archive" ? archiveFooter : undefined}
+        footer={action.kind === "archive" ? archiveFooter : action.kind === "rename" ? renameFooter : undefined}
     >
       {action.kind === "menu" && (
         <View>
@@ -2339,6 +2395,18 @@ function SessionPopoverMenu({
             theme={theme}
             disabled={busy}
             onPress={() => void handleCopyId()}
+          />
+          <AnchorMenuItem
+            icon="Pencil"
+            label="重命名"
+            color={theme.colors.foreground}
+            theme={theme}
+            disabled={busy}
+            onPress={() => {
+              setErrorMessage(null);
+              setOutcomeUnknown(false);
+              onChangeAction({ target: "session", kind: "rename", ref: action.ref, draft: title, anchor: action.anchor });
+            }}
           />
           <AnchorMenuDivider theme={theme} />
           <AnchorMenuItem
@@ -2382,6 +2450,19 @@ function SessionPopoverMenu({
             </Text>
           )}
         </View>
+      )}
+      {action.kind === "rename" && renameState && (
+        <RenameEditor
+          heading="重命名会话"
+          draft={action.draft}
+          placeholder="输入新的会话标题"
+          error={errorMessage ?? (renameState.error && action.draft.length > 0 ? renameState.error : null)}
+          theme={theme}
+          busy={busy || outcomeUnknown}
+          onChange={(text) => onChangeAction({ ...action, draft: text })}
+          onCancel={onClose}
+          onSubmit={submitFromKeyboard}
+        />
       )}
     </AnchorMenu>
   );
