@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-23`（派单 152-A：SDK `@getpaseo/plugin`/`client`/`protocol` 精确对齐 `0.22.3`，运行底线保持 `>=0.22.2`；前次 146-N 与 144 脱敏）
+- 最后更新：`2026-12-23`（派单 152-A：SDK `@getpaseo/plugin`/`client`/`protocol` 精确对齐 `0.22.3`，运行底线保持 `>=0.22.2`；派单 153 / R47：侧边栏在工作区下一级显示会话，新增 REQ-07，仅推 `feat/workspace-sessions`，不合入 dev、不发版）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -139,7 +139,52 @@
   - `tests/path-redaction-vectors.test.mjs` :: `path-redaction anchor: long prefix crosses the cap boundary with no fragment (win-unquoted-space)`
   - `tests/redaction-regression.test.mjs` :: `D144-N: formatUiError hides spaced/apostrophe paths and prefixed credentials, keeping the reason (idempotent, capped)`
   - `tests/redaction-regression.test.mjs` :: `D144-N: redactAndCapLog hides home paths, emails and prefixed credentials in the final log line`
-  - `tests/browser/ui.test.mjs` :: `D144-N: 归档警告含空格/撇号路径与前缀凭据——共享漏斗后原因保留、像素可见、零泄漏`
+   - `tests/browser/ui.test.mjs` :: `D144-N: 归档警告含空格/撇号路径与前缀凭据——共享漏斗后原因保留、像素可见、零泄漏`
+
+### REQ-07：工作区下一级显示会话（R47，派单 153）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-23 `artifacts/self-check-133/dispatch-153.md`）。
+- 原始需求：在每个工作区行下一级显示该工作区的会话。工作区行增加展开箭头与会话汇总（如“3 个会话 · 1 运行中”），默认折叠，展开状态随现有 device 偏好保存；没有可见会话不显示箭头；点工作区行仍是打开工作区，点箭头只展开/折叠。会话行显示状态图标、标题（空标题兜底“未命名会话”）与相对时间；需处理和运行中优先，其余按最近活动。`closed` 只表示未载入内存，必须与 `idle` 一样按空闲中性呈现，不得显示成出错或已结束。空闲（含 `closed`）顶层会话默认只显最近 5 个，其余用“显示更多”；需处理、运行中、出错（以及启动中）不受 5 个限制，含活跃后代的顶层父会话同样不受限。后台会话默认隐藏，设置页提供“显示后台会话”开关并保存到 device 偏好。同主机同工作区的子会话缩进挂在父会话下，视觉缩进最多 2 级；父会话不可见、已归档或在别的工作区时子会话作为顶层显示；跨主机子会话留在自己的工作区并标注“来自 <主机>”；父子成环不得死循环或丢行。搜索命中会话标题时所属工作区必须出现并自动展开，清空搜索恢复原折叠状态且不写入偏好。会话菜单提供打开、复制会话 ID、归档（二次确认；运行中明确提示会中断）；不提供重命名或中断；归档结果未知时不自动重发并明确提示刷新核对。全树只保留一份 `useAgents` 会话订阅，禁止逐行订阅；折叠的工作区不渲染会话行；适配 4 主机 / 200 工作区 / 1000 会话并报告渲染与单会话状态变化的重渲染范围。颜色、字号、行高取宿主令牌并与现有工作区行一致；按主机、按状态、置顶区三处行为一致；390 宽度下标题不得被挤没，点击区不小于现有行。主机离线、归档失败、会话增删时展开状态稳定。
+- 验收场景与真实宿主契约：
+  1. 真实 `@getpaseo/plugin` 0.22.2 `useAgents({ groupBy })` 只调用一次：`groupBy` 收到不可变 `PluginAgentSnapshot`，其 `ref / hostId / workspace / parentAgent / id / workspaceId / status / backgroundWork.count / background / title / lastActivityAt / requiresAttention / attentionReason` 被编码进单个分组标题（沿用 `encodeProjectGroupMeta` 的公开 `Group.title` 通道），行组件不调用 `useAgent`。真实 0.22.3 宿主渲染包（`app.asar`/`app-dist`）只把未归档且有 `workspaceId` 的会话投影给插件，`parentAgent` 由宿主从 labels 还原（跨主机同样带 `hostId`）；`closed` 是合法的未载入状态。状态映射：`requiresAttention`（或 `attentionReason` 非空）→需处理警告色；`running`→运行中旋转指示；`error`→出错危险色；`initializing`→启动中；`idle`/`closed`→空闲中性静态圆点（`foregroundMuted`），绝不使用表示结束的 done 勾或出错红叉。排序：需处理 > 运行中 > 其余按 `lastActivityAt` 降序（同值按 id 稳定）；出错/启动中始终展示但不占用优先桶。汇总仅统计可见会话总数与 `status === "running"` 数，格式 `N 个会话`（运行数为 0）或 `N 个会话 · M 运行中`。
+  2. 展开箭头与汇总仅在可见会话数 > 0 时渲染；箭头按钮独立于 `打开工作区` 按钮，`onPress` 只提交 `toggleWorkspaceSessions` 偏好，不触发 `navigation.openWorkspace`；工作区主按钮行为不变。偏好 schema 新增 `showBackgroundSessions: boolean = false` 与 `expandedWorkspaceSessions: string[] = []`（旧文档缺字段由 zod 默认补齐）；展开键为工作区 `ref.key`，不随会话增删改变；剪枝只处理折叠键，展开键对离线/搜索/后台隐藏工作区一律保留，`showBackgroundSessions` 经 `applyPreferenceChange` 持久化。
+  3. 空闲上限：对每个工作区构建只含可见会话的森林，顶层根按优先级/最近活动排序；`node.exempt = 自身非空闲或任一后代非空闲`。默认保留全部 exempt 根与前 5 个非 exempt（idle/closed）根，其余顶层根计数进入“显示更多”；点击后本地 `showAll` 展示全部根；所有已显示根的子树完整展示。空闲上限只数顶层根，嵌套子会话不单独占用 5 个名额；搜索激活时展示全部命中行。后台过滤：`background === true` 的会话仅在 `showBackgroundSessions` 开启时进入可见集合；工作区强制可见性仍只看 `!a.background` 的会话归属（既有 REQ-01 口径不变）。
+  4. 嵌套：仅当 `parentAgent.hostId === row.hostId` 且父会话在**同一工作区的可见会话集合**内时挂到父节点；`parentAgent.hostId !== row.hostId` 的跨主机子会话不嵌套，留在 `row.workspace` 对应工作区并以 `hostLabelMap` 标注“来自 <父主机名>”（主机未知回退父 hostId）；同主机但父不在可见集合（被后台设置隐藏、被搜索过滤、已归档/已从快照消失、在别的工作区）时子会话为顶层且无“来自”。森林构建对有向父指针做确定性断环（访问状态 + 选择环内排序最靠前节点置空父指针），自环同型；每行恰出现一次，不使用递归跟随未断环的指针。视觉 depth 为 `min(实际深度, 2)`，缩进步长 12px。
+  5. 搜索：`matchesSessionTitle` 只匹配会话显示标题（空标题用兜底文案）且要求全部词命中，后台隐藏的会话不参与命中；`titleHit` 表示至少一个可见会话标题命中。工作区 `where` 保留原有工作区自身字段匹配，并额外放行 `titleHit` 的工作区；标题命中但工作区自身不匹配时只展示命中标题的会话森林并强制展开，工作区自身也匹配时展示全部可见会话并自动展开；两者都不命中不出现。搜索自动展开只作为渲染态，不提交偏好、不改变 `expandedWorkspaceSessions`；清空搜索后按偏好中的原展开键恢复。
+  6. 会话菜单由树根部单一 `AnchoredActionMenu` 承载：`打开` 调 `navigation.openAgent(row.ref)`（真实 0.22.3 宿主按 ref 自带 `hostId` 跨主机导航）；`复制会话 ID` 调 `copyText(row.id)`；`归档会话` 先切二次确认面板，再调 `usePaseo().agents.ref(row.ref).archive()`（已核实真实宿主：`getPluginClientApi` 的 `createPluginReferenceApi` 对带 `hostId` 的 `AgentRef` 走 `resolveHost(hostId).agents.ref(id)`，SDK 0.22.2/0.22.3 `createAgentHandle.archive()` 调 `daemonClient.archiveAgent(id)`，返回 `{archivedAt}`；`getPaseoClient(serverId)` 亦要求主机在线）。菜单只有打开、复制会话 ID、归档会话三项及分隔线，不提供重命名或中断。运行中确认面板必须有明确“该会话正在运行，归档会中断当前轮次。”文案且确认按钮为“确认归档并中断”；`initializing` 或 `backgroundWork.count > 0` 也给出对应中断提示；空闲/出错/closed 仅普通二次确认。所有错误 toast 经 `formatUiError`。归档调用恰好一次：`classifySessionArchiveError` 将明确未连接/未知主机/插件停止归为已知失败（toast 原因、可手动重试）；将 timeout、DAEMON_CONNECTION_LOST、transport/connection/socket 丢失（含嵌套 cause）归为结果未知，toast 固定提示“归档结果未知，未自动重发，请刷新核对会话状态。”并禁用再次提交，不自动重发。
+  7. 性能与重渲染边界：根组件唯一 `useAgents({ groupBy: encodeSessionGroup })` 订阅同时提供后台工作区归属与全部会话行；编码按不可变快照对象 `WeakMap` 缓存，解码按分组标题复用行对象，纯模型按工作区缓存视图对象（该工作区的可见行引用与选项不变即复用整棵森林），节点按行对象与 depth 复用。`WorkspaceRow`、会话行使用 `React.memo`，根回调 `useCallback` 稳定；折叠工作区的 `SessionList` 返回 null 不渲染任何会话行。真实浏览器以 4 主机 / 200 工作区 / 1000 会话实测并在报告给出首挂载耗时、展开后会话行数量、单会话状态变化后的重渲染组件/行范围、折叠时会话行 DOM 数为 0、全树 `useAgents` 调用次数为 1。
+  8. 视觉与三处一致性：会话行标题 `fontSize fs(12)/lineHeight fs(16)/color foreground`、相对时间 `fs(11)/lineHeight fs(14)/foregroundMuted`、行 `minHeight compact?36:28`、圆角/内边距/底色取自同一 `theme.colors` 与 `useScaleSize`；运行/等待/出错颜色复用 `indicatorColor`/`theme.colors.statusWarning|statusDanger`。`WorkspaceRow` 在按主机项目区、按状态分组、置顶区三处是同一组件，箭头/汇总/会话列表/菜单逻辑完全共享；置顶区与项目区同时展示同一工作区时都读取同一偏好展开键。390px 宽度下工作区标题与会话标题保持 `flex:1/minWidth:0` 且浏览器实测宽度 > 0、可见完整或省略号可辨；箭头点击区高度随行 stretch、宽度不小于现有最小行（桌面 ≥28px、compact ≥36px），主按钮/菜单按钮沿用现有结构。
+  9. 兼容与稳定性：主机离线时缓存快照（若有）仍正常渲染，归档/打开失败经漏斗 toast 不白屏；会话新增/删除/状态变化只替换对应行对象，不改 `expandedWorkspaceSessions`，其他工作区视图保持引用相等；偏好重挂载后从 settings values 恢复展开；现有 REQ-01..06 的树模型、偏好重放、归档警告、移除与脱敏行为不回归。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/session-model.test.mjs` :: `session-model: encoded group round-trips every list field and rejects malformed titles`
+  - `tests/session-model.test.mjs` :: `session-model: closed and idle render as neutral idle, never error or done`
+  - `tests/session-model.test.mjs` :: `session-model: needs-attention first, running second, the rest by recent activity`
+  - `tests/session-model.test.mjs` :: `session-model: blank titles fall back to 未命名会话 and relative times bucket deterministically`
+  - `tests/session-model.test.mjs` :: `session-model: summary counts running sessions and omits the running part at zero`
+  - `tests/session-model.test.mjs` :: `session-model: idle cap shows recent five top-level rows and exempts attention, running, error and initializing`
+  - `tests/session-model.test.mjs` :: `session-model: active descendants exempt an otherwise idle top-level parent from the cap`
+  - `tests/session-model.test.mjs` :: `session-model: same-host same-workspace children nest with visual depth capped at two`
+  - `tests/session-model.test.mjs` :: `session-model: invisible, archived, other-workspace and cross-host parents promote the child`
+  - `tests/session-model.test.mjs` :: `session-model: parent cycles break deterministically without losing a row`
+  - `tests/session-model.test.mjs` :: `session-model: background sessions are hidden by default and search hits titles only`
+  - `tests/session-model.test.mjs` :: `session-model: unchanged workspaces keep view identity when one session changes`
+  - `tests/session-model.test.mjs` :: `session-model: archive warning names interruption only for live work`
+  - `tests/session-model.test.mjs` :: `session-model: archive error classification separates known failures from unknown outcomes`
+  - `tests/session-model.test.mjs` :: `session-model: preferences default, toggle and legacy-document parsing keep expansion keys`
+  - `tests/ui-structure/settings-screen.test.ts` :: `ui-structure: settings shows the background sessions switch off by default and saves it (REQ-07)`
+  - `tests/ui-structure/host-tree-view.test.ts` :: `ui-structure: REQ-07 workspace arrow toggles only sessions and session rows render tokens with closed as idle`
+  - `tests/browser/ui.test.mjs` :: `R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主机跳转、复制 ID、菜单范围与归档二次确认`
+  - `tests/browser/ui.test.mjs` :: `R47: 390 宽度标题不被挤没、点击区不小于现有行、展开跳转与归档仍可点`
+  - `tests/browser/ui.test.mjs` :: `R47: 显示更多只限制空闲顶层会话，需处理/运行中/出错始终可见`
+  - `tests/browser/ui.test.mjs` :: `R47: 子会话缩进最多两级，跨主机子会话标注来自父主机并留在自己的主机`
+  - `tests/browser/ui.test.mjs` :: `R47: 搜索命中会话标题自动展开所属工作区，清空恢复原折叠且不写偏好`
+  - `tests/browser/ui.test.mjs` :: `R47: 设置页显示后台会话开关默认关闭并持久化，开启后展示后台会话`
+  - `tests/browser/ui.test.mjs` :: `R47: 归档失败保留菜单且不自动重发，结果未知时只发一次并明确提示`
+  - `tests/browser/ui.test.mjs` :: `R47: 主机离线列出缓存会话，跳转/归档失败可读不白屏`
+  - `tests/browser/ui.test.mjs` :: `R47: 按主机、按状态、置顶区三处会话行为与令牌一致`
+  - `tests/browser/ui.test.mjs` :: `R47: 会话增删不改变展开状态，重新挂载后从偏好恢复展开`
+  - `tests/browser/ui.test.mjs` :: `R47: 真实浏览器性能——4 主机 200 工作区 1000 会话渲染与单会话重渲染范围`
 
 ## 非目标与显式取舍
 
@@ -151,7 +196,7 @@
 ## 需求变更记录
 
 - `2026-12-23`（派单 152-A 前置分批对齐，基线 dev `4105948` / v0.10.4，仅推 dev 不发版）：`package.json` 的 `@getpaseo/protocol`（dependencies）与 `@getpaseo/client`、`@getpaseo/plugin`（devDependencies）由精确 `0.22.2` 升精确 `0.22.3`，`package-lock.json` 同步；`paseo-plugin.json` 的 `requirements.paseo` 保持 `>=0.22.2`；OVERVIEW 现时态 SDK 叙述同步为 0.22.3，宿主 COMPAT/下限语义与历史记录保留。未改业务代码/版本号/母版；本阶段只跑 typecheck/build:check(本机 0.22.3)/check-docs/check-requirements，完整套件待主控安排。
-
+- `2026-12-23`（派单 153 / R47，基线 `4105948`，独立工作树 `.work/r47`，分支 `feat/workspace-sessions`；仅推该分支、不合入 dev、不发版、不改版本号、不打 tag）：**新增 REQ-07 工作区下一级显示会话**。新增 `client/session-model.ts`（纯函数：快照经公开 `Group.title` 编码/解码、`closed` 与 `idle` 同为空闲中性呈现、需处理/运行中优先其余按最近活动、标题兜底与相对时间、汇总、顶层空闲 5 条上限与活跃后代豁免、同主机同工作区父子森林与断环、最多 2 级视觉缩进、跨主机「来自 <主机>」、归档中断提示与错误分类）；`shared/preferences.ts` 新增 `showBackgroundSessions` 与 `expandedWorkspaceSessions`、`showBackgroundSessions`/`toggleWorkspaceSessions` 变更，折叠键剪枝保留展开键；`client/settings-screen.tsx` 新增「显示后台会话」开关；`client/host-tree-view.tsx` 全树仍只调用一次 `useAgents({groupBy})`，工作区行新增独立展开箭头与汇总，在按主机/按状态/置顶区三处共用同一 `WorkspaceRow` 呈现会话行、显示更多、嵌套与跨主机标记；会话菜单仅打开/复制会话 ID/归档，归档经公开 `usePaseo().agents.ref(ref).archive()`（真实宿主确认可解析远端主机在线 API），运行中明确提示并需二次确认，已知失败保留菜单可手动重试，结果未知不自动重发且禁用重复提交；搜索命中可见会话标题时工作区出现并自动展开（不写偏好，清空恢复原折叠）。测试：`tests/session-model.test.mjs` 15 条纯模型用例；`tests/ui-structure/settings-screen.test.ts` 三行与 REQ-07 开关保存、`tests/ui-structure/host-tree-view.test.ts` REQ-07 箭头只展开/closed 空闲/令牌；`tests/browser/ui.test.mjs` 11 条 R47 真实无头浏览器用例（桌面/390/显示更多/嵌套跨主机/搜索/后台开关/归档失败未知/离线重连/三视图/增删重挂载/1000 会话性能）。先红后绿：旧代码红基线 `fix-153/red-session-model.log`（模块缺失）、`red-ui-structure.log`（8 红）、`red-browser-r47.log`（11/11 红）；实现后定向纯模型 15/15、ui-structure 34/34、浏览器整文件 23/23（含 R47 11/11）。测试替身同步：`scripts/ui-structure/{harness-state.ts,client-mock.tsx}` 支持会话归档注入，`tests/browser/{host.jsx,fixture.jsx}` 忠实化 `useWorkspace/useProject/useAgent` 的选择器重渲染语义并新增 `useAgent`、会话归档、`useAgentsCalls` 与仅测试 `renderLog`。证据见 `artifacts/self-check-133/fix-153/`。
 - `2026-12-23`（派单 146-N 返工，基线 dev `16d301a`，仅推 dev 不发版、不改版本号、不打 tag；仅改测试基础设施 `tests/project-remover-ws.test.mjs`，生产代码零改动）：**计时用例真实 I/O 等待稳定性**——旧 `driveUntil`（2000 次 setImmediate 上限，实测约 12–20 ms 用完）、`waitForSocket`（5000 次上限，约 21 ms）、`driveClock`（按模拟步数推进）在机械盘繁忙时会把真实 `paseo.pid`/凭据读取误判为超时；且 `driveUntil` 失败后挂起的 FakeDaemonSocket/mock timers 让失败测试进程不退出。先确认 Node 24 `mock.timers.enable({apis:["setTimeout","Date"]})` 不接管 `performance.now()`（证据 `fix-146/probe-d146-perf-clock.log`：Date 推进 60000 ms 时 performance.now 仅 0.272 ms）。改造：`driveUntil` 保留原“先 predicate → await setImmediate → tick(0)”循环体与 true/false 返回断言，改以未 mock 的 `performance.now()` 给默认 30 秒真实时间上限；`waitForSocket` 改同口径真实 30 秒上限；`driveClock` 增加同口径真实时间保护。超时/失败路径由 `cleanupTimedOutDrive(t)` 关闭所有已记录 FakeDaemonSocket（触发 pending reader 拒绝并让生产 finally 清理）、标记迟到 socket 清理、`mock.timers.reset()` 恢复真实计时器。新增 D146-N 对抗回归：用 `fs.promises` + `syncBuiltinESMExports()` 给真实生产 `paseo.pid` 读取人为加 150 ms、用原始未 mock 的 setTimeout 延迟，旧实现红（旧算法在 `fix-146/red-d146-rws-old-driveuntil.log`：`reached=false after 16.7 ms real; paseo.pid delayed reads=1; outcome=still pending`）→ 新实现绿（`D146-N: driveUntil waits...` 157.9 ms PASS，整文件 42/42，1.5 s，自然退出）；另增失败清理回归（真实时间上限 80 ms 命中后返回 false，挂起 promise 因 socket 关闭而 settle，不残留句柄）。证据见 `artifacts/self-check-133/fix-146/`。
 - `2026-12-23`（派单 144，基线 dev `ecaa797`，仅推 dev 不发版、不改版本号、不打 tag）：**RWS-Z2-01/02 根治＋接入共享私有文本脱敏**——新增 `shared/private-text-redaction.ts`（sync-gates 母版同步）；`shared/ui-error.ts` 删除本仓引号/无引号路径扫描器与 URL/令牌/键值正则，只保留 fs 码中文映射、`stripTransportWrapping`、`操作失败：` 中文前缀、空白压缩、传输包装剥离、300 上限与历史占位 `[路径已隐藏]`/`[redacted]`，路径/凭据/截断委托共享 `redactPrivateText`；母版模板同步重写 `server/local-daemon-connection.ts` 的 `redactAndCapLog`（委托共享 mode home、`<REDACTED>`、邮箱打码、严格限长）。修复撇号/空格/括号路径残片与单双引号/JSON 键值/`PGPASSWORD=…` 前缀键名凭据明文。同步 237 条统一向量夹具：普通向量走真实 `formatUiError`（fs 映射向量断言精确中文、`[redacted]` 占位归一比对），带 `options` 的共享可选模式向量按显式选项直测共享函数；长前缀改中性重复词以真实跨过截断边界。新增 `tests/redaction-regression.test.mjs`（显示出口 + `redactAndCapLog`）与真实无头浏览器 D144-N 归档警告像素/零泄漏回归。先红后绿：旧 `formatUiError` 用例红（输出原样残留 `Files (x86)`、`O'Brien` 片段与 `PGPASSWORD=syntheticPGPASS123`）、浏览器 11/12 仅 D144-N 红 → 修后定向单测 488/488、真实浏览器 12/12 全绿。证据见 `artifacts/self-check-133/fix-144/`。
 - `2026-12-22`（派单 139 补充，基线 dev `b7fba3d`，仅推 dev 不发版）：**三仓统一路径脱敏验收样例**——20 条合成样例入仓 `tests/path-redaction-vectors.json` 夹具（运行时不引用仓外文件），`tests/path-redaction-vectors.test.mjs` 逐条断言 mustNotContain/mustContain/幂等 + 自适应长前缀跨越 300 字符截断边界（先脱敏后截断、零残片）。`shared/ui-error.ts` 按规则把全角标点 ，。；：！？、 纳入无引号路径起点字符类与续段分隔符（硬边界），路径后指引正文「，请检查权限后重试」保留（不写样例特判）。先红后绿：win-cjk-guidance base 1 红（39/40）→ 修后样例 40/40、漏斗/wiring 单测全绿。REQ-06 验收 1 补全角硬边界口径并补绑 3 条。证据见 `fix-139/rws-vectors-*.log`。

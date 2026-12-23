@@ -61,6 +61,13 @@ export interface HarnessState {
   workspaceArchiveImpl:
     | ((workspaceId: string, options?: { force?: boolean; requestId?: string }) => Promise<any>)
     | null;
+  /**
+   * Injectable `agents.ref(ref).archive()` behavior. null = default success
+   * (resolves `{ archivedAt }` and removes the session from the mock store).
+   */
+  agentArchiveImpl:
+    | ((ref: any) => Promise<any>)
+    | null;
 }
 
 export const harness: HarnessState = {
@@ -101,6 +108,7 @@ export const harness: HarnessState = {
   paseoCalls: [],
   hostDirectory: null,
   workspaceArchiveImpl: null,
+  agentArchiveImpl: null,
 };
 
 export function resetHarness() {
@@ -135,6 +143,7 @@ export function resetHarness() {
   harness.paseoCalls = [];
   harness.hostDirectory = null;
   harness.workspaceArchiveImpl = null;
+  harness.agentArchiveImpl = null;
 }
 
 export const toastApi = {

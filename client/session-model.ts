@@ -1,0 +1,650 @@
+/**
+ * R47 (dispatch 153) — pure model for sessions listed under each workspace.
+ *
+ * `useAgents({ groupBy })` is the only session subscription the tree may hold,
+ * and the public projection returns `Group<AgentRef>` (refs only). The public
+ * `Group.title` channel carries a compact JSON selection of the immutable
+ * `PluginAgentSnapshot` exactly like `encodeProjectGroupMeta` already does for
+ * workspace groups, so every row can render status, title, relative time and
+ * parent links without per-row `useAgent` subscriptions.
+ *
+ * No DOM, React Native or Paseo runtime import: this module is safe in the
+ * client bundle, React Native and plain `node --test`.
+ */
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
+import type { AgentRef, WorkspaceRef } from "@getpaseo/plugin/client";
+
+export const UNTITLED_SESSION_LABEL = "未命名会话";
+export const SESSION_IDLE_LIMIT = 5;
+export const MAX_SESSION_INDENT_DEPTH = 2;
+export const SESSION_ARCHIVE_UNKNOWN_MESSAGE = "归档结果未知，未自动重发，请刷新核对会话状态。";
+
+export type SessionStatus = PluginAgentSnapshot["status"];
+export type SessionAttentionReason = NonNullable<PluginAgentSnapshot["attentionReason"]>;
+
+/** Immutable list row decoded from one encoded group title. */
+export interface SessionRowSnapshot {
+  readonly ref: AgentRef;
+  readonly hostId: string;
+  readonly workspace: WorkspaceRef;
+  readonly parentAgent: AgentRef | null;
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly status: SessionStatus;
+  readonly backgroundWork: { readonly count: number };
+  readonly background: boolean;
+  readonly title: string | null;
+  readonly lastActivityAt: string;
+  readonly requiresAttention: boolean;
+  readonly attentionReason: SessionAttentionReason | null;
+}
+
+export interface SessionGroupDescriptor {
+  readonly key: string;
+  readonly title: string;
+}
+
+interface EncodedSessionWire {
+  readonly v: 1;
+  readonly ref: AgentRef;
+  readonly hostId: string;
+  readonly workspace: WorkspaceRef;
+  readonly parentAgent: AgentRef | null;
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly status: string;
+  readonly backgroundWork: number;
+  readonly background: boolean;
+  readonly title: string | null;
+  readonly lastActivityAt: string;
+  readonly requiresAttention: boolean;
+  readonly attentionReason: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isRef(value: unknown, kind: "agent" | "workspace"): value is AgentRef & WorkspaceRef {
+  return (
+    isRecord(value) &&
+    value.kind === kind &&
+    typeof value.key === "string" &&
+    typeof value.hostId === "string" &&
+    typeof value.id === "string"
+  );
+}
+
+function refOf(value: unknown, kind: "agent" | "workspace"): AgentRef | WorkspaceRef | null {
+  return isRef(value, kind) ? value : null;
+}
+
+const encodedTitleCache = new WeakMap<object, string>();
+
+/**
+ * One agent -> one stable group: the key is the agent identity and the title
+ * carries the row selection. Unchanged frozen snapshots reuse their cached
+ * string, so a store projection over 1000 sessions stays cheap.
+ */
+export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDescriptor {
+  const key = `session:${agent.ref.key}`;
+  let title = encodedTitleCache.get(agent);
+  if (title === undefined) {
+    const wire: EncodedSessionWire = {
+      v: 1,
+      ref: {
+        kind: "agent",
+        key: agent.ref.key,
+        hostId: agent.ref.hostId,
+        id: agent.ref.id,
+      },
+      hostId: agent.hostId,
+      workspace: {
+        kind: "workspace",
+        key: agent.workspace.key,
+        hostId: agent.workspace.hostId,
+        id: agent.workspace.id,
+      },
+      parentAgent: agent.parentAgent
+        ? {
+            kind: "agent",
+            key: agent.parentAgent.key,
+            hostId: agent.parentAgent.hostId,
+            id: agent.parentAgent.id,
+          }
+        : null,
+      id: agent.id,
+      workspaceId: agent.workspaceId,
+      status: agent.status,
+      backgroundWork: Math.max(0, Number(agent.backgroundWork?.count ?? 0) || 0),
+      background: Boolean(agent.background),
+      title: typeof agent.title === "string" ? agent.title : null,
+      lastActivityAt: typeof agent.lastActivityAt === "string" ? agent.lastActivityAt : "",
+      requiresAttention: Boolean(agent.requiresAttention),
+      attentionReason: agent.attentionReason ?? null,
+    };
+    title = JSON.stringify(wire);
+    encodedTitleCache.set(agent, title);
+  }
+  return { key, title };
+}
+
+/** Decodes the row selection; malformed or foreign titles yield null. */
+export function decodeSessionSnapshot(title: string | null | undefined): SessionRowSnapshot | null {
+  if (typeof title !== "string" || title.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(title);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || parsed.v !== 1) return null;
+  const ref = refOf(parsed.ref, "agent");
+  const workspace = refOf(parsed.workspace, "workspace");
+  const parentAgent = parsed.parentAgent === null ? null : refOf(parsed.parentAgent, "agent");
+  if (!ref || !workspace) return null;
+  if (parsed.parentAgent !== null && !parentAgent) return null;
+  if (
+    typeof parsed.hostId !== "string" ||
+    typeof parsed.id !== "string" ||
+    typeof parsed.workspaceId !== "string" ||
+    typeof parsed.status !== "string" ||
+    typeof parsed.backgroundWork !== "number" ||
+    !Number.isFinite(parsed.backgroundWork) ||
+    typeof parsed.background !== "boolean" ||
+    (parsed.title !== null && typeof parsed.title !== "string") ||
+    typeof parsed.lastActivityAt !== "string" ||
+    typeof parsed.requiresAttention !== "boolean" ||
+    (parsed.attentionReason !== null && typeof parsed.attentionReason !== "string")
+  ) {
+    return null;
+  }
+  return {
+    ref: { kind: "agent", key: ref.key, hostId: ref.hostId, id: ref.id },
+    hostId: parsed.hostId,
+    workspace: { kind: "workspace", key: workspace.key, hostId: workspace.hostId, id: workspace.id },
+    parentAgent: parentAgent
+      ? { kind: "agent", key: parentAgent.key, hostId: parentAgent.hostId, id: parentAgent.id }
+      : null,
+    id: parsed.id,
+    workspaceId: parsed.workspaceId,
+    status: parsed.status as SessionStatus,
+    backgroundWork: { count: Math.max(0, parsed.backgroundWork) },
+    background: parsed.background,
+    title: parsed.title,
+    lastActivityAt: parsed.lastActivityAt,
+    requiresAttention: parsed.requiresAttention,
+    attentionReason: parsed.attentionReason as SessionAttentionReason | null,
+  };
+}
+
+/** Trimmed non-empty title, or the fixed fallback for blank/missing titles. */
+export function sessionDisplayTitle(session: Pick<SessionRowSnapshot, "title">): string {
+  const trimmed = session.title?.trim();
+  return trimmed ? trimmed : UNTITLED_SESSION_LABEL;
+}
+
+export type SessionStatusKind = "needs_attention" | "running" | "error" | "initializing" | "idle";
+
+type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason">;
+
+/**
+ * Single status mapping for icons, labels and ordering. `closed` means "not
+ * loaded in memory" and is deliberately identical to `idle` — never an error
+ * glyph and never the finished/done check used by workspaces.
+ */
+export function sessionStatusKind(session: SessionStatusSource): SessionStatusKind {
+  if (session.status === "closed") return "idle";
+  if (session.requiresAttention || session.attentionReason != null) return "needs_attention";
+  switch (session.status) {
+    case "running":
+      return "running";
+    case "error":
+      return "error";
+    case "initializing":
+      return "initializing";
+    default:
+      return "idle";
+  }
+}
+
+const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {
+  needs_attention: "需处理",
+  running: "运行中",
+  error: "出错",
+  initializing: "启动中",
+  idle: "空闲",
+};
+
+export function sessionStatusLabel(session: SessionStatusSource): string {
+  return SESSION_STATUS_LABELS[sessionStatusKind(session)];
+}
+
+/** Only plain idle/closed rows count against the recent-five budget. */
+export function sessionIsIdleLimited(session: SessionStatusSource): boolean {
+  return sessionStatusKind(session) === "idle";
+}
+
+function parseActivityMs(value: string | null | undefined): number {
+  if (!value) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+const RELATIVE_MINUTE = 60_000;
+const RELATIVE_HOUR = 3_600_000;
+const RELATIVE_DAY = 86_400_000;
+
+/** Coarse Chinese relative time; invalid timestamps never crash a row. */
+export function formatRelativeTime(
+  value: string | number | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  let timestamp = 0;
+  if (typeof value === "number") timestamp = Number.isFinite(value) && value > 0 ? value : 0;
+  else if (typeof value === "string") timestamp = parseActivityMs(value);
+  if (timestamp <= 0) return "时间未知";
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const diff = Math.max(0, now - timestamp);
+  if (diff < RELATIVE_MINUTE) return "刚刚";
+  if (diff < RELATIVE_HOUR) return `${Math.floor(diff / RELATIVE_MINUTE)} 分钟前`;
+  if (diff < RELATIVE_DAY) return `${Math.floor(diff / RELATIVE_HOUR)} 小时前`;
+  const days = Math.floor(diff / RELATIVE_DAY);
+  if (days === 1) return "昨天";
+  if (days < 30) return `${days} 天前`;
+  if (days < 365) return `${Math.floor(days / 30)} 个月前`;
+  return `${Math.floor(days / 365)} 年前`;
+}
+
+export interface SessionSummary {
+  readonly total: number;
+  readonly running: number;
+}
+
+type SessionActivitySource = Pick<SessionRowSnapshot, "status">;
+
+export function summarizeSessions(rows: readonly SessionActivitySource[]): SessionSummary {
+  let running = 0;
+  for (const row of rows) if (row.status === "running") running += 1;
+  return { total: rows.length, running };
+}
+
+export function formatSessionSummary(summary: SessionSummary): string {
+  if (summary.total <= 0) return "";
+  return summary.running > 0
+    ? `${summary.total} 个会话 · ${summary.running} 运行中`
+    : `${summary.total} 个会话`;
+}
+
+/**
+ * Ordering: needs-attention first, running second; every other status
+ * (initializing, error, idle, closed) follows by most recent activity. Equal
+ * timestamps use the stable agent identity as the tie-breaker.
+ */
+function priorityBucket(session: SessionStatusSource): number {
+  const kind = sessionStatusKind(session);
+  if (kind === "needs_attention") return 0;
+  if (kind === "running") return 1;
+  return 2;
+}
+
+function agentIdentity(ref: { readonly hostId: string; readonly id: string }): string {
+  return `${ref.hostId}\u0000${ref.id}`;
+}
+
+function rowIdentity(row: SessionRowSnapshot): string {
+  return agentIdentity(row);
+}
+
+function compareSessionRows(left: SessionRowSnapshot, right: SessionRowSnapshot): number {
+  const leftBucket = priorityBucket(left);
+  const rightBucket = priorityBucket(right);
+  if (leftBucket !== rightBucket) return leftBucket - rightBucket;
+  const leftTime = parseActivityMs(left.lastActivityAt);
+  const rightTime = parseActivityMs(right.lastActivityAt);
+  if (leftTime !== rightTime) return rightTime - leftTime;
+  const leftId = rowIdentity(left);
+  const rightId = rowIdentity(right);
+  return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+}
+
+export interface SessionNode {
+  readonly row: SessionRowSnapshot;
+  /** Visual indentation depth, already capped at MAX_SESSION_INDENT_DEPTH. */
+  readonly depth: number;
+  readonly children: readonly SessionNode[];
+  /** True when this row or any descendant is exempt from the idle budget. */
+  readonly exempt: boolean;
+}
+
+export interface SessionTree {
+  readonly roots: readonly SessionNode[];
+  readonly summary: SessionSummary;
+}
+
+const nodeCache = new WeakMap<SessionRowSnapshot, Map<number, SessionNode>>();
+
+function reusableNode(
+  row: SessionRowSnapshot,
+  depth: number,
+  children: readonly SessionNode[],
+): SessionNode {
+  let byDepth = nodeCache.get(row);
+  if (!byDepth) {
+    byDepth = new Map();
+    nodeCache.set(row, byDepth);
+  }
+  const previous = byDepth.get(depth);
+  if (
+    previous &&
+    previous.children.length === children.length &&
+    previous.children.every((child, index) => child === children[index])
+  ) {
+    return previous;
+  }
+  const node: SessionNode = Object.freeze({
+    row,
+    depth,
+    children: Object.freeze([...children]),
+    exempt: !sessionIsIdleLimited(row) || children.some((child) => child.exempt),
+  });
+  byDepth.set(depth, node);
+  return node;
+}
+
+/**
+ * Builds one workspace's session forest.
+ *
+ * - Only same-host parents in the same visible workspace set can own a child.
+ *   A cross-host parent never owns a node here (the child stays top-level in
+ *   its own workspace and `sessionOriginHostId` reports where it came from).
+ * - Parent cycles are broken once, deterministically, at the earliest node in
+ *   sorted order inside the cycle. Every visible row becomes exactly one node.
+ * - Children reuse cached node objects when their row and subtree are
+ *   unchanged, so a single status update only invalidates its own path.
+ */
+export function buildSessionTree(rows: readonly SessionRowSnapshot[]): SessionTree {
+  const sorted = [...rows].sort(compareSessionRows);
+  const byIdentity = new Map<string, SessionRowSnapshot>();
+  for (const row of sorted) byIdentity.set(rowIdentity(row), row);
+  const orderIndex = new Map<string, number>();
+  sorted.forEach((row, index) => orderIndex.set(rowIdentity(row), index));
+
+  const effectiveParent = new Map<string, string | null>();
+  for (const row of sorted) {
+    const id = rowIdentity(row);
+    let parentId: string | null = null;
+    const parent = row.parentAgent;
+    if (parent && parent.hostId === row.hostId) {
+      const candidateId = agentIdentity(parent);
+      const candidate = byIdentity.get(candidateId);
+      if (candidate && candidate.workspace.key === row.workspace.key) {
+        parentId = candidateId;
+      }
+    }
+    effectiveParent.set(id, parentId);
+  }
+
+  // Cycle detection with an explicit visiting/done state. When a back edge
+  // reaches a node on the current path, the earliest cycle member in sorted
+  // order loses its parent pointer, turning the cycle into a rooted tree.
+  const state = new Map<string, 1 | 2>();
+  for (const row of sorted) {
+    const start = rowIdentity(row);
+    if (state.has(start)) continue;
+    const path: string[] = [];
+    const positionInPath = new Map<string, number>();
+    let current: string | null = start;
+    while (current !== null && !state.has(current)) {
+      state.set(current, 1);
+      positionInPath.set(current, path.length);
+      path.push(current);
+      current = effectiveParent.get(current) ?? null;
+    }
+    if (current !== null && state.get(current) === 1) {
+      const cycleStart = positionInPath.get(current);
+      if (cycleStart !== undefined) {
+        const cycle = path.slice(cycleStart);
+        let breakAt = cycle[0]!;
+        for (const member of cycle) {
+          if ((orderIndex.get(member) ?? 0) < (orderIndex.get(breakAt) ?? 0)) breakAt = member;
+        }
+        effectiveParent.set(breakAt, null);
+      }
+    }
+    for (const visited of path) state.set(visited, 2);
+  }
+
+  const roots: SessionRowSnapshot[] = [];
+  const childrenByParent = new Map<string, SessionRowSnapshot[]>();
+  for (const row of sorted) {
+    const id = rowIdentity(row);
+    const parentId = effectiveParent.get(id) ?? null;
+    if (parentId === null) {
+      roots.push(row);
+      continue;
+    }
+    let children = childrenByParent.get(parentId);
+    if (!children) {
+      children = [];
+      childrenByParent.set(parentId, children);
+    }
+    children.push(row);
+  }
+
+  const buildNode = (row: SessionRowSnapshot, depth: number): SessionNode => {
+    const childRows = childrenByParent.get(rowIdentity(row)) ?? [];
+    const childDepth = Math.min(depth + 1, MAX_SESSION_INDENT_DEPTH);
+    const children = childRows.map((child) => buildNode(child, childDepth));
+    return reusableNode(row, depth, children);
+  };
+  const rootNodes = roots.map((row) => buildNode(row, 0));
+  return {
+    roots: Object.freeze(rootNodes),
+    summary: summarizeSessions(sorted),
+  };
+}
+
+export interface VisibleRootAllocation {
+  readonly roots: readonly SessionNode[];
+  /** Number of idle top-level rows hidden behind "显示更多". */
+  readonly hiddenCount: number;
+}
+
+/**
+ * Applies the recent-five budget to top-level rows only. Exempt roots (self or
+ * any descendant needs attention / running / error / initializing) are always
+ * kept; descendants never consume budget slots of their own.
+ */
+export function allocateVisibleRoots(tree: SessionTree, showAll: boolean): VisibleRootAllocation {
+  if (showAll) return { roots: tree.roots, hiddenCount: 0 };
+  const visible: SessionNode[] = [];
+  let idleShown = 0;
+  let hiddenCount = 0;
+  for (const root of tree.roots) {
+    if (root.exempt) {
+      visible.push(root);
+      continue;
+    }
+    if (idleShown < SESSION_IDLE_LIMIT) {
+      visible.push(root);
+      idleShown += 1;
+    } else {
+      hiddenCount += 1;
+    }
+  }
+  return { roots: Object.freeze(visible), hiddenCount };
+}
+
+/**
+ * Cross-host origin of a child session, or null when it has no cross-host
+ * parent. Same-host parents are either nested (same workspace) or simply
+ * promoted without an origin badge.
+ */
+export function sessionOriginHostId(session: Pick<SessionRowSnapshot, "hostId" | "parentAgent">): string | null {
+  const parent = session.parentAgent;
+  if (!parent) return null;
+  return parent.hostId !== session.hostId ? parent.hostId : null;
+}
+
+/** Whether a session's display title contains every search term. */
+export function sessionMatchesTitle(
+  session: Pick<SessionRowSnapshot, "title">,
+  terms: readonly string[],
+): boolean {
+  if (terms.length === 0) return true;
+  const title = sessionDisplayTitle(session).toLocaleLowerCase();
+  return terms.every((term) => {
+    const needle = term.toLocaleLowerCase();
+    return needle.length === 0 || title.includes(needle);
+  });
+}
+
+export interface SessionIndexOptions {
+  readonly showBackgroundSessions: boolean;
+  /** Normalized lower-case search terms (empty when not searching). */
+  readonly searchTerms?: readonly string[];
+}
+
+export interface WorkspaceSessionsView {
+  readonly workspaceKey: string;
+  readonly optionsKey: string;
+  /** Sessions visible after the background-session preference (row order). */
+  readonly visibleRows: readonly SessionRowSnapshot[];
+  /** Visible rows whose display title matches every search term. */
+  readonly titleMatches: readonly SessionRowSnapshot[];
+  /** True only while searching and at least one visible title matches. */
+  readonly titleHit: boolean;
+  readonly allTree: SessionTree;
+  readonly matchedTree: SessionTree;
+  readonly summaryAll: SessionSummary;
+  readonly summaryMatched: SessionSummary;
+}
+
+export interface SessionIndexCache {
+  readonly optionsKey: string;
+  readonly views: ReadonlyMap<string, WorkspaceSessionsView>;
+}
+
+export interface SessionIndexResult {
+  readonly views: ReadonlyMap<string, WorkspaceSessionsView>;
+  readonly cache: SessionIndexCache;
+}
+
+function sameRows(left: readonly SessionRowSnapshot[], right: readonly SessionRowSnapshot[]): boolean {
+  return left.length === right.length && left.every((row, index) => row === right[index]);
+}
+
+/**
+ * Groups visible sessions by workspace and reuses each workspace's whole view
+ * when its visible row objects and options did not change. One changed session
+ * therefore replaces exactly one workspace view; every other view keeps its
+ * identity and its memoized rows stay untouched.
+ */
+export function buildSessionIndex(
+  rows: readonly SessionRowSnapshot[],
+  options: SessionIndexOptions,
+  previous: SessionIndexCache | null = null,
+): SessionIndexResult {
+  const terms = (options.searchTerms ?? []).filter((term) => term.length > 0);
+  const optionsKey = `${options.showBackgroundSessions ? "1" : "0"}\u0000${terms.join("\u0000")}`;
+  const previousViews = previous && previous.optionsKey === optionsKey ? previous.views : null;
+
+  const grouped = new Map<string, SessionRowSnapshot[]>();
+  for (const row of rows) {
+    if (row.background && !options.showBackgroundSessions) continue;
+    const key = row.workspace.key;
+    const bucket = grouped.get(key);
+    if (bucket) bucket.push(row);
+    else grouped.set(key, [row]);
+  }
+
+  const views = new Map<string, WorkspaceSessionsView>();
+  for (const [workspaceKey, visibleRows] of grouped) {
+    const reusable = previousViews?.get(workspaceKey);
+    if (reusable && reusable.optionsKey === optionsKey && sameRows(reusable.visibleRows, visibleRows)) {
+      views.set(workspaceKey, reusable);
+      continue;
+    }
+    const searching = terms.length > 0;
+    const titleMatches = searching
+      ? visibleRows.filter((row) => sessionMatchesTitle(row, terms))
+      : visibleRows;
+    const allTree = buildSessionTree(visibleRows);
+    const matchedTree =
+      searching && !sameRows(titleMatches, visibleRows) ? buildSessionTree(titleMatches) : allTree;
+    views.set(
+      workspaceKey,
+      Object.freeze({
+        workspaceKey,
+        optionsKey,
+        visibleRows: Object.freeze(visibleRows),
+        titleMatches: Object.freeze(titleMatches),
+        titleHit: searching && titleMatches.length > 0,
+        allTree,
+        matchedTree,
+        summaryAll: allTree.summary,
+        summaryMatched: matchedTree.summary,
+      }),
+    );
+  }
+  return { views, cache: { optionsKey, views } };
+}
+
+type ArchiveWorkSource = Pick<SessionRowSnapshot, "status" | "backgroundWork">;
+
+/** Explicit interruption warning for the session archive confirmation, or null. */
+export function sessionArchiveWarning(session: ArchiveWorkSource): string | null {
+  if (session.status === "running") return "该会话正在运行，归档会中断当前轮次。";
+  if (session.status === "initializing") return "该会话仍在启动，归档会中断启动过程。";
+  const backgroundCount = Math.max(0, Number(session.backgroundWork?.count ?? 0) || 0);
+  if (backgroundCount > 0) return `该会话仍有 ${backgroundCount} 项后台工作在运行，归档会中断它们。`;
+  return null;
+}
+
+export interface SessionArchiveFailure {
+  readonly outcomeUnknown: boolean;
+  readonly reason: string;
+}
+
+const MAX_CAUSE_DEPTH = 4;
+const KNOWN_PRE_SEND_FAILURE = /unknown paseo host|paseo host is disconnected|plugin has stopped|no online host|not online/i;
+const UNKNOWN_ARCHIVE_OUTCOME =
+  /timed?\s*out|timeout|etimedout|daemon_connection_lost|transport\s+not\s+connected|connection\s+(lost|closed|reset|refused)|connection.*(disconnected|lost|closed)|socket\s+(closed|hang\s*up|error|not connected|end)|econnreset|econnaborted|epipe|broken pipe|no response|response.*(lost|never arrived)|stream.*closed/i;
+
+/**
+ * Classifies an `archive()` rejection without ever deciding to resend:
+ * - definite pre-send failures (offline host, unknown host, stopped plugin)
+ *   are known failures: show the reason, the user may retry manually;
+ * - transport loss or timeout after the request may have reached the host is
+ *   an unknown outcome: show the fixed guidance and never resend automatically.
+ */
+export function classifySessionArchiveError(error: unknown): SessionArchiveFailure {
+  const messages: string[] = [];
+  const visited = new Set<unknown>();
+  let hasLostCode = false;
+  if (typeof error === "string") {
+    messages.push(error);
+  } else {
+    let current: unknown = error;
+    for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth += 1) {
+      if (!isRecord(current) || visited.has(current)) break;
+      visited.add(current);
+      if (current.code === "DAEMON_CONNECTION_LOST") hasLostCode = true;
+      if (typeof current.message === "string" && current.message) messages.push(current.message);
+      if (typeof current.userMessage === "string" && current.userMessage && current.userMessage !== current.message) {
+        messages.push(current.userMessage);
+      }
+      current = current.cause;
+    }
+  }
+  if (messages.length === 0) messages.push(String(error));
+  const combined = messages.join("\n");
+  if (KNOWN_PRE_SEND_FAILURE.test(combined)) {
+    return { outcomeUnknown: false, reason: messages[0]! };
+  }
+  if (hasLostCode || UNKNOWN_ARCHIVE_OUTCOME.test(combined)) {
+    return { outcomeUnknown: true, reason: messages[0]! };
+  }
+  return { outcomeUnknown: false, reason: messages[0]! };
+}

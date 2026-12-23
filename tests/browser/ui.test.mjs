@@ -98,6 +98,7 @@ function makeAgent(workspace, id, extra = {}) {
 const defaultPrefs = (patch = {}) => ({
   viewMode: 'host', sort: 'recent', direction: 'desc', runningFirst: true,
   showBackgroundWorkspaces: false, collapsedHosts: [], collapsedProjects: [], collapsedGroups: [],
+  showBackgroundSessions: false, expandedWorkspaceSessions: [],
   textSize: 'auto', ...patch,
 });
 function baseFixture() {
@@ -200,6 +201,348 @@ test('I1: 多主机分组保留空主机与离线主机，等待态静态 Clock 
   assert.ok(await page.getByText('等待中', { exact: true }).first().isVisible(), 'waiting badge renders');
   assert.equal(await page.locator('[data-icon="Clock"]').count() >= 1, true, 'waiting row uses the static Clock glyph');
   await shot(page, 'i1-grouping.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+// ---------------------------------------------------------------------------
+// R47 (dispatch 153) — sessions under the workspace row.
+// ---------------------------------------------------------------------------
+const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const sessionRow = (page, title) => page.getByRole('button', { name: new RegExp(`^打开会话 ${escapeRe(title)}，`) }).first();
+const sessionTitlesInOrder = (page) => page.evaluate(() =>
+  [...document.querySelectorAll('[role="button"]')]
+    .map((node) => node.getAttribute('aria-label') ?? '')
+    .filter((label) => label.startsWith('打开会话 '))
+    .map((label) => label.slice('打开会话 '.length).split('，')[0]),
+);
+const sessionOpenCount = (page) => page.locator('[role="button"][aria-label^="打开会话 "]').count();
+const workspaceOpenCount = (page) => page.locator('[role="button"][aria-label^="打开工作区 "]').count();
+const mountSettings = async (page) => {
+  await page.evaluate(() => { window.fixture.mountSettingsScreen(); });
+  await page.getByRole('switch', { name: '显示后台会话', exact: true }).waitFor({ state: 'visible' });
+};
+const lastSaved = (page) => page.evaluate(() => {
+  const calls = window.fixture.saveCalls;
+  return calls.length ? calls[calls.length - 1].values : null;
+});
+async function setFrameWidth(page, width) {
+  await page.addStyleTag({ content: `[data-testid="sidebar-view-frame"]{width:${width}px !important}` });
+}
+
+function r47DesktopFixture() {
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const p1 = makeProject('p1', '演示项目');
+  const p2 = makeProject('p2', '远端项目', 'h2');
+  const local = makeWorkspace(p1, 'w-local', 'running', { title: '桌面工作区', lastPromptAt: iso(1) });
+  const remote = makeWorkspace(p2, 'w-remote', 'running', { title: '远端工作区', lastPromptAt: iso(2) });
+  const run = makeAgent(local, 'a-run', { title: '正在修复登录', status: 'running', lastActivityAt: iso(2) });
+  const attention = makeAgent(local, 'a-attention', {
+    title: '等待授权', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: iso(10),
+  });
+  const idle = makeAgent(local, 'a-idle', { title: '空闲整理文档', status: 'idle', lastActivityAt: iso(30) });
+  const closed = makeAgent(local, 'a-closed', { title: '休眠的会话', status: 'closed', lastActivityAt: iso(120) });
+  const failed = makeAgent(local, 'a-error', { title: '出错的构建', status: 'error', lastActivityAt: iso(180) });
+  const background = makeAgent(local, 'a-bg', { title: '后台助手', status: 'running', background: true, lastActivityAt: iso(1) });
+  const remoteRun = makeAgent(remote, 'b-run', { title: '远端运行任务', status: 'running', lastActivityAt: iso(3) });
+  const crossChild = makeAgent(remote, 'b-cross', {
+    title: '跨主机子任务', status: 'idle', parentAgent: run.ref, lastActivityAt: iso(4),
+  });
+  return {
+    hosts: [
+      { serverId: 'h1', label: '主机一', status: 'online' },
+      { serverId: 'h2', label: '主机二', status: 'online' },
+    ],
+    projects: [p1, p2],
+    workspaces: [local, remote],
+    agents: [run, attention, idle, closed, failed, background, remoteRun, crossChild],
+  };
+}
+
+test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主机跳转、复制 ID、菜单范围与归档二次确认', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const data = r47DesktopFixture();
+  await seedAndMount(page, { data });
+  const [local, remote] = data.workspaces;
+  const [run, , idle] = data.agents;
+
+  assert.ok(await page.getByText('5 个会话 · 1 运行中', { exact: true }).first().isVisible(), 'local summary visible while collapsed');
+  assert.ok(await page.getByText('2 个会话 · 1 运行中', { exact: true }).first().isVisible(), 'remote summary includes the cross-host child');
+  assert.equal(await sessionOpenCount(page), 0, 'every workspace starts collapsed without rendering session rows');
+  assert.ok(await page.getByText('后台助手', { exact: true }).count() === 0, 'background sessions are hidden by default');
+
+  // Clicking the workspace row still opens the workspace.
+  await page.getByRole('button', { name: /^打开工作区 桌面工作区，/ }).click();
+  let opened = await page.evaluate(() => window.fixture.openedWorkspaces.map((ref) => ref.key));
+  assert.deepEqual(opened, [local.ref.key]);
+  assert.equal(await sessionOpenCount(page), 0, 'opening a workspace never expands its sessions');
+
+  // Clicking the arrow only expands and persists the expanded key.
+  await page.getByRole('button', { name: '展开会话 桌面工作区', exact: true }).click();
+  await sessionRow(page, '等待授权').waitFor({ state: 'visible' });
+  opened = await page.evaluate(() => window.fixture.openedWorkspaces.map((ref) => ref.key));
+  assert.deepEqual(opened, [local.ref.key], 'the arrow click did not open the workspace');
+  assert.equal(await page.getByRole('button', { name: '折叠会话 桌面工作区', exact: true }).count(), 1);
+  assert.deepEqual(await sessionTitlesInOrder(page), [
+    '等待授权', '正在修复登录', '空闲整理文档', '休眠的会话', '出错的构建',
+  ], 'needs-attention first, then running, then the rest by recent activity');
+  const savedAfterExpand = await lastSaved(page);
+  assert.deepEqual(savedAfterExpand.expandedWorkspaceSessions, [local.ref.key]);
+  assert.equal(savedAfterExpand.showBackgroundSessions, false);
+  assert.equal(await page.getByText('后台助手', { exact: true }).count(), 0);
+
+  // Row visuals: icons for every state, closed uses the neutral idle circle.
+  const iconInfo = async (title) => sessionRow(page, title).evaluate((row) => ({
+    icons: [...row.querySelectorAll('[data-icon]')].map((node) => node.getAttribute('data-icon')),
+    spinner: row.querySelectorAll('[data-activity-indicator="true"]').length,
+    text: row.innerText,
+    label: row.getAttribute('aria-label') ?? '',
+  }));
+  const runningInfo = await iconInfo('正在修复登录');
+  assert.equal(runningInfo.spinner, 1, 'running row uses the live spinner');
+  assert.ok((await iconInfo('等待授权')).icons.includes('AlertCircle'), 'needs-attention row uses the warning glyph');
+  assert.ok((await iconInfo('出错的构建')).icons.includes('X'), 'error row uses the danger glyph');
+  const closedInfo = await iconInfo('休眠的会话');
+  assert.ok(closedInfo.icons.includes('Circle'), 'closed row uses the neutral idle circle');
+  assert.ok(!closedInfo.icons.includes('X') && !closedInfo.icons.includes('Check') && closedInfo.spinner === 0);
+  assert.ok(closedInfo.label.includes('，空闲，'), 'closed row is presented as idle');
+  assert.ok(!/出错|失败|已结束|已完成/.test(closedInfo.label), 'closed never claims an error or a finished state');
+  assert.ok(closedInfo.text.includes('前'), 'closed row shows relative time');
+
+  // Same-host menu: open, copy id, archive only — no rename, no interrupt.
+  const openMenu = async (title) => {
+    await page.getByRole('button', { name: `会话操作 ${title}`, exact: true }).first().click();
+    await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'visible' });
+  };
+  await openMenu('正在修复登录');
+  const menuItems = await page.getByRole('menuitem').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label')));
+  assert.deepEqual(menuItems, ['打开', '复制会话 ID', '归档会话'], 'session menu offers only the three required actions');
+  assert.equal(await page.getByRole('menuitem', { name: /重命名|中断/ }).count(), 0);
+  await page.getByRole('menuitem', { name: '复制会话 ID', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.copied.includes('a-run'));
+  await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'show' && toast.message === '已复制会话 ID'));
+  await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
+
+  await openMenu('正在修复登录');
+  await page.getByRole('menuitem', { name: '打开', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.key === '["h1","a-run"]'));
+  await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
+
+  // Running archive: explicit interruption warning + second confirmation; cancel sends nothing.
+  await openMenu('正在修复登录');
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+  await page.getByText('归档会话「正在修复登录」？', { exact: true }).waitFor({ state: 'visible' });
+  assert.ok(await page.getByText('该会话正在运行，归档会中断当前轮次。', { exact: true }).isVisible());
+  assert.equal(await page.getByRole('button', { name: '确认归档并中断', exact: true }).count(), 1);
+  assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0, 'opening the confirm panel sends nothing');
+  await shot(page, 'r47-desktop-running-archive-confirm.png');
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByText('归档会话「正在修复登录」？', { exact: true }).waitFor({ state: 'detached' });
+  assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0);
+  assert.ok(await sessionRow(page, '正在修复登录').isVisible());
+
+  // Idle archive: normal confirmation, one call, row disappears and the summary drops.
+  await openMenu('空闲整理文档');
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+  await page.getByText('归档会话「空闲整理文档」？', { exact: true }).waitFor({ state: 'visible' });
+  assert.equal(await page.getByText('该会话正在运行，归档会中断当前轮次。', { exact: true }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: '确认归档', exact: true }).count(), 1);
+  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.agentArchiveCalls.length === 1);
+  assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls[0].id), 'a-idle');
+  await sessionRow(page, '空闲整理文档').waitFor({ state: 'detached' });
+  await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'show' && toast.message === '已归档会话'));
+  await page.getByText('4 个会话 · 1 运行中', { exact: true }).first().waitFor({ state: 'visible' });
+  assert.deepEqual(await lastSaved(page), savedAfterExpand, 'archiving a session never rewrites expansion preferences');
+
+  // Cross-host: remote workspace keeps its own nested rows and labels the child's origin.
+  await page.getByRole('button', { name: '展开会话 远端工作区', exact: true }).click();
+  await sessionRow(page, '跨主机子任务').waitFor({ state: 'visible' });
+  const crossRow = sessionRow(page, '跨主机子任务');
+  assert.ok((await crossRow.innerText()).includes('来自 主机一'), 'cross-host child names its parent host');
+  assert.ok((await crossRow.innerText()).includes('跨主机子任务'));
+  await crossRow.click();
+  await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.key === '["h2","b-cross"]'));
+  const crossRef = await page.evaluate(() => window.fixture.openedAgents.find((ref) => ref.key === '["h2","b-cross"]'));
+  assert.equal(crossRef.hostId, 'h2');
+  assert.equal(crossRef.id, 'b-cross');
+  assert.ok(await page.getByText('来自 主机一', { exact: true }).isVisible());
+  await shot(page, 'r47-desktop-expanded.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 390 宽度标题不被挤没、点击区不小于现有行、展开跳转与归档仍可点', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage({ width: 390, height: 844 });
+  await setFrameWidth(page, 390);
+  const p1 = makeProject('p1', '演示项目');
+  const longTitle = '超长工作区标题用于验证三百九十宽度下不会被箭头汇总与徽标挤没';
+  const longSession = '修复一个非常非常长的会话标题用于验证三百九十宽度下标题仍然可辨且不被时间与菜单挤没';
+  const ws = makeWorkspace(p1, 'w-mobile', 'running', { title: longTitle });
+  const running = makeAgent(ws, 'm-run', { title: longSession, status: 'running', lastActivityAt: new Date().toISOString() });
+  const closed = makeAgent(ws, 'm-closed', { title: '   ', status: 'closed', lastActivityAt: new Date(Date.now() - 600_000).toISOString() });
+  await seedAndMount(page, { data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents: [running, closed] } });
+
+  const rectOfLabel = (label) => page.evaluate((target) => {
+    const el = [...document.querySelectorAll('[role="button"]')].find((node) => node.getAttribute('aria-label') === target);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+  }, label);
+  const titleRect = (text) => page.evaluate((target) => {
+    const el = [...document.querySelectorAll('span')].find((node) => node.textContent === target);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return { left: r.left, right: r.right, width: r.width, height: r.height, fontSize: style.fontSize, color: style.color, overflow: style.overflow };
+  }, text);
+  const frame = await page.locator('[data-testid="sidebar-view-frame"]').boundingBox();
+  assert.ok(frame && frame.width === 390, `390 frame: ${JSON.stringify(frame)}`);
+  const arrowRect = await rectOfLabel('展开会话 ' + longTitle);
+  assert.ok(arrowRect && arrowRect.width >= 28 && arrowRect.height >= 28, `arrow hit area >= existing row: ${JSON.stringify(arrowRect)}`);
+  assert.ok(arrowRect.right <= frame.x + frame.width + 0.5);
+  const workspaceTitle = await titleRect(longTitle);
+  assert.ok(workspaceTitle && workspaceTitle.width >= 72 && workspaceTitle.height > 0, `workspace title keeps readable width: ${JSON.stringify(workspaceTitle)}`);
+  assert.ok(workspaceTitle.right <= frame.x + frame.width + 0.5, 'workspace title never overflows the 390px frame');
+  assert.ok(await page.getByText('2 个会话 · 1 运行中', { exact: true }).isVisible());
+  await shot(page, 'r47-mobile-390-collapsed.png');
+
+  await page.getByRole('button', { name: '展开会话 ' + longTitle, exact: true }).click();
+  await sessionRow(page, '未命名会话').waitFor({ state: 'visible' });
+  const sessionTitle = await titleRect(longSession);
+  assert.ok(sessionTitle && sessionTitle.width >= 60 && sessionTitle.height > 0, `session title keeps width: ${JSON.stringify(sessionTitle)}`);
+  assert.ok(sessionTitle.right <= frame.x + frame.width + 0.5, 'session title never overflows the frame');
+  const blankTitle = await titleRect('未命名会话');
+  assert.ok(blankTitle && blankTitle.width > 0, 'blank title fallback is visible at 390');
+  const sessionRowRect = await page.evaluate(() => {
+    const row = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 修复一个非常'));
+    if (!row) return null;
+    const r = row.getBoundingClientRect();
+    return { width: r.width, height: r.height, right: r.right };
+  });
+  assert.ok(sessionRowRect && sessionRowRect.height >= 28 && sessionRowRect.width > 0, `session row hit area: ${JSON.stringify(sessionRowRect)}`);
+  assert.ok(sessionRowRect.right <= frame.x + frame.width + 0.5);
+  const timeVisible = await page.getByText('刚刚', { exact: true }).first().isVisible();
+  assert.ok(timeVisible, 'relative time remains visible at 390');
+  const menuRect = await page.getByRole('button', { name: `会话操作 ${longSession}`, exact: true }).boundingBox();
+  assert.ok(menuRect && menuRect.x >= frame.x && menuRect.x + menuRect.width <= frame.x + frame.width + 0.5, 'session menu trigger stays inside 390 frame');
+  await shot(page, 'r47-mobile-390-expanded.png');
+
+  await sessionRow(page, longSession).click();
+  await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.id === 'm-run'));
+  await page.getByRole('button', { name: `会话操作 ${longSession}`, exact: true }).click();
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+  const confirm = page.getByRole('button', { name: '确认归档并中断', exact: true });
+  await confirm.waitFor({ state: 'visible' });
+  const confirmBox = await confirm.boundingBox();
+  assert.ok(confirmBox && confirmBox.x >= 0 && confirmBox.x + confirmBox.width <= 390 && confirmBox.y + confirmBox.height <= 844, `confirm reachable at 390: ${JSON.stringify(confirmBox)}`);
+  await shot(page, 'r47-mobile-390-archive-confirm.png');
+  await confirm.click();
+  await page.waitForFunction(() => window.fixture.agentArchiveCalls.length === 1);
+  await sessionRow(page, longSession).waitFor({ state: 'detached' });
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 显示更多只限制空闲顶层会话，需处理/运行中/出错始终可见', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const p1 = makeProject('p1', '演示项目');
+  const ws = makeWorkspace(p1, 'w-many', 'running', { title: '多会话工作区' });
+  const agents = [];
+  for (let i = 1; i <= 8; i += 1) {
+    agents.push(makeAgent(ws, `idle-${i}`, { title: `空闲会话 ${i}`, status: 'idle', lastActivityAt: iso(i) }));
+  }
+  agents.push(makeAgent(ws, 'old-attention', { title: '旧需处理', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: iso(500) }));
+  agents.push(makeAgent(ws, 'old-running', { title: '旧运行中', status: 'running', lastActivityAt: iso(400) }));
+  agents.push(makeAgent(ws, 'old-error', { title: '旧出错', status: 'error', lastActivityAt: iso(180) }));
+  await seedAndMount(page, { data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents } });
+  assert.ok(await page.getByText('11 个会话 · 1 运行中', { exact: true }).isVisible());
+  await page.getByRole('button', { name: '展开会话 多会话工作区', exact: true }).click();
+  await sessionRow(page, '旧运行中').waitFor({ state: 'visible' });
+  const visibleFirst = await sessionTitlesInOrder(page);
+  assert.equal(visibleFirst.length, 8, `8 top-level rows shown: ${visibleFirst.join(',')}`);
+  for (const required of ['旧需处理', '旧运行中', '旧出错', '空闲会话 1', '空闲会话 5']) {
+    assert.ok(visibleFirst.includes(required), `${required} stays visible`);
+  }
+  for (const hidden of ['空闲会话 6', '空闲会话 7', '空闲会话 8']) {
+    assert.ok(!visibleFirst.includes(hidden), `${hidden} waits behind show more`);
+    assert.equal(await page.getByText(hidden, { exact: true }).count(), 0);
+  }
+  assert.deepEqual(visibleFirst.slice(0, 2), ['旧需处理', '旧运行中']);
+  assert.ok(visibleFirst.indexOf('空闲会话 1') < visibleFirst.indexOf('空闲会话 5'));
+  const more = page.getByRole('button', { name: '显示更多', exact: true });
+  assert.equal(await more.count(), 1);
+  await shot(page, 'r47-show-more-capped.png');
+  await more.click();
+  await page.waitForFunction(() => document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length === 11);
+  const visibleAll = await sessionTitlesInOrder(page);
+  assert.equal(visibleAll.length, 11);
+  for (const title of ['空闲会话 6', '空闲会话 7', '空闲会话 8']) assert.ok(visibleAll.includes(title));
+  assert.equal(await page.getByRole('button', { name: '显示更多', exact: true }).count(), 0);
+  await shot(page, 'r47-show-more-all.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 子会话缩进最多两级，跨主机子会话标注来自父主机并留在自己的主机', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const p1 = makeProject('p1', '演示项目');
+  const p2 = makeProject('p2', '远端项目', 'h2');
+  const local = makeWorkspace(p1, 'w-tree', 'done', { title: '树形工作区' });
+  const remote = makeWorkspace(p2, 'w-remote-tree', 'done', { title: '远端树工作区' });
+  const parent = makeAgent(local, 'parent', { title: '父会话', status: 'idle', lastActivityAt: iso(1) });
+  const child = makeAgent(local, 'child', { title: '子会话', status: 'idle', parentAgent: parent.ref, lastActivityAt: iso(2) });
+  const grandchild = makeAgent(local, 'grandchild', { title: '孙会话', status: 'idle', parentAgent: child.ref, lastActivityAt: iso(3) });
+  const great = makeAgent(local, 'great', { title: '曾孙会话', status: 'idle', parentAgent: grandchild.ref, lastActivityAt: iso(4) });
+  const other = makeAgent(local, 'other', { title: '其他会话', status: 'idle', lastActivityAt: iso(5) });
+  const bgParent = makeAgent(local, 'bg-parent', { title: '后台父会话', status: 'idle', background: true, lastActivityAt: iso(6) });
+  const bgChild = makeAgent(local, 'bg-child', { title: '后台父之子', status: 'idle', parentAgent: bgParent.ref, lastActivityAt: iso(7) });
+  const remoteParent = makeAgent(remote, 'remote-parent', { title: '远端父会话', status: 'idle', lastActivityAt: iso(8) });
+  const crossChild = makeAgent(remote, 'remote-cross', { title: '跨主机留守子会话', status: 'idle', parentAgent: parent.ref, lastActivityAt: iso(9) });
+  await seedAndMount(page, {
+    data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'online' }], projects: [p1, p2], workspaces: [local, remote], agents: [parent, child, grandchild, great, other, bgParent, bgChild, remoteParent, crossChild] },
+  });
+  await page.getByRole('button', { name: '展开会话 树形工作区', exact: true }).click();
+  await sessionRow(page, '父会话').waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: '展开会话 远端树工作区', exact: true }).click();
+  await sessionRow(page, '跨主机留守子会话').waitFor({ state: 'visible' });
+  const order = await sessionTitlesInOrder(page);
+  assert.deepEqual(order.slice(0, 4), ['父会话', '子会话', '孙会话', '曾孙会话'], `nested depth-first order: ${order.join(',')}`);
+  assert.ok(order.includes('其他会话'));
+  assert.ok(order.includes('后台父之子'), 'a child of the hidden background parent is promoted to top level');
+  assert.ok(!order.includes('后台父会话'), 'the background parent stays hidden');
+  const leftOf = async (title) => {
+    const box = await page.evaluate((t) => {
+      const el = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开会话 ${t}，`));
+      return el ? el.getBoundingClientRect().left : null;
+    }, title);
+    assert.ok(box !== null, `row ${title} present`);
+    return box;
+  };
+  const leftParent = await leftOf('父会话');
+  const leftChild = await leftOf('子会话');
+  const leftGrand = await leftOf('孙会话');
+  const leftGreat = await leftOf('曾孙会话');
+  assert.equal(Math.round(leftChild - leftParent), 12, 'direct child indents one step');
+  assert.equal(Math.round(leftGrand - leftChild), 12, 'grandchild indents a second step');
+  assert.equal(Math.round(leftGreat - leftGrand), 0, 'deeper descendants stay capped at two visual levels');
+  assert.equal(await leftOf('其他会话'), leftParent, 'top-level rows share the base indent');
+  const bgChildLeft = await leftOf('后台父之子');
+  assert.equal(bgChildLeft, leftParent, 'a child of an invisible parent is rendered as top-level');
+  const remoteBox = await page.evaluate(() => {
+    const el = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 跨主机留守子会话，'));
+    return el ? { left: el.getBoundingClientRect().left, text: el.innerText } : null;
+  });
+  assert.ok(remoteBox && remoteBox.text.includes('来自 主机一'), 'cross-host child is labelled with the parent host label');
+  const remoteParentLeft = await leftOf('远端父会话');
+  assert.equal(remoteBox.left, remoteParentLeft, 'cross-host child stays top-level in its own workspace');
+  assert.equal(await page.getByRole('button', { name: /^打开会话 跨主机留守子会话，空闲，来自 主机一/ }).count(), 1);
+  await shot(page, 'r47-nesting.png');
   assert.deepEqual(errors, []);
   await page.close();
 });
@@ -639,6 +982,534 @@ test('G3-RWS-01: AnchorMenu stays visible (opacity=1) when anchor moves with unc
   assert.ok(switched, 'anchor menu must stay mounted after mode switch');
   assert.equal(switched.opacity, '1', `switched menu must not lock at opacity:0: ${JSON.stringify(switched)}`);
 
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 搜索命中会话标题自动展开所属工作区，清空恢复原折叠且不写偏好', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const p1 = makeProject('p1', '演示项目');
+  const front = makeWorkspace(p1, 'w-front', 'done', { title: '前端工程', lastActivityAt: iso(1) });
+  const backend = makeWorkspace(p1, 'w-backend', 'done', { title: '后端工程', lastActivityAt: iso(2) });
+  const agents = [
+    makeAgent(front, 'f-target', { title: '修复登录超时', status: 'idle', lastActivityAt: iso(200) }),
+    makeAgent(backend, 'b-deploy', { title: '部署脚本', status: 'idle', lastActivityAt: iso(1) }),
+  ];
+  for (let i = 1; i <= 7; i += 1) {
+    agents.push(makeAgent(front, `f-recent-${i}`, { title: `日常任务 ${i}`, status: 'idle', lastActivityAt: iso(i) }));
+  }
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ expandedWorkspaceSessions: [backend.ref.key] }),
+    data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [front, backend], agents },
+  });
+  // Original state: backend is saved-expanded, front is collapsed.
+  await sessionRow(page, '部署脚本').waitFor({ state: 'visible' });
+  assert.equal(await sessionRow(page, '修复登录超时').count(), 0);
+  assert.equal(await sessionRow(page, '日常任务 1').count(), 0);
+  const savesBefore = await page.evaluate(() => window.fixture.saveCalls.length);
+  const search = page.getByRole('textbox', { name: '搜索主机与工作区' });
+  await search.fill('登录');
+  await sessionRow(page, '修复登录超时').waitFor({ state: 'visible' });
+  assert.ok(await page.getByText('前端工程', { exact: true }).isVisible(), 'the owning workspace appears for a title-only hit');
+  assert.equal(await page.getByText('后端工程', { exact: true }).count(), 0, 'non-matching workspace disappears while searching');
+  assert.equal(await sessionRow(page, '日常任务 1').count(), 0, 'title-only search only renders matching sessions');
+  assert.equal(await page.getByRole('button', { name: '折叠会话 前端工程', exact: true }).count(), 1, 'matched workspace is auto-expanded');
+  assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), savesBefore, 'search auto-expansion writes no preference');
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [backend.ref.key]);
+  await shot(page, 'r47-search-title-hit.png');
+
+  // A no-hit query keeps the empty state, still without touching preferences.
+  await search.fill('绝对不存在的会话标题');
+  await page.waitForFunction(() => !document.body.innerText.includes('修复登录超时') && !document.body.innerText.includes('前端工程'));
+  assert.equal(await sessionOpenCount(page), 0);
+  assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), savesBefore);
+
+  await page.getByRole('button', { name: '清空搜索', exact: true }).click();
+  await sessionRow(page, '部署脚本').waitFor({ state: 'visible' });
+  assert.equal(await sessionRow(page, '修复登录超时').count(), 0, 'the auto-expanded workspace returns to collapsed');
+  assert.equal(await sessionRow(page, '日常任务 1').count(), 0);
+  assert.ok(await page.getByRole('button', { name: '展开会话 前端工程', exact: true }).isVisible(), 'front is collapsed again after clearing search');
+  assert.ok(await page.getByRole('button', { name: '折叠会话 后端工程', exact: true }).isVisible(), 'the saved-expanded workspace stays expanded');
+  assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), savesBefore, 'clearing search writes no preference');
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [backend.ref.key]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 设置页显示后台会话开关默认关闭并持久化，开启后展示后台会话', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const p1 = makeProject('p1', '演示项目');
+  const mixed = makeWorkspace(p1, 'w-mixed', 'running', { title: '混合工作区' });
+  const onlyBg = makeWorkspace(p1, 'w-only-bg', 'running', { title: '仅后台工作区' });
+  const normal = makeAgent(mixed, 'mx-normal', { title: '普通会话', status: 'idle', lastActivityAt: iso(1) });
+  const helper = makeAgent(mixed, 'mx-bg', { title: '后台帮手', status: 'running', background: true, lastActivityAt: iso(2) });
+  const lonely = makeAgent(onlyBg, 'bg-only', { title: '孤立后台会话', status: 'running', background: true, lastActivityAt: iso(3) });
+  await seedAndMount(page, {
+    data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [mixed, onlyBg], agents: [normal, helper, lonely] },
+  });
+  assert.ok(await page.getByText('1 个会话', { exact: true }).isVisible(), 'only the normal session is counted while background sessions are off');
+  assert.equal(await page.getByRole('button', { name: '展开会话 仅后台工作区', exact: true }).count(), 0, 'a workspace with no visible sessions shows no arrow');
+  assert.equal(await page.getByText('仅后台工作区', { exact: true }).count(), 1, 'the workspace row itself is still present');
+  await mountSettings(page);
+  const toggle = page.getByRole('switch', { name: '显示后台会话', exact: true });
+  assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+  assert.ok(await page.getByText('后台帮手', { exact: true }).count() === 0);
+  await toggle.click();
+  await page.waitForFunction(() => window.fixture.settings.values.showBackgroundSessions === true);
+  assert.equal(await page.getByRole('switch', { name: '显示后台会话', exact: true }).getAttribute('aria-checked'), 'true');
+  await page.getByText('2 个会话 · 1 运行中', { exact: true }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: '展开会话 混合工作区', exact: true }).click();
+  await sessionRow(page, '后台帮手').waitFor({ state: 'visible' });
+  assert.ok(await sessionRow(page, '普通会话').isVisible());
+  assert.ok(await page.getByRole('button', { name: '展开会话 仅后台工作区', exact: true }).isVisible(), 'the background-only workspace gains an arrow once its session is visible');
+  await page.getByRole('button', { name: '展开会话 仅后台工作区', exact: true }).click();
+  await sessionRow(page, '孤立后台会话').waitFor({ state: 'visible' });
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [mixed.ref.key, onlyBg.ref.key]);
+  assert.ok(await page.evaluate(() => window.fixture.saveCalls.some((call) => call.values.showBackgroundSessions === true)));
+  await shot(page, 'r47-background-sessions-on.png');
+  // Turning the setting off again hides both background rows and removes the arrow of the background-only workspace.
+  await toggle.click();
+  await page.waitForFunction(() => window.fixture.settings.values.showBackgroundSessions === false);
+  await page.waitForFunction(() => !document.body.innerText.includes('后台帮手') && !document.body.innerText.includes('孤立后台会话'));
+  assert.equal(await page.getByRole('button', { name: '展开会话 仅后台工作区', exact: true }).count(), 0);
+  assert.ok(await page.getByRole('button', { name: '折叠会话 混合工作区', exact: true }).isVisible(), 'the mixed workspace stays expanded for its visible normal session');
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [mixed.ref.key, onlyBg.ref.key]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 归档失败保留菜单且不自动重发，结果未知时只发一次并明确提示', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const p1 = makeProject('p1', '演示项目');
+  const ws = makeWorkspace(p1, 'w-fail', 'done', { title: '归档测试工作区' });
+  const target = makeAgent(ws, 'fail-target', { title: '待归档会话', status: 'idle', lastActivityAt: new Date().toISOString() });
+  await seedAndMount(page, { data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents: [target] } });
+  await page.getByRole('button', { name: '展开会话 归档测试工作区', exact: true }).click();
+  await sessionRow(page, '待归档会话').waitFor({ state: 'visible' });
+
+  // Known rejection: toast is funneled, confirm panel stays open, no automatic retry.
+  await page.evaluate(() => {
+    window.fixture.agentArchiveImpl = async () => { throw new Error('archive rejected by host policy'); };
+  });
+  await page.getByRole('button', { name: '会话操作 待归档会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'error' && toast.message.includes('archive rejected by host policy')));
+  const knownToast = await page.evaluate(() => window.fixture.toasts.find((toast) => toast.kind === 'error').message);
+  assert.ok(knownToast.startsWith('操作失败：'), `known failure gains the funnel prefix: ${knownToast}`);
+  await page.waitForTimeout(350);
+  assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 1, 'a rejected archive is never retried automatically');
+  assert.ok(await page.getByText('归档会话「待归档会话」？', { exact: true }).isVisible(), 'the confirmation panel remains open after a known failure');
+  assert.ok(await page.getByRole('button', { name: '确认归档', exact: true }).isEnabled(), 'manual retry stays possible for a definite failure');
+  assert.ok(await sessionRow(page, '待归档会话').isVisible());
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+
+  // Unknown outcome: timeout after send -> explicit unknown message, one call only, no resubmit.
+  await page.evaluate(() => {
+    window.fixture.agentArchiveImpl = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      throw Object.assign(new Error('Request timed out'), { code: 'DAEMON_CONNECTION_LOST' });
+    };
+  });
+  await page.getByRole('button', { name: '会话操作 待归档会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByText('归档中...', { exact: true }).waitFor({ state: 'visible' });
+  const unknown = '归档结果未知，未自动重发，请刷新核对会话状态。';
+  await page.waitForFunction((message) => window.fixture.toasts.some((toast) => toast.kind === 'error' && toast.message === message), unknown);
+  await page.getByText(unknown, { exact: true }).first().waitFor({ state: 'visible' });
+  const blocked = page.getByRole('button', { name: '结果未知', exact: true });
+  await blocked.waitFor({ state: 'visible' });
+  assert.equal(await blocked.getAttribute('aria-disabled'), 'true', 'unknown outcome disables resubmission');
+  await page.waitForTimeout(400);
+  assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 2, 'only the manual first attempt plus the unknown-outcome attempt were sent');
+  assert.ok(await sessionRow(page, '待归档会话').isVisible(), 'an unknown outcome never pretends the session was archived');
+  await shot(page, 'r47-archive-unknown-outcome.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 主机离线列出缓存会话，跳转/归档失败可读不白屏', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const p1 = makeProject('p1', '演示项目');
+  const p2 = makeProject('p2', '离线项目', 'h2');
+  const online = makeWorkspace(p1, 'w-online', 'done', { title: '在线工作区' });
+  const offline = makeWorkspace(p2, 'w-offline', 'done', { title: '离线工作区' });
+  const onlineAgent = makeAgent(online, 'on-1', { title: '在线会话', status: 'idle', lastActivityAt: new Date().toISOString() });
+  const offlineAgent = makeAgent(offline, 'off-1', { title: '离线缓存会话', status: 'closed', lastActivityAt: new Date(Date.now() - 120_000).toISOString() });
+  await seedAndMount(page, {
+    data: {
+      hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'offline' }],
+      projects: [p1, p2], workspaces: [online, offline], agents: [onlineAgent, offlineAgent],
+    },
+  });
+  assert.ok(await page.getByText('离线', { exact: true }).first().isVisible(), 'the offline host header names its status');
+  await page.getByRole('button', { name: '展开会话 离线工作区', exact: true }).click();
+  await sessionRow(page, '离线缓存会话').waitFor({ state: 'visible' });
+  assert.ok(((await sessionRow(page, '离线缓存会话').getAttribute('aria-label')) ?? '').includes('，空闲，'), 'cached closed session still presents as idle while offline');
+  await page.evaluate(() => {
+    window.fixture.openAgentImpl = () => { throw new Error('Paseo host is disconnected: h2'); };
+  });
+  await sessionRow(page, '离线缓存会话').click();
+  await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'error' && toast.message.includes('Paseo host is disconnected: h2')));
+  assert.ok(await page.getByText('离线缓存会话', { exact: true }).isVisible(), 'the UI stays alive after a failed cross-host jump');
+  assert.ok(await page.getByRole('button', { name: '展开会话 在线工作区', exact: true }).isVisible());
+
+  await page.evaluate(() => {
+    window.fixture.agentArchiveImpl = async () => { throw new Error('Paseo host is disconnected: h2'); };
+  });
+  await page.getByRole('button', { name: '会话操作 离线缓存会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'error' && toast.message.includes('操作失败：Paseo host is disconnected: h2')));
+  assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 1);
+  assert.ok(await page.getByText('归档会话「离线缓存会话」？', { exact: true }).isVisible(), 'offline archive failure keeps the menu usable');
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await shot(page, 'r47-offline-host.png');
+
+  // Reconnect: the same expanded workspace survives, and session updates refresh in place.
+  await page.evaluate(() => {
+    window.fixture.openAgentImpl = null;
+    window.fixture.seed({ hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'online' }] });
+  });
+  await page.waitForFunction(() => ![...document.querySelectorAll('span')].some((node) => node.textContent === '离线'));
+  assert.ok(await sessionRow(page, '离线缓存会话').isVisible(), 'expanded state survives an offline -> online transition');
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [offline.ref.key]);
+  await page.evaluate(() => {
+    const updated = window.fixture.agents.map((agent) => agent.id === 'off-1' ? { ...agent, title: '重连后的会话标题', status: 'running' } : agent);
+    window.fixture.seed({ agents: updated });
+  });
+  await page.waitForFunction(() => document.body.innerText.includes('重连后的会话标题'));
+  assert.ok(((await sessionRow(page, '重连后的会话标题').getAttribute('aria-label')) ?? '').includes('，运行中，'));
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [offline.ref.key]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const nowIso = new Date().toISOString();
+  const p1 = makeProject('p1', '演示项目');
+  const pinned = makeWorkspace(p1, 'w-pinned', 'running', { title: '置顶工作区', pinnedAt: nowIso, lastPromptAt: nowIso });
+  const waiting = makeWorkspace(p1, 'w-waiting', 'waiting', { title: '状态工作区', lastActivityAt: nowIso });
+  const pRun = makeAgent(pinned, 'p-run', { title: '置顶运行', status: 'running', lastActivityAt: nowIso });
+  const pAttention = makeAgent(pinned, 'p-attention', { title: '置顶需处理', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: nowIso });
+  const pClosed = makeAgent(pinned, 'p-closed', { title: '置顶休眠', status: 'closed', lastActivityAt: nowIso });
+  const sAttention = makeAgent(waiting, 's-attention', { title: '状态需处理', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: nowIso });
+  const sClosed = makeAgent(waiting, 's-closed', { title: '状态空闲', status: 'closed', lastActivityAt: nowIso });
+  await seedAndMount(page, {
+    data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [pinned, waiting], agents: [pRun, pAttention, pClosed, sAttention, sClosed] },
+  });
+
+  // --- host view + pinned section (same WorkspaceRow rendered twice for one workspace) ---
+  assert.equal(await page.getByRole('button', { name: '展开会话 置顶工作区', exact: true }).count(), 2, 'pinned and project sections both expose the arrow');
+  assert.equal(await page.evaluate(() => [...document.querySelectorAll('span')].filter((node) => node.textContent.startsWith('3 个会话 · 1 运行中')).length), 2, 'both copies carry the same summary');
+  assert.equal(await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).count(), 1);
+  assert.equal(await page.getByText('2 个会话', { exact: true }).count(), 1, 'waiting workspace summary has no running part');
+  await page.getByRole('button', { name: '展开会话 置顶工作区', exact: true }).first().click();
+  await sessionRow(page, '置顶运行').first().waitFor({ state: 'visible' });
+  assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 2, 'both copies reveal the same sessions');
+  assert.equal(await page.getByRole('button', { name: /^打开会话 置顶需处理，/ }).count(), 2);
+  assert.equal(await page.getByRole('button', { name: /^打开会话 置顶休眠，/ }).count(), 2);
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [pinned.ref.key]);
+
+  const tokens = await page.evaluate(() => {
+    const workspaceButton = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 置顶工作区，'));
+    const sessionButton = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 置顶运行，'));
+    const wsTitle = [...workspaceButton.querySelectorAll('span')].find((node) => node.textContent === '置顶工作区');
+    const sessTitle = [...sessionButton.querySelectorAll('span')].find((node) => node.textContent === '置顶运行');
+    const time = [...sessionButton.querySelectorAll('span')].find((node) => node.textContent === '刚刚');
+    const wsStyle = getComputedStyle(wsTitle);
+    const sessStyle = getComputedStyle(sessTitle);
+    const timeStyle = getComputedStyle(time);
+    return {
+      ws: { fontSize: wsStyle.fontSize, lineHeight: wsStyle.lineHeight, color: wsStyle.color },
+      sess: { fontSize: sessStyle.fontSize, lineHeight: sessStyle.lineHeight, color: sessStyle.color },
+      time: { fontSize: timeStyle.fontSize, lineHeight: timeStyle.lineHeight, color: timeStyle.color },
+      wsRowHeight: workspaceButton.getBoundingClientRect().height,
+      sessionRowHeight: sessionButton.getBoundingClientRect().height,
+    };
+  });
+  assert.deepEqual(tokens.sess, tokens.ws, `session title uses the same host tokens as the workspace row: ${JSON.stringify(tokens)}`);
+  assert.equal(tokens.ws.color, 'rgb(9, 9, 11)', 'foreground token from the host theme');
+  assert.equal(tokens.time.color, 'rgb(113, 113, 122)', 'muted foreground token from the host theme');
+  assert.ok(parseFloat(tokens.time.fontSize) < parseFloat(tokens.sess.fontSize), 'relative time uses the smaller secondary size');
+  assert.ok(tokens.sessionRowHeight >= 28 && tokens.wsRowHeight >= 28, `row heights keep the existing minimum: ${JSON.stringify(tokens)}`);
+  const hostIcons = await page.evaluate(() => {
+    const pick = (title) => {
+      const row = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开会话 ${title}，`));
+      return {
+        icons: [...row.querySelectorAll('[data-icon]')].map((node) => node.getAttribute('data-icon')),
+        spinner: row.querySelectorAll('[data-activity-indicator="true"]').length,
+      };
+    };
+    return { run: pick('置顶运行'), attention: pick('置顶需处理'), closed: pick('置顶休眠') };
+  });
+  assert.equal(hostIcons.run.spinner, 1);
+  assert.ok(hostIcons.attention.icons.includes('AlertCircle'));
+  assert.ok(hostIcons.closed.icons.includes('Circle') && !hostIcons.closed.icons.includes('X') && hostIcons.closed.spinner === 0);
+  await shot(page, 'r47-views-host.png');
+
+  // --- status view ---
+  await page.getByRole('button', { name: '按状态', exact: true }).click();
+  await page.getByRole('button', { name: '切换状态 等待中', exact: true }).waitFor({ state: 'visible' });
+  // Pinned workspace remains in the pinned section and stays expanded through the shared preference key.
+  assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 1, 'pinned stays expanded in the pinned section of status view');
+  assert.ok(await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).isVisible(), 'status group exposes the same arrow');
+  assert.ok(await page.evaluate(() => [...document.querySelectorAll('span')].some((node) => node.textContent.startsWith('2 个会话'))), 'status group workspace carries the same summary');
+  await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).click();
+  await sessionRow(page, '状态需处理').waitFor({ state: 'visible' });
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [pinned.ref.key, waiting.ref.key]);
+  const statusIcons = await page.evaluate(() => {
+    const pick = (title) => {
+      const row = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开会话 ${title}，`));
+      return [...row.querySelectorAll('[data-icon]')].map((node) => node.getAttribute('data-icon'));
+    };
+    return { attention: pick('状态需处理'), closed: pick('状态空闲') };
+  });
+  assert.ok(statusIcons.attention.includes('AlertCircle'));
+  assert.ok(statusIcons.closed.includes('Circle') && !statusIcons.closed.includes('X'));
+  assert.equal(await page.getByRole('button', { name: '会话操作 状态需处理', exact: true }).count(), 1, 'status view exposes the same session menu trigger');
+  assert.equal(await page.getByRole('button', { name: '会话操作 置顶运行', exact: true }).count(), 1, 'pinned section exposes the same session menu trigger');
+  await sessionRow(page, '状态空闲').click();
+  await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.key === '["h1","s-closed"]'));
+  await page.getByRole('button', { name: '会话操作 状态需处理', exact: true }).click();
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).waitFor({ state: 'visible' });
+  assert.ok(await page.getByRole('menuitem', { name: '打开', exact: true }).isVisible());
+  assert.ok(await page.getByRole('menuitem', { name: '复制会话 ID', exact: true }).isVisible());
+  await shot(page, 'r47-views-status.png');
+  await page.getByRole('button', { name: '关闭菜单', exact: true }).click();
+
+  // --- back to host view: both expanded keys survive the view switch ---
+  await page.getByRole('button', { name: '按主机', exact: true }).click();
+  await page.getByRole('button', { name: /^切换项目 演示项目/ }).waitFor({ state: 'visible' });
+  await sessionRow(page, '置顶运行').first().waitFor({ state: 'visible' });
+  assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 2, 'pinned workspace is still expanded in both host-view copies');
+  await sessionRow(page, '状态需处理').waitFor({ state: 'visible' });
+  assert.equal(await page.getByRole('button', { name: /^打开会话 状态空闲，/ }).count(), 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [pinned.ref.key, waiting.ref.key]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 会话增删不改变展开状态，重新挂载后从偏好恢复展开', { timeout: 90000 }, async () => {
+  const { page, errors } = await openPage();
+  const now = Date.now();
+  const p1 = makeProject('p1', '演示项目');
+  const ws = makeWorkspace(p1, 'w-stable', 'done', { title: '稳定工作区' });
+  const keep = makeAgent(ws, 'keep', { title: '会保留的会话', status: 'idle', lastActivityAt: new Date(now - 60_000).toISOString() });
+  const remove = makeAgent(ws, 'remove', { title: '将被归档的会话', status: 'idle', lastActivityAt: new Date(now - 120_000).toISOString() });
+  await seedAndMount(page, { data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents: [keep, remove] } });
+  await page.getByRole('button', { name: '展开会话 稳定工作区', exact: true }).click();
+  await sessionRow(page, '会保留的会话').waitFor({ state: 'visible' });
+  const expandedKey = ws.ref.key;
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [expandedKey]);
+
+  // Delete one session through the real archive flow.
+  await page.getByRole('button', { name: '会话操作 将被归档的会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await sessionRow(page, '将被归档的会话').waitFor({ state: 'detached' });
+  assert.ok(await sessionRow(page, '会保留的会话').isVisible(), 'remaining session stays visible after a sibling is deleted');
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [expandedKey]);
+  assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), 1, 'archiving a session writes no preference save');
+
+  // Add a new session: the workspace stays expanded and the new row appears immediately.
+  await page.evaluate(() => {
+    const controls = window.fixture;
+    const template = controls.agents[0];
+    const added = {
+      ...template,
+      ref: { kind: 'agent', key: '["h1","added"]', hostId: 'h1', id: 'added' },
+      id: 'added',
+      title: '新加入的会话',
+      status: 'running',
+      lastActivityAt: new Date().toISOString(),
+    };
+    controls.seed({ agents: [...controls.agents, added] });
+  });
+  await sessionRow(page, '新加入的会话').waitFor({ state: 'visible' });
+  assert.ok(await sessionRow(page, '会保留的会话').isVisible());
+  await page.getByText('2 个会话 · 1 运行中', { exact: true }).waitFor({ state: 'visible' });
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [expandedKey]);
+  assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), 1, 'adding a session writes no preference save');
+  await shot(page, 'r47-session-added.png');
+
+  // Remount (simulated restart): expanded state is restored from the saved device preference.
+  await page.evaluate(() => { window.fixture.mount(); });
+  await sessionRow(page, '新加入的会话').waitFor({ state: 'visible' });
+  assert.ok(await sessionRow(page, '会保留的会话').isVisible(), 'saved expansion is restored after remount');
+  assert.ok(await page.getByRole('button', { name: '折叠会话 稳定工作区', exact: true }).isVisible());
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [expandedKey]);
+  await shot(page, 'r47-remount-restored.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('R47: 真实浏览器性能——4 主机 200 工作区 1000 会话渲染与单会话重渲染范围', { timeout: 120000 }, async () => {
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  const metrics = await page.evaluate(async () => {
+    const controls = window.fixture;
+    const now = Date.now();
+    const hosts = Array.from({ length: 4 }, (_, h) => ({ serverId: `h${h + 1}`, label: `主机 ${h + 1}`, status: 'online' }));
+    const projects = [];
+    const workspaces = [];
+    const agents = [];
+    let seq = 0;
+    for (let h = 0; h < 4; h += 1) {
+      const hostId = `h${h + 1}`;
+      const project = {
+        ref: { kind: 'project', key: JSON.stringify([hostId, 'p1']), hostId, id: 'p1' },
+        hostId, displayName: `项目 ${h + 1}`, rootPath: `/work/h${h + 1}`, kind: 'git', iconRevision: null,
+      };
+      projects.push(project);
+      for (let w = 0; w < 50; w += 1) {
+        const wid = `w${w + 1}`;
+        const title = `工作区 ${h + 1}-${w + 1}`;
+        const ws = {
+          ref: { kind: 'workspace', key: JSON.stringify([hostId, wid]), hostId, id: wid },
+          hostId, project: project.ref, pinnedAt: null, labels: [], background: false, branch: null,
+          createdAt: new Date(now - 3_600_000).toISOString(), lastPromptAt: null, parentAgent: null, parentWorkspace: null,
+          indicator: 'done', indicatorLabel: null, id: wid, projectId: 'p1', projectDisplayName: project.displayName,
+          projectRootPath: project.rootPath, directory: project.rootPath, projectKind: 'git', kind: 'worktree',
+          name: title, title, status: 'done', statusEnteredAt: null, archivingAt: null, diffStat: null, metadata: {},
+        };
+        workspaces.push(ws);
+        for (let a = 0; a < 5; a += 1) {
+          seq += 1;
+          const aid = `a${seq}`;
+          const stamp = new Date(now - seq * 1000).toISOString();
+          agents.push({
+            ref: { kind: 'agent', key: JSON.stringify([hostId, aid]), hostId, id: aid },
+            hostId, workspace: ws.ref, parentAgent: null, id: aid, workspaceId: wid, provider: 'fake',
+            status: 'idle', backgroundWork: { count: 0 }, background: false,
+            createdAt: stamp, updatedAt: stamp, lastActivityAt: stamp,
+            title: `会话 ${h + 1}-${w + 1}-${a + 1}`, cwd: ws.directory, model: null, currentModeId: null,
+            thinkingOptionId: null, requiresAttention: false, attentionReason: null, parentAgentId: null, labels: {}, metadata: {},
+          });
+        }
+      }
+    }
+    const settingsValues = {
+      viewMode: 'host', sort: 'recent', direction: 'desc', runningFirst: true,
+      showBackgroundWorkspaces: false, collapsedHosts: [], collapsedProjects: [], collapsedGroups: [],
+      showBackgroundSessions: false, expandedWorkspaceSessions: workspaces.map((ws) => ws.ref.key), textSize: 'auto',
+    };
+    const summarizeLog = () => {
+      const counts = {};
+      for (const label of controls.renderLog ?? []) {
+        if (typeof label !== 'string') continue;
+        const bucket =
+          label.startsWith('打开会话 ') ? 'sessionOpen'
+            : label.startsWith('会话操作 ') ? 'sessionMenu'
+              : label.startsWith('打开工作区 ') ? 'workspaceOpen'
+                : label.startsWith('展开会话 ') ? 'workspaceArrow'
+                  : label.startsWith('折叠会话 ') ? 'workspaceArrow'
+                    : label.startsWith('工作区操作 ') ? 'workspaceMenu'
+                      : null;
+        if (bucket) counts[bucket] = (counts[bucket] ?? 0) + 1;
+      }
+      return counts;
+    };
+    controls.useAgentsCalls = 0;
+    controls.renderLog = [];
+    const mountStart = performance.now();
+    controls.seed({ hosts, projects, workspaces, agents, settingsValues });
+    controls.mount();
+    await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('mount did not reach 1000 session rows')), 45000);
+      const check = () => {
+        if (document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length === 1000) {
+          clearTimeout(deadline);
+          requestAnimationFrame(resolve);
+        } else {
+          requestAnimationFrame(check);
+        }
+      };
+      check();
+    });
+    const mountMs = performance.now() - mountStart;
+    const initial = {
+      mountMs,
+      renders: summarizeLog(),
+      useAgentsCalls: controls.useAgentsCalls,
+      domSessionRows: document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length,
+      domWorkspaceRows: document.querySelectorAll('[role="button"][aria-label^="打开工作区 "]').length,
+    };
+
+    // Single-session state change: a501 is the first session of workspace 1-4 on host 2.
+    controls.renderLog = [];
+    controls.useAgentsCalls = 0;
+    const updated = controls.agents.map((agent) => agent.id === 'a501'
+      ? { ...agent, status: 'running', lastActivityAt: new Date().toISOString() }
+      : agent);
+    const updateStart = performance.now();
+    controls.seed({ agents: updated });
+    await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('single-session update did not commit')), 15000);
+      const check = () => {
+        if (document.body.innerText.includes('5 个会话 · 1 运行中')) {
+          clearTimeout(deadline);
+          requestAnimationFrame(resolve);
+        } else {
+          requestAnimationFrame(check);
+        }
+      };
+      check();
+    });
+    const updateMs = performance.now() - updateStart;
+    const update = { updateMs, renders: summarizeLog(), useAgentsCalls: controls.useAgentsCalls };
+
+    // Collapse one workspace: its five session rows must disappear from the DOM.
+    controls.renderLog = null;
+    const before = document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length;
+    const arrow = [...document.querySelectorAll('[role="button"]')].find((node) => node.getAttribute('aria-label') === '折叠会话 工作区 1-1');
+    arrow.click();
+    await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('collapse did not remove rows')), 15000);
+      const check = () => {
+        if (document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length === before - 5) {
+          clearTimeout(deadline);
+          requestAnimationFrame(resolve);
+        } else {
+          requestAnimationFrame(check);
+        }
+      };
+      check();
+    });
+    const collapsed = {
+      before,
+      after: document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length,
+      collapsedWorkspaceSessionRows: [...document.querySelectorAll('[role="button"][aria-label^="打开会话 "]')]
+        .filter((node) => node.closest('[data-testid="sidebar-view-frame"]') && node.innerText.includes('会话 1-1-')).length,
+    };
+    return {
+      dataset: { hosts: hosts.length, workspaces: workspaces.length, sessions: agents.length },
+      initial, update, collapsed,
+    };
+  });
+  console.log(`[R47-PERF] ${JSON.stringify(metrics)}`);
+  await shot(page, 'r47-performance-1000.png');
+  assert.deepEqual(metrics.dataset, { hosts: 4, workspaces: 200, sessions: 1000 });
+  assert.equal(metrics.initial.domSessionRows, 1000);
+  assert.equal(metrics.initial.domWorkspaceRows, 200);
+  assert.equal(metrics.initial.useAgentsCalls, 1, 'the whole tree uses one session subscription on mount');
+  assert.equal(metrics.initial.renders.sessionOpen, 1000, 'each expanded session row renders once on mount');
+  assert.equal(metrics.initial.renders.workspaceOpen, 200, 'each workspace row renders once on mount');
+  assert.equal(metrics.update.useAgentsCalls, 1, 'one session subscription after a single session update');
+  assert.equal(metrics.update.renders.sessionOpen, 1, 'only the changed session row re-renders');
+  assert.equal(metrics.update.renders.sessionMenu, 1, 'only the changed row menu trigger re-renders');
+  assert.equal(metrics.update.renders.workspaceOpen, 1, 'only the owning workspace row re-renders for its summary');
+  assert.equal(metrics.update.renders.workspaceArrow, 1);
+  assert.equal(metrics.collapsed.before, 1000);
+  assert.equal(metrics.collapsed.after, 995);
+  assert.equal(metrics.collapsed.collapsedWorkspaceSessionRows, 0, 'a collapsed workspace renders no session rows');
+  assert.ok(metrics.initial.mountMs > 0 && metrics.initial.mountMs < 30000, `mount time ${metrics.initial.mountMs}`);
+  assert.ok(metrics.update.updateMs > 0 && metrics.update.updateMs < 5000, `update time ${metrics.update.updateMs}`);
   assert.deepEqual(errors, []);
   await page.close();
 });

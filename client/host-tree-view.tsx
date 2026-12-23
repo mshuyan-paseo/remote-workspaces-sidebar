@@ -4,13 +4,15 @@
 // @getpaseo/client is a devDependency absent from managed installs (npm ci --omit=dev) and a
 // type-only import of it hard-fails the host compile (dispatch 34-S1 addendum managed simulation).
 import type { WorkspaceArchiveWarning } from "@getpaseo/protocol/messages";
-import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
+  type AgentRef,
   type PluginHostSummary,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
   getPaseoClient,
+  useAgent,
   useAgents,
   useHosts,
   usePaseo,
@@ -22,7 +24,7 @@ import {
   useWorkspaces,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { formatUiError } from "../shared/ui-error.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
@@ -37,6 +39,28 @@ import {
   View,
 } from "react-native";
 import { removeProjectRpc } from "../shared/contracts.ts";
+import {
+  type SessionIndexCache,
+  type SessionNode,
+  type SessionRowSnapshot,
+  type SessionStatusKind,
+  type SessionTree,
+  type WorkspaceSessionsView,
+  MAX_SESSION_INDENT_DEPTH,
+  SESSION_ARCHIVE_UNKNOWN_MESSAGE,
+  allocateVisibleRoots,
+  buildSessionIndex,
+  classifySessionArchiveError,
+  decodeSessionSnapshot,
+  encodeSessionGroup,
+  formatRelativeTime,
+  formatSessionSummary,
+  sessionArchiveWarning,
+  sessionDisplayTitle,
+  sessionOriginHostId,
+  sessionStatusKind,
+  sessionStatusLabel,
+} from "./session-model.ts";
 import {
   type AnchorRect,
   AnchorCompactButton,
@@ -74,6 +98,7 @@ import {
   isHostOnline,
   isVisibleWorkspace,
   matchesProjectQuery,
+  matchesTerms,
   matchesWorkspaceQuery,
   parseSearchTerms,
   partitionWorkspaceGroups,
@@ -93,6 +118,8 @@ type MenuAction =
     }
   | { target: "workspace"; kind: "rename"; ref: WorkspaceRef; draft: string; anchor: AnchorRect }
   | { target: "workspace"; kind: "archive"; ref: WorkspaceRef; anchor: AnchorRect }
+  | { target: "session"; kind: "menu"; ref: AgentRef; anchor: AnchorRect }
+  | { target: "session"; kind: "archive"; ref: AgentRef; anchor: AnchorRect }
   | {
       target: "project";
       kind: "menu";
@@ -288,6 +315,8 @@ interface WorkspaceRowSelection {
   hostId: string;
   /** Null for projectless workspaces (Paseo 0.21.4); never rendered as "null". */
   projectDisplayName: string | null;
+  /** Same searchable fields as matchesWorkspaceQuery, captured once per snapshot. */
+  searchHaystack: string;
 }
 
 function selectWorkspaceRow(workspace: PluginWorkspaceSnapshot): WorkspaceRowSelection {
@@ -301,6 +330,15 @@ function selectWorkspaceRow(workspace: PluginWorkspaceSnapshot): WorkspaceRowSel
     background: workspace.background,
     hostId: workspace.hostId,
     projectDisplayName: (workspace.projectDisplayName as string | null) ?? null,
+    searchHaystack: [
+      workspace.projectDisplayName ?? "",
+      workspace.projectRootPath ?? "",
+      workspace.directory,
+      workspace.title ?? "",
+      workspace.name,
+      workspace.branch ?? "",
+      workspace.labels.join(" "),
+    ].join(" "),
   };
 }
 
@@ -319,7 +357,314 @@ function shallowEqualSelection(
   return true;
 }
 
-function WorkspaceRow({
+const SESSION_BASE_INDENT = 22;
+const SESSION_INDENT_STEP = 12;
+
+function SessionStatusIcon({
+  kind,
+  theme,
+}: {
+  kind: SessionStatusKind;
+  theme: PluginSidebarViewProps["theme"];
+}) {
+  const fs = useScaleSize();
+  if (kind === "running") return <StatusGlyph indicator="running" theme={theme} size="row" />;
+  if (kind === "needs_attention") return <StatusGlyph indicator="needs_input" theme={theme} size="row" />;
+  if (kind === "error") return <StatusGlyph indicator="failed" theme={theme} size="row" />;
+  const boxSize = Math.max(16, fs(16));
+  if (kind === "initializing") {
+    const scale = Math.min(0.85, Math.max(0.64, fs(14) / 20));
+    return (
+      <View style={{ width: boxSize, height: boxSize, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+        <ActivityIndicator
+          size="small"
+          color={theme.colors.foregroundMuted}
+          style={{ transform: [{ scale }] }}
+        />
+      </View>
+    );
+  }
+  // Idle and closed share one calm neutral glyph: closed means "not loaded in
+  // memory", never an error cross and never the finished/done check.
+  return (
+    <View style={{ width: boxSize, height: boxSize, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+      <Icon name="Circle" size={Math.max(11, fs(12))} color={theme.colors.foregroundMuted} />
+    </View>
+  );
+}
+
+interface SessionRowProps {
+  session: SessionRowSnapshot;
+  depth: number;
+  compact: boolean;
+  theme: PluginSidebarViewProps["theme"];
+  onOpenSession: (ref: AgentRef) => void;
+  hostLabels: ReadonlyMap<string, string>;
+  nowMs: number;
+  onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
+}
+
+const SessionRow = memo(function SessionRow({
+  session,
+  depth,
+  compact,
+  theme,
+  onOpenSession,
+  hostLabels,
+  nowMs,
+  onOpenMenu,
+}: SessionRowProps) {
+  const fs = useScaleSize();
+  const menuTriggerRef = useRef<View>(null);
+  const title = sessionDisplayTitle(session);
+  const kind = sessionStatusKind(session);
+  const statusLabel = sessionStatusLabel(session);
+  const originHostId = sessionOriginHostId(session);
+  const originLabel = originHostId ? (hostLabels.get(originHostId) ?? originHostId) : null;
+  const relative = formatRelativeTime(session.lastActivityAt, nowMs);
+  const backgroundWorkCount = Math.max(0, Number(session.backgroundWork?.count ?? 0) || 0);
+  const accessibilityLabel =
+    `打开会话 ${title}，${statusLabel}` +
+    `${originLabel ? `，来自 ${originLabel}` : ""}` +
+    `${session.background ? "，后台" : ""}` +
+    `${backgroundWorkCount > 0 ? `，后台工作 ${backgroundWorkCount} 项` : ""}` +
+    `，${relative}`;
+  const visualDepth = Math.min(depth, MAX_SESSION_INDENT_DEPTH);
+  const paddingLeft = SESSION_BASE_INDENT + visualDepth * SESSION_INDENT_STEP;
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        minHeight: compact ? 36 : 28,
+        paddingLeft,
+        paddingRight: 6,
+        borderRadius: 6,
+        backgroundColor: "transparent",
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}
+        onPress={() => onOpenSession(session.ref)}
+        style={{
+          flex: 1,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          paddingVertical: compact ? 6 : 4,
+          minWidth: 0,
+          minHeight: compact ? 36 : 28,
+        }}
+      >
+        <SessionStatusIcon kind={kind} theme={theme} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, minWidth: 0 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                fontSize: fs(12),
+                lineHeight: fs(16),
+                fontWeight: kind === "needs_attention" || kind === "running" || kind === "error" ? "500" : "400",
+                color: theme.colors.foreground,
+              }}
+            >
+              {title}
+            </Text>
+            {session.background && (
+              <View
+                style={{
+                  flexShrink: 0,
+                  borderWidth: 1,
+                  borderRadius: 999,
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: fs(10),
+                    lineHeight: fs(13),
+                    fontWeight: "600",
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  后台
+                </Text>
+              </View>
+            )}
+          </View>
+          {originLabel && (
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: fs(10),
+                lineHeight: fs(13),
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              来自 {originLabel}
+            </Text>
+          )}
+        </View>
+        <Text
+          numberOfLines={1}
+          style={{
+            flexShrink: 0,
+            fontSize: fs(11),
+            lineHeight: fs(14),
+            color: theme.colors.foregroundMuted,
+          }}
+        >
+          {relative}
+        </Text>
+      </Pressable>
+      <View ref={menuTriggerRef} collapsable={false}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`会话操作 ${title}`}
+          onPress={(event) =>
+            measureTriggerAnchor(menuTriggerRef.current, event, (anchor) =>
+              onOpenMenu(session.ref, anchor),
+            )
+          }
+          hitSlop={6}
+          style={{
+            padding: 4,
+            borderRadius: 4,
+          }}
+        >
+          <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
+    </View>
+  );
+});
+
+function SessionTreeNodes({
+  nodes,
+  theme,
+  compact,
+  onOpenSession,
+  hostLabels,
+  nowMs,
+  onOpenMenu,
+}: {
+  nodes: readonly SessionNode[];
+  theme: PluginSidebarViewProps["theme"];
+  compact: boolean;
+  onOpenSession: (ref: AgentRef) => void;
+  hostLabels: ReadonlyMap<string, string>;
+  nowMs: number;
+  onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
+}) {
+  return (
+    <>
+      {nodes.map((node) => (
+        <View key={node.row.ref.key}>
+          <SessionRow
+            session={node.row}
+            depth={node.depth}
+            theme={theme}
+            compact={compact}
+            onOpenSession={onOpenSession}
+            hostLabels={hostLabels}
+            nowMs={nowMs}
+            onOpenMenu={onOpenMenu}
+          />
+          {node.children.length > 0 && (
+            <SessionTreeNodes
+              nodes={node.children}
+              theme={theme}
+              compact={compact}
+              onOpenSession={onOpenSession}
+              hostLabels={hostLabels}
+              nowMs={nowMs}
+              onOpenMenu={onOpenMenu}
+            />
+          )}
+        </View>
+      ))}
+    </>
+  );
+}
+
+function SessionList({
+  tree,
+  theme,
+  compact,
+  onOpenSession,
+  hostLabels,
+  nowMs,
+  autoExpanded,
+  onOpenMenu,
+}: {
+  tree: SessionTree;
+  theme: PluginSidebarViewProps["theme"];
+  compact: boolean;
+  onOpenSession: (ref: AgentRef) => void;
+  hostLabels: ReadonlyMap<string, string>;
+  nowMs: number;
+  autoExpanded: boolean;
+  onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
+}) {
+  const fs = useScaleSize();
+  const [showAll, setShowAll] = useState(false);
+  const allocation = allocateVisibleRoots(tree, showAll || autoExpanded);
+  return (
+    <View style={{ marginBottom: 2 }}>
+      <SessionTreeNodes
+        nodes={allocation.roots}
+        theme={theme}
+        compact={compact}
+        onOpenSession={onOpenSession}
+        hostLabels={hostLabels}
+        nowMs={nowMs}
+        onOpenMenu={onOpenMenu}
+      />
+      {allocation.hiddenCount > 0 && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="显示更多"
+          onPress={() => setShowAll(true)}
+          style={{
+            alignSelf: "flex-start",
+            justifyContent: "center",
+            minHeight: compact ? 36 : 28,
+            paddingLeft: SESSION_BASE_INDENT,
+            paddingRight: 8,
+            paddingVertical: 4,
+            borderRadius: 6,
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: fs(11),
+              lineHeight: fs(14),
+              fontWeight: "600",
+              color: theme.colors.accent,
+            }}
+          >
+            显示更多
+          </Text>
+        </Pressable>
+      )}
+    </View>
+  );
+}
+
+const NO_SESSION_HOST_LABELS: ReadonlyMap<string, string> = new Map();
+const NOOP_OPEN_SESSION_MENU = (_ref: AgentRef, _anchor: AnchorRect) => {};
+const NO_SEARCH_TERMS: readonly string[] = Object.freeze([]);
+
+const WorkspaceRow = memo(function WorkspaceRow({
   reference,
   active,
   compact,
@@ -327,6 +672,14 @@ function WorkspaceRow({
   navigation,
   onOpenMenu,
   hostLabelMap,
+  hostLabels = NO_SESSION_HOST_LABELS,
+  searchTerms = NO_SEARCH_TERMS,
+  sessionView,
+  savedSessionsExpanded = false,
+  nowMs,
+  onToggleSessions,
+  onOpenSessionMenu = NOOP_OPEN_SESSION_MENU,
+  onOpenSession,
   showStatusFallback = false,
   hideRedundantBadge = false,
 }: {
@@ -337,6 +690,14 @@ function WorkspaceRow({
   navigation: PluginSidebarViewProps["navigation"];
   onOpenMenu: (ref: WorkspaceRef, anchor: AnchorRect) => void;
   hostLabelMap?: ReadonlyMap<string, string>;
+  hostLabels?: ReadonlyMap<string, string>;
+  searchTerms?: readonly string[];
+  sessionView?: WorkspaceSessionsView;
+  savedSessionsExpanded?: boolean;
+  nowMs: number;
+  onToggleSessions?: (workspaceKey: string) => void;
+  onOpenSessionMenu?: (ref: AgentRef, anchor: AnchorRect) => void;
+  onOpenSession: (ref: AgentRef) => void;
   showStatusFallback?: boolean;
   hideRedundantBadge?: boolean;
 }) {
@@ -364,9 +725,30 @@ function WorkspaceRow({
   const contextLabel = hostLabel
     ? [hostLabel, workspace.projectDisplayName?.trim() || null].filter(Boolean).join(" · ")
     : null;
-  const metaParts = [contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
+  const searching = searchTerms.length > 0;
+  const hostIdLabel = hostLabels.get(workspace.hostId) ?? workspace.hostId;
+  const workspaceOwnMatch =
+    !searching || matchesTerms(`${hostIdLabel} ${workspace.searchHaystack}`, searchTerms);
+  const hasVisibleSessions = Boolean(sessionView && sessionView.visibleRows.length > 0);
+  const titleOnlySearch =
+    searching && Boolean(sessionView?.titleHit) && !workspaceOwnMatch;
+  const activeSessionTree = sessionView
+    ? titleOnlySearch
+      ? sessionView.matchedTree
+      : sessionView.allTree
+    : null;
+  const sessionSummary = sessionView
+    ? titleOnlySearch
+      ? sessionView.summaryMatched
+      : sessionView.summaryAll
+    : null;
+  const summaryText = sessionSummary ? formatSessionSummary(sessionSummary) : "";
+  const autoExpandSessions = searching && Boolean(sessionView?.titleHit);
+  const sessionsOpen = hasVisibleSessions && (savedSessionsExpanded || autoExpandSessions);
+  const metaParts = [summaryText, contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
 
   return (
+    <>
     <View
       style={{
         flexDirection: "row",
@@ -378,6 +760,29 @@ function WorkspaceRow({
         backgroundColor: active ? theme.colors.surface2 : visual.rowTint,
       }}
     >
+      {hasVisibleSessions && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${sessionsOpen ? "折叠" : "展开"}会话 ${title}`}
+          accessibilityState={{ expanded: sessionsOpen }}
+          onPress={() => onToggleSessions?.(reference.key)}
+          style={{
+            alignSelf: "stretch",
+            justifyContent: "center",
+            alignItems: "center",
+            width: compact ? 36 : 28,
+            minWidth: compact ? 36 : 28,
+            minHeight: compact ? 36 : 28,
+            flexShrink: 0,
+          }}
+        >
+          <Icon
+            name={sessionsOpen ? "ChevronDown" : "ChevronRight"}
+            size={fs(12)}
+            color={theme.colors.foregroundMuted}
+          />
+        </Pressable>
+      )}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`打开工作区 ${title}，${badgeLabel ?? metaStatusLabel ?? visual.label}`}
@@ -480,8 +885,21 @@ function WorkspaceRow({
         </Pressable>
       </View>
     </View>
+    {sessionsOpen && activeSessionTree && activeSessionTree.roots.length > 0 && (
+      <SessionList
+        tree={activeSessionTree}
+        theme={theme}
+        compact={compact}
+        onOpenSession={onOpenSession}
+        hostLabels={hostLabels}
+        nowMs={nowMs}
+        autoExpanded={autoExpandSessions}
+        onOpenMenu={onOpenSessionMenu}
+      />
+    )}
+    </>
   );
-}
+});
 
 function CountBadge({
   activeCount,
@@ -512,7 +930,18 @@ function CountBadge({
   );
 }
 
-interface ProjectSectionProps {
+interface WorkspaceSessionBindings {
+  sessionViews: ReadonlyMap<string, WorkspaceSessionsView>;
+  expandedWorkspaceSet: ReadonlySet<string>;
+  searchTerms: readonly string[];
+  hostLabels: ReadonlyMap<string, string>;
+  nowMs: number;
+  onToggleSessions: (workspaceKey: string) => void;
+  onOpenSessionMenu: (ref: AgentRef, anchor: AnchorRect) => void;
+  onOpenSession: (ref: AgentRef) => void;
+}
+
+interface ProjectSectionProps extends WorkspaceSessionBindings {
   section: ProjectSectionModel;
   collapsed: boolean;
   searching: boolean;
@@ -541,6 +970,14 @@ function ProjectSectionFrame({
   activeWorkspaceKey,
   onToggle,
   onOpenWorkspaceMenu,
+  sessionViews,
+  expandedWorkspaceSet,
+  searchTerms,
+  hostLabels,
+  nowMs,
+  onToggleSessions,
+  onOpenSessionMenu,
+  onOpenSession,
   displayName,
   noun,
   leadingIcon,
@@ -626,6 +1063,14 @@ function ProjectSectionFrame({
               theme={theme}
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
+              hostLabels={hostLabels}
+              searchTerms={searchTerms}
+              sessionView={sessionViews.get(wsRef.key)}
+              savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
+              nowMs={nowMs}
+              onToggleSessions={onToggleSessions}
+              onOpenSessionMenu={onOpenSessionMenu}
+              onOpenSession={onOpenSession}
             />
           ))}
         </View>
@@ -714,7 +1159,15 @@ function PinnedSection({
   navigation,
   onToggle,
   onOpenWorkspaceMenu,
-}: {
+  sessionViews,
+  expandedWorkspaceSet,
+  searchTerms,
+  hostLabels,
+  nowMs,
+  onToggleSessions,
+  onOpenSessionMenu,
+  onOpenSession,
+}: WorkspaceSessionBindings & {
   pinnedRefs: readonly WorkspaceRef[];
   activeCount: number;
   indicator: WorkspaceIndicator;
@@ -789,6 +1242,14 @@ function PinnedSection({
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
               hostLabelMap={hostLabelMap}
+              hostLabels={hostLabels}
+              searchTerms={searchTerms}
+              sessionView={sessionViews.get(wsRef.key)}
+              savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
+              nowMs={nowMs}
+              onToggleSessions={onToggleSessions}
+              onOpenSessionMenu={onOpenSessionMenu}
+              onOpenSession={onOpenSession}
               showStatusFallback
             />
           ))}
@@ -809,7 +1270,15 @@ function StatusSection({
   navigation,
   onToggle,
   onOpenWorkspaceMenu,
-}: {
+  sessionViews,
+  expandedWorkspaceSet,
+  searchTerms,
+  hostLabels,
+  nowMs,
+  onToggleSessions,
+  onOpenSessionMenu,
+  onOpenSession,
+}: WorkspaceSessionBindings & {
   section: StatusSectionModel;
   collapsed: boolean;
   searching: boolean;
@@ -886,6 +1355,14 @@ function StatusSection({
               navigation={navigation}
               onOpenMenu={onOpenWorkspaceMenu}
               hostLabelMap={hostLabelMap}
+              hostLabels={hostLabels}
+              searchTerms={searchTerms}
+              sessionView={sessionViews.get(wsRef.key)}
+              savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
+              nowMs={nowMs}
+              onToggleSessions={onToggleSessions}
+              onOpenSessionMenu={onOpenSessionMenu}
+              onOpenSession={onOpenSession}
               hideRedundantBadge
             />
           ))}
@@ -970,14 +1447,27 @@ function HostHeader({
 function AnchoredActionMenu({
   action,
   theme,
+  navigation,
   onChangeAction,
   onClose,
 }: {
   action: MenuAction;
   theme: PluginSidebarViewProps["theme"];
+  navigation: PluginSidebarViewProps["navigation"];
   onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
 }) {
+  if (action.target === "session") {
+    return (
+      <SessionPopoverMenu
+        action={action}
+        theme={theme}
+        navigation={navigation}
+        onChangeAction={onChangeAction}
+        onClose={onClose}
+      />
+    );
+  }
   if (action.target === "project") {
     return (
       <ProjectPopoverMenu
@@ -1322,6 +1812,204 @@ function WorkspacePopoverMenu({
   );
 }
 
+function SessionPopoverMenu({
+  action,
+  theme,
+  navigation,
+  onChangeAction,
+  onClose,
+}: {
+  action: Extract<MenuAction, { target: "session" }>;
+  theme: PluginSidebarViewProps["theme"];
+  navigation: PluginSidebarViewProps["navigation"];
+  onChangeAction: (next: MenuAction) => void;
+  onClose: () => void;
+}) {
+  const fs = useScaleSize();
+  const paseo = usePaseo();
+  const toast = useToast();
+  const session = useAgent(action.ref);
+  const [busy, setBusy] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  if (!session) return null;
+
+  const title = sessionDisplayTitle(session);
+  const warning = sessionArchiveWarning(session);
+
+  const handleOpen = () => {
+    if (busy) return;
+    try {
+      navigation.openAgent(action.ref);
+      onClose();
+    } catch (err) {
+      toast.error(formatUiError(err));
+    }
+  };
+
+  const handleCopyId = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await copyText(session.id);
+      toast.show("已复制会话 ID", { variant: "success" });
+      onClose();
+    } catch (err) {
+      toast.error(formatUiError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Exactly one archive call per explicit confirmation. A definite failure
+  // keeps the menu open for a manual retry; an unknown outcome locks the
+  // confirm action and never resends on its own.
+  const runArchive = async () => {
+    if (busy || outcomeUnknown) return;
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const result = await paseo.agents.ref(action.ref).archive();
+      if (result && typeof result.archivedAt === "string" && result.archivedAt.length > 0) {
+        toast.show("已归档会话", { variant: "success" });
+        onClose();
+        return;
+      }
+      throw new Error("主机未确认会话归档");
+    } catch (err) {
+      const classified = classifySessionArchiveError(err);
+      if (classified.outcomeUnknown) {
+        setOutcomeUnknown(true);
+        setErrorMessage(SESSION_ARCHIVE_UNKNOWN_MESSAGE);
+        toast.error(formatUiError(SESSION_ARCHIVE_UNKNOWN_MESSAGE));
+      } else {
+        const message = formatUiError(err);
+        setErrorMessage(message);
+        toast.error(message);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const width = action.kind === "archive" ? 244 : 190;
+  const estimatedHeight =
+    action.kind === "menu"
+      ? 158
+      : errorMessage
+        ? warning
+          ? 230
+          : 200
+        : warning
+          ? 196
+          : 160;
+  const footerRowStyle = {
+    flexDirection: "row" as const,
+    justifyContent: "flex-end" as const,
+    gap: 6,
+    paddingHorizontal: 6,
+    paddingBottom: 6,
+    paddingTop: 8,
+  };
+  const confirmLabel = busy
+    ? "归档中..."
+    : outcomeUnknown
+      ? "结果未知"
+      : warning
+        ? "确认归档并中断"
+        : "确认归档";
+  const archiveFooter = (
+    <View style={footerRowStyle}>
+      <AnchorCompactButton
+        label="取消"
+        borderColor={theme.colors.border}
+        backgroundColor="transparent"
+        textColor={theme.colors.foreground}
+        disabled={busy}
+        onPress={onClose}
+      />
+      <AnchorCompactButton
+        label={confirmLabel}
+        borderColor={theme.colors.statusDanger}
+        backgroundColor={theme.colors.statusDanger}
+        textColor={theme.colors.accentForeground}
+        disabled={busy || outcomeUnknown}
+        onPress={() => void runArchive()}
+      />
+    </View>
+  );
+
+  return (
+    <AnchorMenu
+      anchor={action.anchor}
+      width={width}
+      estimatedHeight={estimatedHeight}
+      busy={busy}
+      theme={theme}
+      onClose={onClose}
+      footer={action.kind === "archive" ? archiveFooter : undefined}
+    >
+      {action.kind === "menu" && (
+        <View>
+          <AnchorMenuItem
+            icon="ExternalLink"
+            label="打开"
+            color={theme.colors.foreground}
+            theme={theme}
+            disabled={busy}
+            onPress={handleOpen}
+          />
+          <AnchorMenuItem
+            icon="Copy"
+            label="复制会话 ID"
+            color={theme.colors.foreground}
+            theme={theme}
+            disabled={busy}
+            onPress={() => void handleCopyId()}
+          />
+          <AnchorMenuDivider theme={theme} />
+          <AnchorMenuItem
+            icon="Archive"
+            label="归档会话"
+            color={theme.colors.statusDanger}
+            theme={theme}
+            disabled={busy}
+            onPress={() => {
+              setErrorMessage(null);
+              setOutcomeUnknown(false);
+              onChangeAction({ target: "session", kind: "archive", ref: action.ref, anchor: action.anchor });
+            }}
+          />
+        </View>
+      )}
+
+      {action.kind === "archive" && (
+        <View style={{ padding: 6, gap: 8 }}>
+          <Text
+            numberOfLines={2}
+            style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
+          >
+            归档会话「{title}」？
+          </Text>
+          <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
+            归档后此会话将从侧边栏隐藏。
+          </Text>
+          {warning && (
+            <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}>
+              {warning}
+            </Text>
+          )}
+          {errorMessage && (
+            <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusDanger }}>
+              {errorMessage}
+            </Text>
+          )}
+        </View>
+      )}
+    </AnchorMenu>
+  );
+}
+
 function ProjectPopoverMenu({
   action,
   theme,
@@ -1610,6 +2298,14 @@ export function HostTreeSidebarView({
   const toast = useToast();
   const [searchQuery, setSearchQuery] = useState("");
   const [menuAction, setMenuAction] = useState<MenuAction | null>(null);
+  // One shared minute clock keeps relative times fresh without a timer per row.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const sessionDecodeCacheRef = useRef(new Map<string, { title: string; row: SessionRowSnapshot }>());
+  const sessionIndexCacheRef = useRef<SessionIndexCache | null>(null);
 
   // Preferences go through a serializing controller: the view shows its
   // optimistic document, and changes made while a save is in flight are merged
@@ -1687,19 +2383,48 @@ export function HostTreeSidebarView({
     return map;
   }, [hosts]);
 
+  // R47: the whole tree still holds exactly one session subscription. Each
+  // immutable PluginAgentSnapshot is projected once into an encoded group
+  // title (cached per snapshot object); decoded row objects are reused by group
+  // key + title so unchanged rows keep their identity across renders.
+  const sessionGroups = useAgents({ groupBy: encodeSessionGroup });
+  const sessionRows: SessionRowSnapshot[] = [];
+  const decodedSessions = sessionDecodeCacheRef.current;
+  const seenSessionKeys = new Set<string>();
+  for (const group of sessionGroups) {
+    const title = group.title;
+    if (typeof title !== "string") continue;
+    const previous = decodedSessions.get(group.key);
+    if (previous && previous.title === title) {
+      sessionRows.push(previous.row);
+      seenSessionKeys.add(group.key);
+      continue;
+    }
+    const row = decodeSessionSnapshot(title);
+    if (row) {
+      decodedSessions.set(group.key, { title, row });
+      seenSessionKeys.add(group.key);
+      sessionRows.push(row);
+    }
+  }
+  for (const key of [...decodedSessions.keys()]) {
+    if (!seenSessionKeys.has(key)) decodedSessions.delete(key);
+  }
   // Only workspace membership is needed so background workspaces with unarchived
   // agents stay visible even when `showBackgroundWorkspaces` is off. Background
   // helper agents are excluded: a background workspace whose only agents are its
-  // own `background: true` helpers must not be forced visible. Grouping by
-  // `a.workspace.key` avoids re-projecting on agent status/title updates.
-  const agentWorkspaceGroups = useAgents({
-    where: (a: PluginAgentSnapshot) => !a.background,
-    groupBy: (a: PluginAgentSnapshot) => a.workspace.key,
-  });
-  const workspacesWithAgents = useMemo(
-    () => new Set(agentWorkspaceGroups.map((group) => group.key)),
-    [agentWorkspaceGroups],
+  // own `background: true` helpers must not be forced visible.
+  const workspacesWithAgents = new Set<string>();
+  for (const row of sessionRows) {
+    if (!row.background) workspacesWithAgents.add(row.workspace.key);
+  }
+  const sessionIndexResult = buildSessionIndex(
+    sessionRows,
+    { showBackgroundSessions: prefs.showBackgroundSessions, searchTerms },
+    sessionIndexCacheRef.current,
   );
+  sessionIndexCacheRef.current = sessionIndexResult.cache;
+  const sessionViews = sessionIndexResult.views;
 
   const allProjectRefs = useProjects({ orderBy: "displayName" });
   const matchingProjectRefs = useProjects({
@@ -1719,7 +2444,8 @@ export function HostTreeSidebarView({
   const mergedWorkspaceGroups = useWorkspaces({
     where: (ws) =>
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
-      matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms),
+      (matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms) ||
+        (searching && (sessionViews.get(ws.ref.key)?.titleHit ?? false))),
     orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
     groupBy: (ws) => workspaceGroupKeys(ws),
   });
@@ -1764,6 +2490,34 @@ export function HostTreeSidebarView({
       prefSync.submit(change);
     },
     [prefSync],
+  );
+  const expandedWorkspaceSet = useMemo(
+    () => new Set(prefs.expandedWorkspaceSessions),
+    [prefs.expandedWorkspaceSessions],
+  );
+  const toggleWorkspaceSessions = useCallback(
+    (workspaceKey: string) => updatePrefs({ type: "toggleWorkspaceSessions", workspaceKey }),
+    [updatePrefs],
+  );
+  const openWorkspaceMenu = useCallback((ref: WorkspaceRef, anchor: AnchorRect) => {
+    setMenuAction({ target: "workspace", kind: "menu", ref, anchor });
+  }, []);
+  const openProjectMenu = useCallback((ref: ProjectRef, hostOnline: boolean, anchor: AnchorRect) => {
+    setMenuAction({ target: "project", kind: "menu", ref, hostOnline, anchor });
+  }, []);
+  const openSessionMenu = useCallback((ref: AgentRef, anchor: AnchorRect) => {
+    setMenuAction({ target: "session", kind: "menu", ref, anchor });
+  }, []);
+  const openSession = useCallback(
+    (ref: AgentRef) => {
+      try {
+        navigation.openAgent(ref);
+      } catch (err) {
+        // Offline / vanished sessions must fail readably instead of white-screening the sidebar.
+        toastRef.current.error(formatUiError(err));
+      }
+    },
+    [navigation],
   );
 
   // Collapse keys of hosts and projects that no longer exist are dropped from
@@ -1946,14 +2700,15 @@ export function HostTreeSidebarView({
           theme={theme}
           navigation={navigation}
           onToggle={() => updatePrefs({ type: "toggleGroup", groupKey: "pinned" })}
-          onOpenWorkspaceMenu={(ref, anchor) =>
-            setMenuAction({
-              target: "workspace",
-              kind: "menu",
-              ref,
-              anchor,
-            })
-          }
+          onOpenWorkspaceMenu={openWorkspaceMenu}
+          sessionViews={sessionViews}
+          expandedWorkspaceSet={expandedWorkspaceSet}
+          searchTerms={searchTerms}
+          hostLabels={hostLabelMap}
+          nowMs={nowMs}
+          onToggleSessions={toggleWorkspaceSessions}
+          onOpenSessionMenu={openSessionMenu}
+          onOpenSession={openSession}
         />
         {pinnedRefs.length > 0 && hasMainSections && (
           <View
@@ -1990,14 +2745,15 @@ export function HostTreeSidebarView({
               theme={theme}
               navigation={navigation}
               onToggle={(groupKey) => updatePrefs({ type: "toggleGroup", groupKey })}
-              onOpenWorkspaceMenu={(ref, anchor) =>
-                setMenuAction({
-                  target: "workspace",
-                  kind: "menu",
-                  ref,
-                  anchor,
-                })
-              }
+              onOpenWorkspaceMenu={openWorkspaceMenu}
+              sessionViews={sessionViews}
+              expandedWorkspaceSet={expandedWorkspaceSet}
+              searchTerms={searchTerms}
+              hostLabels={hostLabelMap}
+              nowMs={nowMs}
+              onToggleSessions={toggleWorkspaceSessions}
+              onOpenSessionMenu={openSessionMenu}
+              onOpenSession={openSession}
             />
           ))
         ) : (
@@ -2050,26 +2806,19 @@ export function HostTreeSidebarView({
                           compact={layout.compact}
                           theme={theme}
                           navigation={navigation}
+                          sessionViews={sessionViews}
+                          expandedWorkspaceSet={expandedWorkspaceSet}
+                          searchTerms={searchTerms}
+                          hostLabels={hostLabelMap}
+                          nowMs={nowMs}
+                          onToggleSessions={toggleWorkspaceSessions}
+                          onOpenSessionMenu={openSessionMenu}
+                          onOpenSession={openSession}
                           onToggle={(projectKey) =>
                             updatePrefs({ type: "toggleProject", projectKey })
                           }
-                          onOpenWorkspaceMenu={(ref, anchor) =>
-                            setMenuAction({
-                              target: "workspace",
-                              kind: "menu",
-                              ref,
-                              anchor,
-                            })
-                          }
-                          onOpenProjectMenu={(ref, projectHostOnline, anchor) =>
-                            setMenuAction({
-                              target: "project",
-                              kind: "menu",
-                              ref,
-                              hostOnline: projectHostOnline,
-                              anchor,
-                            })
-                          }
+                          onOpenWorkspaceMenu={openWorkspaceMenu}
+                          onOpenProjectMenu={openProjectMenu}
                         />
                       ))
                     )}
@@ -2085,6 +2834,7 @@ export function HostTreeSidebarView({
         <AnchoredActionMenu
           action={menuAction}
           theme={theme}
+          navigation={navigation}
           onChangeAction={setMenuAction}
           onClose={() => setMenuAction(null)}
         />

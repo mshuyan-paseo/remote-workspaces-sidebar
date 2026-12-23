@@ -462,7 +462,15 @@ function makeDefaultPaseoApi(): any {
       run: daemonMethod("run"),
       waitForFinish: daemonMethod("waitForFinish"),
       commands: daemonMethod("commands"),
-      archive: daemonMethod("archive"),
+      archive: async () => {
+        rec("agents.ref.archive", [x]);
+        if (harness.agentArchiveImpl) return harness.agentArchiveImpl(x);
+        const key = x?.key ?? x?.ref?.key ?? null;
+        harness.clientState.agents = harness.clientState.agents.filter(
+          (agent: any) => agent?.ref?.key !== key && agent?.id !== id && agent?.ref?.id !== id,
+        );
+        return { archivedAt: new Date().toISOString() };
+      },
       detach: daemonMethod("detach"),
       subscribe: (_handler: any) => { rec("agents.ref.subscribe", []); return noopUnsub(); },
     };

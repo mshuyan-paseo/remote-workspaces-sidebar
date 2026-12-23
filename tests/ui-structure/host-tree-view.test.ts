@@ -747,3 +747,104 @@ test("ui-structure: a host without archive warnings archives on the first confir
   assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "取消" }).length, 0);
   await unmountStructure(renderer);
 });
+
+test("ui-structure: REQ-07 workspace arrow toggles only sessions and session rows render tokens with closed as idle", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const workspace = makeWorkspace(project, "运行工作区", "running");
+  const nowIso = new Date().toISOString();
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [workspace];
+  harness.clientState.agents = [
+    makeAgent(workspace, "agent-run", { title: "运行会话", status: "running", lastActivityAt: nowIso }),
+    makeAgent(workspace, "agent-closed", { title: "休眠会话", status: "closed", lastActivityAt: nowIso }),
+    makeAgent(workspace, "agent-idle", { title: "   ", status: "idle", lastActivityAt: nowIso }),
+    makeAgent(workspace, "agent-bg", { title: "后台会话", status: "running", background: true, lastActivityAt: nowIso }),
+  ];
+  const saves: Array<{ values: any; revision: string }> = [];
+  harness.settingsOverride = {
+    status: "ready",
+    values: hostTreePreferencesSchema.parse({}),
+    revision: "1",
+    saving: false,
+    saveError: null,
+    error: null,
+    save: async (values: any, revision: string) => {
+      saves.push({ values, revision });
+      return true;
+    },
+    reload: async () => {},
+    reset: async () => true,
+  };
+  const openedWorkspaces: any[] = [];
+  const openedAgents: any[] = [];
+  const props = sidebarProps({
+    navigation: {
+      openWorkspace: (ref: any) => openedWorkspaces.push(ref),
+      openAgent: (ref: any) => openedAgents.push(ref),
+      openTerminal() {},
+      openProject() {},
+    },
+  });
+  const renderer = await renderStructure(h(HostTreeSidebarView, props));
+  assertCleanStructure(renderer.toJSON());
+  assert.ok(textNodes(renderer, "3 个会话 · 1 运行中").length >= 1, "visible sessions are summarised on the workspace row");
+  assert.ok(!textNodes(renderer, "后台会话").length, "background sessions are hidden by default");
+  assert.equal(
+    renderer.root.findAll((node) => typeof node.props.accessibilityLabel === "string" && node.props.accessibilityLabel.startsWith("打开会话 ")).length,
+    0,
+    "sessions are collapsed by default and render no rows",
+  );
+  const arrow = renderer.root.findAllByProps({ accessibilityLabel: "展开会话 运行工作区" })[0]!;
+  await act(async () => {
+    arrow.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  assert.equal(openedWorkspaces.length, 0, "clicking the arrow never opens the workspace");
+  const sessionPressables = () =>
+    renderer.root.findAll(
+      (node) =>
+        String(node.type) === "Pressable" &&
+        typeof node.props.accessibilityLabel === "string" &&
+        node.props.accessibilityLabel.startsWith("打开会话 "),
+    );
+  assert.equal(sessionPressables().length, 3, "expanding renders exactly the three visible sessions");
+  assert.ok(textNodes(renderer, "未命名会话").length >= 1, "blank titles fall back to 未命名会话");
+  assert.ok(textNodes(renderer, "刚刚").length >= 3, "relative time is shown on every visible row");
+  assert.ok(saves.length >= 1);
+  assert.deepEqual(saves[0]!.values.expandedWorkspaceSessions, [workspace.ref.key]);
+  assert.equal(saves[0]!.values.showBackgroundSessions, false);
+  assert.equal(saves[0]!.values.showBackgroundWorkspaces, false);
+
+  const runRow = renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开会话 运行会话，运行中，刚刚")[0]!;
+  assert.ok(runRow.findAllByType("ActivityIndicator" as any).length >= 1, "running sessions use the live spinner");
+  const closedRow = renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开会话 休眠会话，空闲，刚刚")[0]!;
+  const closedIcons = closedRow.findAll((node) => String(node.type) === "Icon").map((node) => node.props.name);
+  assert.ok(closedIcons.includes("Circle"), "closed sessions use the neutral idle circle");
+  for (const finished of ["X", "Check", "AlertCircle"]) {
+    assert.ok(!closedIcons.includes(finished), `closed must not render ${finished}`);
+  }
+  assert.equal(closedRow.findAllByType("ActivityIndicator" as any).length, 0);
+  await act(async () => {
+    closedRow.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  assert.equal(openedAgents.length, 1);
+  assert.equal(openedAgents[0].id, "agent-closed");
+
+  const workspaceMain = renderer.root.findAll(
+    (node) => String(node.type) === "Pressable" && typeof node.props.accessibilityLabel === "string" && node.props.accessibilityLabel.startsWith("打开工作区 运行工作区"),
+  )[0]!;
+  await act(async () => {
+    workspaceMain.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  assert.equal(openedWorkspaces.length, 1, "clicking the workspace row still opens the workspace");
+  assert.deepEqual(openedWorkspaces[0], workspace.ref);
+
+  const collapse = renderer.root.findAllByProps({ accessibilityLabel: "折叠会话 运行工作区" })[0]!;
+  await act(async () => {
+    collapse.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  assert.equal(sessionPressables().length, 0, "collapsing removes the session rows from the tree");
+  assert.deepEqual(saves[saves.length - 1]!.values.expandedWorkspaceSessions, []);
+  await unmountStructure(renderer);
+});

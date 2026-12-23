@@ -1,0 +1,484 @@
+/**
+ * R47 (dispatch 153) — pure model for workspace-level session lists.
+ * These tests were derived from the original request before implementation.
+ */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  MAX_SESSION_INDENT_DEPTH,
+  SESSION_ARCHIVE_UNKNOWN_MESSAGE,
+  SESSION_IDLE_LIMIT,
+  UNTITLED_SESSION_LABEL,
+  allocateVisibleRoots,
+  buildSessionIndex,
+  buildSessionTree,
+  classifySessionArchiveError,
+  decodeSessionSnapshot,
+  encodeSessionGroup,
+  formatRelativeTime,
+  formatSessionSummary,
+  sessionArchiveWarning,
+  sessionDisplayTitle,
+  sessionOriginHostId,
+  sessionStatusKind,
+  sessionStatusLabel,
+  summarizeSessions,
+} from "../client/session-model.ts";
+import {
+  applyPreferenceChange,
+  defaultHostTreePreferences,
+  hostTreePreferencesSchema,
+  pruneCollapsedKeys,
+} from "../shared/preferences.ts";
+
+const NOW = Date.parse("2026-12-23T12:00:00.000Z");
+const at = (minutesAgo) => new Date(NOW - minutesAgo * 60_000).toISOString();
+const wsKey = (hostId, id) => JSON.stringify([hostId, id]);
+const agentRef = (hostId, id) => ({ kind: "agent", key: wsKey(hostId, id), hostId, id });
+const wsRef = (hostId, id) => ({ kind: "workspace", key: wsKey(hostId, id), hostId, id });
+
+function makeRow(id, extra = {}) {
+  const hostId = extra.hostId ?? "h1";
+  const workspaceId = extra.workspaceId ?? "w1";
+  return {
+    ref: agentRef(hostId, id),
+    hostId,
+    workspace: wsRef(hostId, workspaceId),
+    parentAgent: null,
+    id,
+    workspaceId,
+    status: "idle",
+    backgroundWork: { count: 0 },
+    background: false,
+    title: id,
+    lastActivityAt: at(10),
+    requiresAttention: false,
+    attentionReason: null,
+    ...extra,
+  };
+}
+
+function ids(nodes) {
+  return nodes.map((node) => node.row.id);
+}
+
+function flatten(nodes, out = []) {
+  for (const node of nodes) {
+    out.push(node);
+    flatten(node.children, out);
+  }
+  return out;
+}
+
+test("session-model: encoded group round-trips every list field and rejects malformed titles", () => {
+  const agent = {
+    ref: agentRef("h2", "agent-9"),
+    hostId: "h2",
+    workspace: wsRef("h2", "w7"),
+    parentAgent: agentRef("h1", "parent-1"),
+    id: "agent-9",
+    workspaceId: "w7",
+    provider: "dsh",
+    status: "running",
+    backgroundWork: { count: 3 },
+    background: true,
+    createdAt: at(300),
+    updatedAt: at(5),
+    lastActivityAt: at(2),
+    title: "修复登录 · \"quoted\"",
+    cwd: "/work/example",
+    model: "deepseek",
+    currentModeId: null,
+    thinkingOptionId: null,
+    requiresAttention: true,
+    attentionReason: "permission",
+    parentAgentId: "parent-1",
+    labels: { parentAddress: "h1:parent-1" },
+    metadata: { ignored: true },
+  };
+  const encoded = encodeSessionGroup(agent);
+  assert.equal(typeof encoded.key, "string");
+  assert.equal(typeof encoded.title, "string");
+  assert.deepEqual(encodeSessionGroup(agent), encoded, "the immutable snapshot's encoding is stable");
+  const decoded = decodeSessionSnapshot(encoded.title);
+  assert.ok(decoded);
+  assert.deepEqual(decoded.ref, agent.ref);
+  assert.equal(decoded.hostId, "h2");
+  assert.deepEqual(decoded.workspace, agent.workspace);
+  assert.deepEqual(decoded.parentAgent, agent.parentAgent);
+  assert.equal(decoded.id, "agent-9");
+  assert.equal(decoded.workspaceId, "w7");
+  assert.equal(decoded.status, "running");
+  assert.deepEqual(decoded.backgroundWork, { count: 3 });
+  assert.equal(decoded.background, true);
+  assert.equal(decoded.title, agent.title);
+  assert.equal(decoded.lastActivityAt, agent.lastActivityAt);
+  assert.equal(decoded.requiresAttention, true);
+  assert.equal(decoded.attentionReason, "permission");
+  for (const malformed of [null, undefined, "", "{", "{}", "[]", JSON.stringify({ id: 1 })]) {
+    assert.equal(decodeSessionSnapshot(malformed), null, `malformed title ${String(malformed)} is ignored`);
+  }
+});
+
+test("session-model: closed and idle render as neutral idle, never error or done", () => {
+  const closed = makeRow("closed", { status: "closed" });
+  const idle = makeRow("idle", { status: "idle" });
+  assert.equal(sessionStatusKind(closed), "idle");
+  assert.equal(sessionStatusKind(idle), "idle");
+  assert.equal(sessionStatusLabel(closed), "空闲");
+  assert.equal(sessionStatusLabel(idle), "空闲");
+  for (const label of [sessionStatusLabel(closed), sessionStatusLabel(idle)]) {
+    assert.ok(!/出错|失败|结束|完成|关闭|error|done/i.test(label), `neutral idle label: ${label}`);
+  }
+  assert.equal(sessionStatusKind(makeRow("err", { status: "error" })), "error");
+  assert.equal(sessionStatusLabel(makeRow("err", { status: "error" })), "出错");
+  assert.equal(sessionStatusKind(makeRow("run", { status: "running" })), "running");
+  assert.equal(sessionStatusLabel(makeRow("run", { status: "running" })), "运行中");
+  assert.equal(sessionStatusKind(makeRow("init", { status: "initializing" })), "initializing");
+  assert.equal(sessionStatusLabel(makeRow("init", { status: "initializing" })), "启动中");
+  const attention = makeRow("att", { status: "idle", requiresAttention: true, attentionReason: "permission" });
+  assert.equal(sessionStatusKind(attention), "needs_attention");
+  assert.equal(sessionStatusLabel(attention), "需处理");
+  assert.equal(
+    sessionStatusKind(makeRow("reason-only", { attentionReason: "finished" })),
+    "needs_attention",
+    "an attention reason without the boolean is still needs-attention",
+  );
+  assert.equal(sessionStatusKind(makeRow("running-attention", { status: "running", requiresAttention: true })), "needs_attention");
+});
+
+test("session-model: needs-attention first, running second, the rest by recent activity", () => {
+  const rows = [
+    makeRow("initOld", { status: "initializing", lastActivityAt: at(90) }),
+    makeRow("idleNewest", { status: "idle", lastActivityAt: at(1) }),
+    makeRow("runningOld", { status: "running", lastActivityAt: at(500) }),
+    makeRow("errorOld", { status: "error", lastActivityAt: at(80) }),
+    makeRow("attention", { status: "idle", requiresAttention: true, attentionReason: "permission", lastActivityAt: at(1000) }),
+    makeRow("closedMid", { status: "closed", lastActivityAt: at(2) }),
+    makeRow("tie-b", { status: "idle", lastActivityAt: at(3) }),
+    makeRow("tie-a", { status: "idle", lastActivityAt: at(3) }),
+  ];
+  const tree = buildSessionTree(rows);
+  assert.deepEqual(ids(tree.roots), [
+    "attention",
+    "runningOld",
+    "idleNewest",
+    "closedMid",
+    "tie-a",
+    "tie-b",
+    "errorOld",
+    "initOld",
+  ]);
+});
+
+test("session-model: blank titles fall back to 未命名会话 and relative times bucket deterministically", () => {
+  assert.equal(UNTITLED_SESSION_LABEL, "未命名会话");
+  assert.equal(sessionDisplayTitle(makeRow("a", { title: null })), "未命名会话");
+  assert.equal(sessionDisplayTitle(makeRow("a", { title: "   \t\n " })), "未命名会话");
+  assert.equal(sessionDisplayTitle(makeRow("a", { title: "  正常标题  " })), "正常标题");
+  assert.equal(sessionDisplayTitle(makeRow("a", { title: "x".repeat(8000) })).length, 8000);
+  assert.equal(formatRelativeTime(new Date(NOW - 30_000).toISOString(), NOW), "刚刚");
+  assert.equal(formatRelativeTime(new Date(NOW + 60_000).toISOString(), NOW), "刚刚", "clock skew never yields negative text");
+  assert.equal(formatRelativeTime(new Date(NOW - 59_000).toISOString(), NOW), "刚刚");
+  assert.equal(formatRelativeTime(new Date(NOW - 60_000).toISOString(), NOW), "1 分钟前");
+  assert.equal(formatRelativeTime(new Date(NOW - 59 * 60_000).toISOString(), NOW), "59 分钟前");
+  assert.equal(formatRelativeTime(new Date(NOW - 60 * 60_000).toISOString(), NOW), "1 小时前");
+  assert.equal(formatRelativeTime(new Date(NOW - 23 * 3_600_000).toISOString(), NOW), "23 小时前");
+  assert.equal(formatRelativeTime(new Date(NOW - 24 * 3_600_000).toISOString(), NOW), "昨天");
+  assert.equal(formatRelativeTime(new Date(NOW - 3 * 86_400_000).toISOString(), NOW), "3 天前");
+  assert.equal(formatRelativeTime(new Date(NOW - 40 * 86_400_000).toISOString(), NOW), "1 个月前");
+  assert.equal(formatRelativeTime(new Date(NOW - 400 * 86_400_000).toISOString(), NOW), "1 年前");
+  assert.equal(formatRelativeTime("not-a-date", NOW), "时间未知");
+  assert.equal(formatRelativeTime(null, NOW), "时间未知");
+});
+
+test("session-model: summary counts running sessions and omits the running part at zero", () => {
+  const rows = [
+    makeRow("a", { status: "running" }),
+    makeRow("b", { status: "running", requiresAttention: true }),
+    makeRow("c", { status: "closed" }),
+    makeRow("d", { status: "initializing" }),
+  ];
+  assert.deepEqual(summarizeSessions(rows), { total: 4, running: 2 });
+  assert.equal(formatSessionSummary({ total: 3, running: 1 }), "3 个会话 · 1 运行中");
+  assert.equal(formatSessionSummary({ total: 1, running: 0 }), "1 个会话");
+  assert.equal(formatSessionSummary({ total: 0, running: 0 }), "");
+});
+
+test("session-model: idle cap shows recent five top-level rows and exempts attention, running, error and initializing", () => {
+  assert.equal(SESSION_IDLE_LIMIT, 5);
+  const rows = [];
+  for (let i = 1; i <= 7; i += 1) rows.push(makeRow(`idle${i}`, { lastActivityAt: at(i) }));
+  rows.push(makeRow("attention", { requiresAttention: true, attentionReason: "permission", lastActivityAt: at(500) }));
+  rows.push(makeRow("running", { status: "running", lastActivityAt: at(400) }));
+  rows.push(makeRow("error", { status: "error", lastActivityAt: at(90) }));
+  rows.push(makeRow("initializing", { status: "initializing", lastActivityAt: at(100) }));
+  const tree = buildSessionTree(rows);
+  const capped = allocateVisibleRoots(tree, false);
+  assert.deepEqual(ids(capped.roots), ["attention", "running", "idle1", "idle2", "idle3", "idle4", "idle5", "error", "initializing"]);
+  assert.equal(capped.hiddenCount, 2);
+  assert.ok(!ids(capped.roots).includes("idle6"));
+  assert.ok(!ids(capped.roots).includes("idle7"));
+  const all = allocateVisibleRoots(tree, true);
+  assert.equal(all.roots.length, rows.length);
+  assert.equal(all.hiddenCount, 0);
+  // Exactly five idle rows => no "show more".
+  const five = buildSessionTree(rows.slice(0, 5));
+  assert.equal(allocateVisibleRoots(five, false).hiddenCount, 0);
+  assert.equal(allocateVisibleRoots(five, false).roots.length, 5);
+});
+
+test("session-model: active descendants exempt an otherwise idle top-level parent from the cap", () => {
+  const parent = makeRow("parent", { lastActivityAt: at(100) });
+  const child = makeRow("child", { status: "running", parentAgent: parent.ref, lastActivityAt: at(1) });
+  const rows = [parent, child];
+  for (let i = 1; i <= 6; i += 1) rows.push(makeRow(`other${i}`, { lastActivityAt: at(i) }));
+  const tree = buildSessionTree(rows);
+  assert.equal(tree.roots.length, 7, "the running child never becomes a root");
+  const parentNode = tree.roots.find((node) => node.row.id === "parent");
+  assert.ok(parentNode);
+  assert.equal(parentNode.exempt, true, "the idle parent inherits the exemption from its running child");
+  assert.deepEqual(ids(parentNode.children), ["child"]);
+  const capped = allocateVisibleRoots(tree, false);
+  assert.deepEqual(ids(capped.roots), ["other1", "other2", "other3", "other4", "other5", "parent"]);
+  assert.equal(capped.hiddenCount, 1, "only the sixth plain idle top-level row is hidden");
+  assert.equal(tree.roots.find((node) => node.row.id === "other6").depth, 0);
+});
+
+test("session-model: same-host same-workspace children nest with visual depth capped at two", () => {
+  assert.equal(MAX_SESSION_INDENT_DEPTH, 2);
+  const a = makeRow("a", { lastActivityAt: at(1) });
+  const b = makeRow("b", { parentAgent: a.ref, lastActivityAt: at(2) });
+  const c = makeRow("c", { parentAgent: b.ref, lastActivityAt: at(3) });
+  const d = makeRow("d", { parentAgent: c.ref, lastActivityAt: at(4) });
+  const e = makeRow("e", { parentAgent: d.ref, lastActivityAt: at(5) });
+  const sibling = makeRow("sibling", { parentAgent: a.ref, lastActivityAt: at(6) });
+  const tree = buildSessionTree([e, c, sibling, a, d, b]);
+  assert.deepEqual(ids(tree.roots), ["a"]);
+  assert.deepEqual(ids(tree.roots[0].children), ["b", "sibling"]);
+  const flat = flatten(tree.roots);
+  assert.equal(flat.length, 6, "every row appears exactly once");
+  assert.equal(new Set(flat.map((node) => node.row.id)).size, 6);
+  const depth = Object.fromEntries(flat.map((node) => [node.row.id, node.depth]));
+  assert.deepEqual(depth, { a: 0, b: 1, c: 2, d: 2, e: 2, sibling: 1 });
+  assert.deepEqual(ids(tree.roots[0].children[0].children), ["c"]);
+  assert.equal(sessionOriginHostId(b), null, "a nested same-host child carries no cross-host origin");
+});
+
+test("session-model: invisible, archived, other-workspace and cross-host parents promote the child", () => {
+  // Background parent hidden by default.
+  const hiddenParent = makeRow("hiddenParent", { background: true, lastActivityAt: at(1) });
+  const hiddenChild = makeRow("hiddenChild", { parentAgent: hiddenParent.ref, lastActivityAt: at(2) });
+  // Parent lives in another workspace (and another host's id reuses the same workspace id).
+  const otherWsParent = makeRow("otherWsParent", { workspaceId: "w2", lastActivityAt: at(3) });
+  const otherWsChild = makeRow("otherWsChild", { parentAgent: otherWsParent.ref, lastActivityAt: at(4) });
+  // Archived parent is absent from the snapshot entirely.
+  const archivedChild = makeRow("archivedChild", {
+    parentAgent: agentRef("h1", "archived-parent"),
+    lastActivityAt: at(5),
+  });
+  // Cross-host parent keeps the child in its own host/workspace and reports origin.
+  const remoteParentRef = agentRef("h2", "remote-parent");
+  const crossChild = makeRow("crossChild", { parentAgent: remoteParentRef, lastActivityAt: at(6) });
+  const rows = [hiddenParent, hiddenChild, otherWsParent, otherWsChild, archivedChild, crossChild];
+  const index = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [] });
+  const w1 = index.views.get(wsKey("h1", "w1"));
+  assert.ok(w1);
+  assert.deepEqual(ids(w1.allTree.roots).sort(), ["archivedChild", "crossChild", "hiddenChild", "otherWsChild"].sort());
+  for (const root of w1.allTree.roots) assert.equal(root.depth, 0);
+  assert.equal(w1.allTree.roots.find((node) => node.row.id === "hiddenChild").children.length, 0);
+  assert.equal(sessionOriginHostId(archivedChild), null);
+  assert.equal(sessionOriginHostId(hiddenChild), null);
+  assert.equal(sessionOriginHostId(otherWsChild), null);
+  assert.equal(sessionOriginHostId(crossChild), "h2");
+  assert.equal(w1.allTree.roots.find((node) => node.row.id === "crossChild").row.hostId, "h1");
+  assert.equal(w1.allTree.roots.find((node) => node.row.id === "crossChild").row.workspace.key, wsKey("h1", "w1"));
+  const w2 = index.views.get(wsKey("h1", "w2"));
+  assert.deepEqual(ids(w2.allTree.roots), ["otherWsParent"]);
+  // Turning background on makes the hidden parent visible again, so the child nests under it.
+  const shown = buildSessionIndex(rows, { showBackgroundSessions: true, searchTerms: [] });
+  const shownW1 = shown.views.get(wsKey("h1", "w1"));
+  const shownParent = shownW1.allTree.roots.find((node) => node.row.id === "hiddenParent");
+  assert.ok(shownParent);
+  assert.deepEqual(ids(shownParent.children), ["hiddenChild"]);
+  assert.ok(!ids(shownW1.allTree.roots).includes("hiddenChild"));
+});
+
+test("session-model: parent cycles break deterministically without losing a row", () => {
+  const self = makeRow("self", { lastActivityAt: at(1) });
+  self.parentAgent = self.ref;
+  const selfTree = buildSessionTree([self]);
+  assert.deepEqual(ids(selfTree.roots), ["self"]);
+  assert.equal(selfTree.roots[0].depth, 0);
+
+  const a = makeRow("a", { lastActivityAt: at(1) });
+  const b = makeRow("b", { lastActivityAt: at(2) });
+  const c = makeRow("c", { lastActivityAt: at(3) });
+  const d = makeRow("d", { lastActivityAt: at(4) });
+  const treeParent = makeRow("treeParent", { lastActivityAt: at(5) });
+  a.parentAgent = c.ref;
+  b.parentAgent = a.ref;
+  c.parentAgent = b.ref;
+  d.parentAgent = treeParent.ref;
+  treeParent.parentAgent = b.ref;
+  const rows = [d, treeParent, c, a, b];
+  const first = buildSessionTree(rows);
+  const second = buildSessionTree([...rows].reverse());
+  const firstFlat = flatten(first.roots);
+  const secondFlat = flatten(second.roots);
+  assert.equal(firstFlat.length, 5);
+  assert.equal(new Set(firstFlat.map((node) => node.row.id)).size, 5);
+  assert.deepEqual(ids(first.roots), ids(second.roots), "cycle breaking does not depend on input order");
+  assert.deepEqual(firstFlat.map((node) => node.row.id), secondFlat.map((node) => node.row.id));
+  assert.equal(first.roots.length, 1);
+  assert.equal(first.roots[0].row.id, "a", "the earliest node in sorted order inside the cycle becomes the root");
+  const depth = Object.fromEntries(firstFlat.map((node) => [node.row.id, node.depth]));
+  assert.equal(depth.a, 0);
+  assert.ok(depth.b === 1 || depth.b === 2);
+  for (const value of Object.values(depth)) assert.ok(value <= MAX_SESSION_INDENT_DEPTH);
+});
+
+test("session-model: background sessions are hidden by default and search hits titles only", () => {
+  const bg = makeRow("bg", { background: true, title: "后台秘密", lastActivityAt: at(1) });
+  const normal = makeRow("normal", { title: "修复登录", lastActivityAt: at(2) });
+  const blank = makeRow("blank", { title: null, lastActivityAt: at(3) });
+  const deploy = makeRow("deploy", { title: "部署生产", lastActivityAt: at(4) });
+  const onlyBg = makeRow("onlyBg", { background: true, workspaceId: "w-bg", title: "仅后台", lastActivityAt: at(5) });
+  const rows = [bg, normal, blank, deploy, onlyBg];
+  const off = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [] });
+  const offW1 = off.views.get(wsKey("h1", "w1"));
+  assert.equal(offW1.summaryAll.total, 3);
+  assert.ok(!ids(offW1.allTree.roots).includes("bg"));
+  assert.equal(off.views.has(wsKey("h1", "w-bg")), false, "a workspace with only hidden background sessions has no visible tree");
+  assert.equal(offW1.titleHit, false);
+  const on = buildSessionIndex(rows, { showBackgroundSessions: true, searchTerms: [] });
+  const onW1 = on.views.get(wsKey("h1", "w1"));
+  assert.equal(onW1.summaryAll.total, 4);
+  assert.ok(ids(onW1.allTree.roots).includes("bg"));
+  assert.equal(on.views.get(wsKey("h1", "w-bg")).summaryAll.total, 1);
+
+  const hit = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: ["登录"] });
+  const hitW1 = hit.views.get(wsKey("h1", "w1"));
+  assert.equal(hitW1.titleHit, true);
+  assert.deepEqual(hitW1.titleMatches.map((row) => row.id), ["normal"]);
+  assert.deepEqual(ids(hitW1.matchedTree.roots), ["normal"]);
+  assert.equal(hitW1.summaryMatched.total, 1);
+  assert.equal(hitW1.summaryAll.total, 3, "the unfiltered summary is still available to the workspace row");
+
+  const fallbackHit = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: ["未命名"] });
+  assert.deepEqual(fallbackHit.views.get(wsKey("h1", "w1")).titleMatches.map((row) => row.id), ["blank"]);
+  const bgHit = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: ["后台"] });
+  assert.equal(bgHit.views.get(wsKey("h1", "w1")).titleHit, false, "hidden background titles never match");
+  assert.equal(bgHit.views.has(wsKey("h1", "w-bg")), false);
+  const bgShownHit = buildSessionIndex(rows, { showBackgroundSessions: true, searchTerms: ["后台"] });
+  assert.equal(bgShownHit.views.get(wsKey("h1", "w1")).titleHit, true);
+  assert.equal(bgShownHit.views.get(wsKey("h1", "w-bg")).titleHit, true);
+  const multi = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: ["修复", "部署"] });
+  assert.equal(multi.views.get(wsKey("h1", "w1")).titleHit, false, "all terms must hit the same display title");
+  const workspaceWord = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: ["w1"] });
+  assert.equal(workspaceWord.views.get(wsKey("h1", "w1")).titleHit, false, "workspace ids are not session titles");
+});
+
+test("session-model: unchanged workspaces keep view identity when one session changes", () => {
+  const a = makeRow("a", { lastActivityAt: at(1) });
+  const b = makeRow("b", { lastActivityAt: at(2) });
+  const c = makeRow("c", { workspaceId: "w2", lastActivityAt: at(3) });
+  const rows = [a, b, c];
+  const options = { showBackgroundSessions: false, searchTerms: [] };
+  const first = buildSessionIndex(rows, options);
+  const second = buildSessionIndex(rows, options, first.cache);
+  assert.equal(second.views.get(wsKey("h1", "w1")), first.views.get(wsKey("h1", "w1")));
+  assert.equal(second.views.get(wsKey("h1", "w2")), first.views.get(wsKey("h1", "w2")));
+  const nodeB = first.views.get(wsKey("h1", "w1")).allTree.roots.find((node) => node.row.id === "b");
+
+  const a2 = makeRow("a", { status: "running", lastActivityAt: at(0.5) });
+  const third = buildSessionIndex([a2, b, c], options, second.cache);
+  const w1 = third.views.get(wsKey("h1", "w1"));
+  assert.notEqual(w1, first.views.get(wsKey("h1", "w1")), "the changed workspace gets a new view");
+  assert.equal(third.views.get(wsKey("h1", "w2")), first.views.get(wsKey("h1", "w2")), "other workspaces keep identity");
+  assert.deepEqual(ids(w1.allTree.roots), ["a", "b"]);
+  assert.equal(w1.summaryAll.running, 1);
+  const nodeBAfter = w1.allTree.roots.find((node) => node.row.id === "b");
+  assert.equal(nodeBAfter, nodeB, "an unchanged row node is reused inside the rebuilt workspace");
+  assert.equal(w1.allTree.roots.find((node) => node.row.id === "a").row, a2);
+  assert.ok(!rows.includes(a2));
+});
+
+test("session-model: archive warning names interruption only for live work", () => {
+  const running = sessionArchiveWarning(makeRow("run", { status: "running" }));
+  assert.ok(running && running.includes("正在运行") && running.includes("会中断"));
+  const initializing = sessionArchiveWarning(makeRow("init", { status: "initializing" }));
+  assert.ok(initializing && initializing.includes("启动") && initializing.includes("中断"));
+  const background = sessionArchiveWarning(makeRow("bgwork", { status: "idle", backgroundWork: { count: 2 } }));
+  assert.ok(background && background.includes("后台工作") && background.includes("中断") && background.includes("2"));
+  assert.equal(sessionArchiveWarning(makeRow("idle", { status: "idle" })), null);
+  assert.equal(sessionArchiveWarning(makeRow("closed", { status: "closed" })), null);
+  assert.equal(sessionArchiveWarning(makeRow("error", { status: "error" })), null);
+  assert.equal(sessionArchiveWarning(makeRow("attention", { requiresAttention: true, attentionReason: "finished" })), null);
+});
+
+test("session-model: archive error classification separates known failures from unknown outcomes", () => {
+  assert.equal(SESSION_ARCHIVE_UNKNOWN_MESSAGE, "归档结果未知，未自动重发，请刷新核对会话状态。");
+  for (const message of [
+    "Paseo host is disconnected: h2",
+    "Unknown Paseo host: h9",
+    "Plugin has stopped",
+  ]) {
+    const result = classifySessionArchiveError(new Error(message));
+    assert.equal(result.outcomeUnknown, false, `known pre-send failure: ${message}`);
+    assert.equal(result.reason, message);
+  }
+  for (const error of [
+    new Error("Request timed out"),
+    Object.assign(new Error("Request failed"), { code: "DAEMON_CONNECTION_LOST" }),
+    new Error("Transport not connected"),
+    new Error("outer wrapper", { cause: new Error("socket closed before response") }),
+    new Error("ECONNRESET while waiting for agent_archived"),
+  ]) {
+    const result = classifySessionArchiveError(error);
+    assert.equal(result.outcomeUnknown, true, `unknown outcome for ${error.message}`);
+    assert.equal(result.reason, error.message);
+  }
+  const rejected = classifySessionArchiveError(new Error("archive rejected by host policy"));
+  assert.equal(rejected.outcomeUnknown, false);
+  assert.equal(rejected.reason, "archive rejected by host policy");
+  const plain = classifySessionArchiveError("plain timeout string");
+  assert.equal(plain.outcomeUnknown, true);
+  assert.equal(plain.reason, "plain timeout string");
+  // Cyclic cause chains must terminate.
+  const cyclic = new Error("wrapper");
+  cyclic.cause = cyclic;
+  assert.equal(classifySessionArchiveError(cyclic).outcomeUnknown, false);
+});
+
+test("session-model: preferences default, toggle and legacy-document parsing keep expansion keys", () => {
+  const defaults = defaultHostTreePreferences();
+  assert.equal(defaults.showBackgroundSessions, false);
+  assert.deepEqual(defaults.expandedWorkspaceSessions, []);
+  const key = wsKey("h1", "w1");
+  const expanded = applyPreferenceChange(defaults, { type: "toggleWorkspaceSessions", workspaceKey: key });
+  assert.deepEqual(expanded.expandedWorkspaceSessions, [key]);
+  assert.equal(expanded.showBackgroundSessions, false);
+  const collapsedAgain = applyPreferenceChange(expanded, { type: "toggleWorkspaceSessions", workspaceKey: key });
+  assert.deepEqual(collapsedAgain.expandedWorkspaceSessions, []);
+  const withBackground = applyPreferenceChange(expanded, { type: "showBackgroundSessions", value: true });
+  assert.equal(withBackground.showBackgroundSessions, true);
+  assert.deepEqual(withBackground.expandedWorkspaceSessions, [key], "toggling one preference keeps the other");
+  assert.equal(
+    applyPreferenceChange(withBackground, { type: "showBackgroundSessions", value: true }),
+    withBackground,
+    "an unchanged value returns the same document",
+  );
+  const legacy = hostTreePreferencesSchema.parse({ sort: "name", collapsedHosts: ["h9"] });
+  assert.equal(legacy.showBackgroundSessions, false);
+  assert.deepEqual(legacy.expandedWorkspaceSessions, []);
+  assert.equal(legacy.sort, "name");
+  const pruned = pruneCollapsedKeys(
+    { ...withBackground, collapsedHosts: ["h-gone"], collapsedProjects: ["[\\\"h-gone\\\",\\\"p1\\\"]"] },
+    { hostIds: ["h1"], projectKeys: [], groupKeys: [], readyHostIds: ["h1"], prunable: true },
+  );
+  assert.equal(pruned.showBackgroundSessions, true);
+  assert.deepEqual(pruned.expandedWorkspaceSessions, [key], "collapse pruning never drops expansion keys");
+  assert.deepEqual(pruned.collapsedHosts, []);
+  assert.deepEqual(hostTreePreferencesSchema.parse(pruned), pruned);
+});

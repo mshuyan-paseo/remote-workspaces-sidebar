@@ -33,6 +33,19 @@ export function HostTreeSettingsScreen({ theme }: PluginSurfaceProps) {
           );
         }}
       />
+      <SettingsSwitch
+        label="显示后台会话"
+        hint="默认隐藏后台会话（background 助手）。开启后在工作区下一并列出；它们不会改变后台工作区的可见性规则。"
+        value={ready ? settings.values.showBackgroundSessions : false}
+        disabled={!ready || settings.saving}
+        onValueChange={(value: boolean) => {
+          if (settings.status !== "ready") return;
+          void settings.save(
+            applyPreferenceChange(settings.values, { type: "showBackgroundSessions", value }),
+            settings.revision,
+          );
+        }}
+      />
       <SettingsSelect<TextSize>
         label="文字大小"
         hint="「主机与项目」侧边栏的文字与图标大小，仅保存在本设备。「跟随 Paseo 外观」会随 Paseo「设置 → 外观」中的基础字号缩放，其余档位为固定大小。"

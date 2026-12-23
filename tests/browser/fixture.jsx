@@ -39,21 +39,28 @@ const props = {
   active: { workspace: null, agent: null },
   navigation: {
     openWorkspace: (ref) => { controls.openedWorkspaces.push(ref); },
-    openAgent: () => {},
+    openAgent: (ref) => {
+      controls.openedAgents.push(ref);
+      if (controls.openAgentImpl) controls.openAgentImpl(ref);
+    },
     openTerminal: () => {},
     openProject: (ref) => { controls.openedProjects.push(ref); },
   },
   dismiss: () => {},
 };
 
+let viewRoot = null;
 window.fixture.mount = () => {
   const view = controls.registrations.find((r) => r.api === 'addSidebarView' && r.def.id === 'host-tree');
   if (!view) throw new Error('addSidebarView(host-tree) was not registered');
   const Component = view.def.Component;
-  createRoot(document.getElementById('root')).render(
+  if (viewRoot) viewRoot.unmount();
+  viewRoot = createRoot(document.getElementById('root'));
+  viewRoot.render(
     <SidebarViewFrame><Component {...props} /></SidebarViewFrame>,
   );
 };
+window.fixture.unmount = () => { if (viewRoot) { viewRoot.unmount(); viewRoot = null; } };
 window.fixture.registrationSummary = () => controls.registrations.map((r) => ({ api: r.api, id: r.def.id, title: r.def.title }));
 
 /**

@@ -7,6 +7,10 @@ export const hostTreePreferencesSchema = z.object({
   direction: z.enum(["desc", "asc"]).default("desc"),
   runningFirst: z.boolean().default(true),
   showBackgroundWorkspaces: z.boolean().default(false),
+  /** R47: background sessions (helper agents) stay hidden unless explicitly shown. */
+  showBackgroundSessions: z.boolean().default(false),
+  /** R47: workspace keys whose session list the user expanded; collapsed by default. */
+  expandedWorkspaceSessions: z.array(z.string()).default([]),
   collapsedHosts: z.array(z.string()).default([]),
   collapsedProjects: z.array(z.string()).default([]),
   collapsedGroups: z.array(z.string()).default([]),
@@ -65,6 +69,8 @@ export type PreferenceChange =
   | { type: "direction"; value: HostTreePreferences["direction"] }
   | { type: "runningFirst"; value: boolean }
   | { type: "showBackgroundWorkspaces"; value: boolean }
+  | { type: "showBackgroundSessions"; value: boolean }
+  | { type: "toggleWorkspaceSessions"; workspaceKey: string }
   | { type: "textSize"; value: TextSize }
   | { type: "toggleHost"; hostId: string }
   | { type: "toggleProject"; projectKey: string }
@@ -359,6 +365,15 @@ export function applyPreferenceChange(
       return current.showBackgroundWorkspaces === change.value
         ? current
         : { ...current, showBackgroundWorkspaces: change.value };
+    case "showBackgroundSessions":
+      return current.showBackgroundSessions === change.value
+        ? current
+        : { ...current, showBackgroundSessions: change.value };
+    case "toggleWorkspaceSessions":
+      return {
+        ...current,
+        expandedWorkspaceSessions: toggleKey(current.expandedWorkspaceSessions, change.workspaceKey),
+      };
     case "textSize":
       return current.textSize === change.value ? current : { ...current, textSize: change.value };
     case "toggleHost":

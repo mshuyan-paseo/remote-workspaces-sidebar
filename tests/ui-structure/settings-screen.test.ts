@@ -18,8 +18,8 @@ import { applyPreferenceChange, hostTreePreferencesSchema } from "../../shared/p
 /**
  * COMMON-R6 §6 / canonical-v3 G2 runtime structure scenarios for remote-workspaces-sidebar
  * (ADOPTION §6). The only screen using host settings components is client/settings-screen.tsx
- * (HostTreeSettingsScreen): a SettingsSection with a SettingsSwitch and a SettingsSelect as
- * direct section children. Coverage: loading / default(empty) / full / error / invalid /
+ * (HostTreeSettingsScreen): a SettingsSection with two SettingsSwitch rows and a SettingsSelect as
+ * direct section children (the second switch is R47 "显示后台会话"). Coverage: loading / default(empty) / full / error / invalid /
  * saving(disabled) / compact smoke (the screen does not read layout) / save interaction.
  * No collapsible regions exist on this screen (collapse state belongs to the sidebar view).
  * Four anti-vacuity controls prove the runtime checker actually reports U5/U2 (v3) and
@@ -70,11 +70,14 @@ test("ui-structure: ready with default values (empty state) keeps both rows dire
   assertCleanStructure(renderer.toJSON());
   const stats = structureStats(renderer.toJSON());
   assert.equal(stats.sections, 1);
-  assert.equal(stats.rows, 2);
+  assert.equal(stats.rows, 3);
   assert.equal(stats.cards, 0);
   const switchRow = renderer.root.findByProps({ label: "显示后台工作区" });
   assert.equal(switchRow.props.value, false);
   assert.equal(switchRow.props.disabled, false);
+  const sessionSwitchRow = renderer.root.findByProps({ label: "显示后台会话" });
+  assert.equal(sessionSwitchRow.props.value, false);
+  assert.equal(sessionSwitchRow.props.disabled, false);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.value, "auto");
   assert.equal(selectRow.props.disabled, false);
@@ -110,6 +113,7 @@ test("ui-structure: ready with full customized values is clean and reflects the 
     direction: "asc",
     runningFirst: false,
     showBackgroundWorkspaces: true,
+    showBackgroundSessions: true,
     collapsedHosts: ["h1"],
     collapsedProjects: ['["h1","p1"]'],
     collapsedGroups: ["status:running"],
@@ -118,8 +122,9 @@ test("ui-structure: ready with full customized values is clean and reflects the 
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
   assertCleanStructure(renderer.toJSON());
   const stats = structureStats(renderer.toJSON());
-  assert.equal(stats.rows, 2);
+  assert.equal(stats.rows, 3);
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.value, true);
+  assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.value, true);
   assert.equal(renderer.root.findByProps({ label: "文字大小" }).props.value, "large");
   await unmountStructure(renderer);
 });
@@ -132,6 +137,8 @@ test("ui-structure: error state disables both rows and the select carries the er
   const switchRow = renderer.root.findByProps({ label: "显示后台工作区" });
   assert.equal(switchRow.props.disabled, true);
   assert.equal(switchRow.props.value, false);
+  assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.value, false);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.disabled, true);
   // Dispatch 139 REQ-06: the host error text is funneled for display (Chinese explanation).
@@ -145,6 +152,7 @@ test("ui-structure: invalid state disables both rows and the select carries the 
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
   assertCleanStructure(renderer.toJSON());
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.disabled, true);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.disabled, true);
   assert.equal(selectRow.props.error, "操作失败：document invalid");
@@ -167,6 +175,7 @@ test("ui-structure: saving (busy) locks both rows via disabled", async () => {
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
   assertCleanStructure(renderer.toJSON());
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.disabled, true);
   assert.equal(renderer.root.findByProps({ label: "文字大小" }).props.disabled, true);
   await unmountStructure(renderer);
 });
@@ -211,7 +220,28 @@ test("ui-structure: compact smoke — the screen does not read layout and stays 
   readyHarness();
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(true)));
   assertCleanStructure(renderer.toJSON());
-  assert.equal(structureStats(renderer.toJSON()).rows, 2);
+  assert.equal(structureStats(renderer.toJSON()).rows, 3);
+  await unmountStructure(renderer);
+});
+
+test("ui-structure: settings shows the background sessions switch off by default and saves it (REQ-07)", async () => {
+  resetHarness();
+  const saveCalls = readyHarness();
+  const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
+  assertCleanStructure(renderer.toJSON());
+  const sessionSwitch = renderer.root.findByProps({ label: "显示后台会话" });
+  assert.equal(sessionSwitch.props.value, false, "background sessions are hidden by default");
+  assert.equal(sessionSwitch.props.disabled, false);
+  await act(async () => {
+    sessionSwitch.props.onValueChange(true);
+  });
+  assert.equal(saveCalls.length, 1);
+  assert.equal(saveCalls[0].revision, "7");
+  assert.equal(saveCalls[0].values.showBackgroundSessions, true);
+  assert.deepEqual(
+    saveCalls[0].values,
+    applyPreferenceChange(hostTreePreferencesSchema.parse({}), { type: "showBackgroundSessions", value: true }),
+  );
   await unmountStructure(renderer);
 });
 

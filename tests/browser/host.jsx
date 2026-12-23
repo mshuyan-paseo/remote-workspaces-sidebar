@@ -42,6 +42,15 @@ export const controls = window.fixture = {
   copied: [],
   openedWorkspaces: [],
   openedProjects: [],
+  openedAgents: [],
+  openAgentImpl: null,
+  agentArchiveCalls: [],
+  agentArchiveImpl: null,
+  useAgentsCalls: 0,
+  // Test-only render probe: when non-null, every host primitive invocation
+  // records its accessibilityLabel. Memoized rows that skip rendering invoke
+  // no primitives, so the log measures the real re-render scope.
+  renderLog: null,
   registrations: [],
   revision: 0,
   listeners: new Set(),
@@ -69,6 +78,11 @@ controls.archiveImpl = async (ref, options) => {
   }
   return { requestId: 'r-forced', workspaceId: ref.id, archivedAt: new Date().toISOString(), error: null };
 };
+controls.agentArchiveImpl = async (ref) => {
+  controls.agents = controls.agents.filter((agent) => agent.ref?.key !== ref.key);
+  bump();
+  return { archivedAt: new Date().toISOString() };
+};
 
 // ---------------------------------------------------------------------------
 // @getpaseo/plugin doubles
@@ -80,6 +94,40 @@ export const defineSettings = (definition) => definition;
 // @getpaseo/plugin/client doubles — official query semantics
 // ---------------------------------------------------------------------------
 function refId(ref) { return typeof ref === 'string' ? ref : (ref?.key ?? ref?.id ?? ''); }
+function shallowEqual(left, right) {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  return leftKeys.every((key) => Object.is(left[key], right[key]));
+}
+const subscribeFixture = (listener) => {
+  controls.listeners.add(listener);
+  return () => controls.listeners.delete(listener);
+};
+/**
+ * Mirrors @getpaseo/plugin/client's usePaseoSelector +
+ * useSyncExternalStoreWithSelector contract: the store notifies on every
+ * revision, but a component only re-renders when its selection changes under
+ * the supplied equality (shallowEqual for selectors, Object.is otherwise).
+ */
+function useFixtureSelection(select, equals) {
+  const instRef = useRef(null);
+  if (!instRef.current) instRef.current = { hasValue: false, value: null };
+  const inst = instRef.current;
+  const getSnapshot = () => {
+    const next = select();
+    if (!inst.hasValue) {
+      inst.hasValue = true;
+      inst.value = next;
+      return next;
+    }
+    if (equals(inst.value, next)) return inst.value;
+    inst.value = next;
+    return next;
+  };
+  return useSyncExternalStore(subscribeFixture, getSnapshot, getSnapshot);
+}
 function collectionQuery(snapshots, query) {
   let items = [...snapshots];
   if (query?.hosts) items = items.filter((s) => query.hosts.includes(s.hostId));
@@ -109,18 +157,30 @@ function collectionQuery(snapshots, query) {
 export function useHosts() { useFixtureRevision(); return controls.hosts; }
 export function useWorkspaces(query) { useFixtureRevision(); return collectionQuery(controls.workspaces, query); }
 export function useProjects(query) { useFixtureRevision(); return collectionQuery(controls.projects, query); }
-export function useAgents(query) { useFixtureRevision(); return collectionQuery(controls.agents, query); }
-export function useWorkspace(ref, selector) {
-  useFixtureRevision();
+export function useAgents(query) { controls.useAgentsCalls += 1; useFixtureRevision(); return collectionQuery(controls.agents, query); }
+export function useWorkspace(ref, selector, equals) {
   const id = refId(ref);
-  const snapshot = controls.workspaces.find((w) => w.ref?.key === id || w.id === id) ?? null;
-  return snapshot && selector ? selector(snapshot) : snapshot;
+  return useFixtureSelection(() => {
+    const snapshot = controls.workspaces.find((w) => w.ref?.key === id || w.id === id) ?? null;
+    return snapshot && selector ? selector(snapshot) : snapshot;
+  }, equals ?? (selector ? shallowEqual : Object.is));
 }
-export function useProject(ref, selector) {
-  useFixtureRevision();
+export function useAgent(ref, selector, equals) {
   const id = refId(ref);
-  const snapshot = controls.projects.find((p) => p.ref?.key === id || p.id === id) ?? null;
-  return snapshot && selector ? selector(snapshot) : snapshot;
+  const hostId = typeof ref === 'object' && ref !== null && 'hostId' in ref ? ref.hostId : null;
+  return useFixtureSelection(() => {
+    const snapshot = controls.agents.find((agent) =>
+      agent.ref?.key === id || (agent.id === id && (hostId == null || agent.hostId === hostId)),
+    ) ?? null;
+    return snapshot && selector ? selector(snapshot) : snapshot;
+  }, equals ?? (selector ? shallowEqual : Object.is));
+}
+export function useProject(ref, selector, equals) {
+  const id = refId(ref);
+  return useFixtureSelection(() => {
+    const snapshot = controls.projects.find((p) => p.ref?.key === id || p.id === id) ?? null;
+    return snapshot && selector ? selector(snapshot) : snapshot;
+  }, equals ?? (selector ? shallowEqual : Object.is));
 }
 
 const settingsParseCache = new Map();
@@ -155,6 +215,15 @@ export function useSettings(def) {
 
 export function usePaseo() {
   return {
+    agents: {
+      ref: (ref) => ({
+        id: ref?.id ?? ref,
+        archive: async () => {
+          controls.agentArchiveCalls.push({ key: ref?.key ?? null, id: ref?.id ?? null, hostId: ref?.hostId ?? null });
+          return controls.agentArchiveImpl(ref);
+        },
+      }),
+    },
     workspaces: {
       ref: (ref) => ({
         archive: async (options) => {
@@ -275,6 +344,7 @@ export function Text({ children, style, numberOfLines, accessibilityRole, access
 }
 
 export function Pressable({ children, style, onPress, onLongPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }) {
+  if (controls.renderLog && typeof accessibilityLabel === 'string') controls.renderLog.push(accessibilityLabel);
   const [pressed, setPressed] = useState(false);
   const isDisabled = Boolean(disabled || accessibilityState?.disabled);
   const resolved = typeof style === 'function' ? style({ pressed, hovered: false }) : style;
