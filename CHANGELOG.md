@@ -1,0 +1,164 @@
+# Changelog
+
+本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
+
+## Unreleased
+
+### 派单 160 / R47 v0.12.0：官方会话状态、左移对齐、只列非空闲与分组会话计数
+
+- **唯一官方状态源**：侧边栏会话不再由插件自行推导。新增 `client/official-agent-state.ts`，状态逐会话委托公开 `@getpaseo/protocol/agent-state-bucket#deriveAgentStateBucket`，输入取每台在线主机（本机与跨主机）公开 `getPaseoClient(serverId).agents.list({includeBackground:true,filter:{includeArchived:false,includeBackground:true},subscribe:{}})` 的完整 `PaseoAgent`；每机一个订阅、翻完所有 cursor 页并消费 `agent_update` upsert/remove，不轮询、不逐会话 refresh。官方六桶显示为需处理、出错、运行中、等待中、有新结果、空闲；看过的错误与普通初始化按官方归空闲，删除旧 `sessionStatusKind` 自写映射、父子推导等待、工作区“有效状态”合成及旧空闲名额逻辑。工作区左侧图标、底色、运行优先排序与按状态分组恢复使用宿主原生 `indicator`。
+- **订阅失败自动恢复与权威新鲜度**：期望在线主机集合与实际连接分开；首次 list、翻页或订阅 error 时仍期望在线的主机由目录类自动按 1、2、5、10、30 秒退避重建，此后每 30 秒，每机至多一个计时器，订阅建立且全部分页完成才清零。离线/卸载取消计时并释放，旧连接迟到 snapshot/update/error 完全隔离。连接有效时完整快照始终权威、不闪回空闲；失效时完整不旧于精简 `updatedAt` 则继续用，精简更新则由同一官方函数按精简字段重算。翻页不覆盖建连后的实时更新（含同 `updatedAt` 不同 `waitingOn` 与实时移除）；只有完整重建翻完所有页后才清理该主机已不存在的旧快照，中途失败不清理；snapshot 缺 `entries` 直接忽略，不回落旧首屏。
+- **只列官方非空闲**：工作区展开仅显示非 `done` 会话；空闲父有可列子时提升顶层；官方 `done` 仍计入总数、隐藏并在无障碍注明“另有 N 个空闲未列出”；搜索标题命中的 `done` 行照常显示；“显示更多”仅用于顶层 `attention` 有新结果超过 5 个，其他活跃行与搜索命中的 `done` 行豁免。归档确认仍统计全部级联子会话（含隐藏后台/空闲）。运行→完成未读→查看变空闲即时移出；全空闲无箭头、无空行、不跳标题、保留展开偏好，重新活跃恢复按偏好展开，键盘焦点行消失回收到所属工作区。
+- **对齐与字重**：顶层会话状态图标与工作区图标同列、标题对齐工作区第二行；子级沿用共享步长且视觉深度仍封顶两级；显示更多、全局空状态与跨主机“来自 …”副行跟随同一会话文字边界。工作区标题统一加粗 `600`（选中、未选中、活跃、未读标题或 done 无会话行均同），会话标题保持常规 `400`；选中继续以 `surface2` 背景与未选中的原生状态底色/透明背景区分，前景色不变，桌面与移动一致。
+- **分组标题统计会话**：置顶、主机、项目、按状态分组标题数字统一来自各成员工作区行展示的 `SessionSummary` 求和，分子只含官方活跃桶（需处理/出错/运行中/等待中），全组颜色取最紧急官方活跃桶；`attention`/`done` 不填分子；零会话不显示数字、零活跃只显灰色总数；折叠不改数字，搜索/隐藏后台工作区按现有可见成员规则，跨主机同 ID 独立；无障碍读作“N 个活跃，共 M 个会话”。归档/移除确认仍按工作区语义。
+- **验证**：新增/重写官方状态一致性、订阅分页与生命周期、退避重连、失效新鲜度、翻页实时优先、重建清理、缺失 snapshot entries、列表过滤、搜索例外、摘要聚合与真实 Chromium 对齐/字重/分组计数用例；发布前完整门禁主单测 789/789、UI 结构 34/34、真实浏览器 38/38，typecheck、build:check、`--managed-install`、requirements（140 绑定）、docs、log-sanitize 全 PASS。截图证据见主控验收记录，不随插件分发。
+- **兼容性**：公开 SDK/宿主要求保持 `0.22.3`／`>=0.22.2`；不提升最低 Paseo 版本、不改依赖；本次升 minor（新增会话视图、官方状态自动恢复与分组展示能力）。
+
+
+## v0.7.0 变化
+
+- daemon 以 `0.0.0.0` 或 `[::]` 监听时，移除项目能正确连接到本机 daemon。
+- 「复制 CLI 删除命令」失败时弹出错误提示，不再产生未捕获的 Promise 异常。
+- 移除失败后，菜单状态记录最新的主机在线状态，再次重试时以此为依据。
+- 本机 `serverId` 获取失败后不再永久放弃：启动阶段有限次重试，后续调用时惰性重取。
+- 最低 Paseo 版本提高到 `>=0.20.3`，SDK 升级到 `0.20.3`。
+
+## v0.7.1 变化
+
+- 快速连续修改偏好（例如连续折叠两台主机）不再丢失后一次操作：保存被串行化，界面立即显示本地结果。
+- 主机“连接中”显示为“连接中”而不是“离线”，并在重连期间保留其上一次的工作区状态指示；不在主机目录中的主机显示为“状态未知”，其“新建工作区”和“移除项目”入口不可用。
+- 工作区数据由 5 个并行订阅合并为 1 个，搜索和状态变化时的重算开销相应降低。
+- 已移除的主机或项目留下的折叠状态会在下次保存偏好时清理。
+- 移除项目失败时按稳定错误码决定是否换路，不再依赖中文文案；请求发出后连接中断会被报告为“结果未知”且不会自动重发。
+- 窄侧边栏中，工作区标题保留最小宽度；“协作 N”“子任务 N”徽标在标题行放不下时移到第二行。
+
+## v0.7.2 变化
+
+- 折叠键按主机裁剪：只有归属主机在线且数据已到达时，该项目已不存在的折叠键才会被清理；离线或仍在加载的主机的折叠状态不再丢失。
+- 移除项目失败的提示去掉传输层包装（`requestType=… code=…`、`Request failed: ` 前缀与 `[RWS_*]` 代码），只显示可读的失败原因。
+- 删除按中文文案匹配的旧回退：不带错误码的服务端消息视为未知失败，不换路、不重发（见上文“移除项目的执行路径”）。
+
+## v0.7.3 变化
+
+- 宿主的工作区列表与项目列表是分别到达的。此前某台在线主机的工作区先到、项目列表尚未到达时，一次偏好保存会把该主机的全部项目折叠键误当作已失效而清除；现在只有项目列表真正到达后才会裁剪该主机的项目键，工作区分组本身不再被视为“数据已到达”。
+
+## v0.7.4 变化
+
+- 0 项目的在线主机不再永久滞留失效折叠键：侧边栏对每台在线且项目列表为空的主机，在每个“空列表段落”发起一次 `getPaseoClient(serverId).projects.list()` 只读探测，权威应答为空即视为“项目列表已加载”，其已删除项目的折叠键在确认后的下一次偏好保存时被清理。只有发起探测时段落仍是当前段落，应答才会确认（段落中途项目列表变非空再变空会重新探测，旧应答作废）；探测失败、宿主未提供该 API 或主机离线时保守保留，不裁剪；每个段落至多探测一次，失败不重试。
+- 重连窗口搁浅的偏好变更自动补存：设备设置在保存往返期间短暂不可用导致排队变更搁浅时，设置恢复 ready 后控制器立即恢复保存，不再等到下一次用户操作；补存仍遵守既有的冲突重放 / 回滚契约。
+- “确定失效”的保留项目折叠键（归属主机已移除、或无法归属任何已知主机）设有全局上限（200 个），超限按最旧优先淘汰，覆盖频繁增删主机时已移除主机键的累积；仍登记主机（离线 / 加载中）的键永不因上限淘汰，仍存在的项目键永不淘汰；主机目录未应答时不淘汰任何键。
+
+## v0.9.0 变化
+
+- 状态完全信任 Paseo 原生工作区指示器：删除整套跨主机血缘推导引擎（状态覆写、「跨主机运行中 / 跨主机待确认」与「协作 N」「子任务 N」徽标及其跳转菜单项）。等待状态与跨主机子任务等待由 Paseo `>=0.21.2` 原生 `waiting` 指示器与 `waitingOn` 等待计数承载，不再被客户端推导掩盖。
+- 全主机 `useAgents` 订阅精简为仅按 `a.workspace.key` 维护后台工作区归属，零 JSON 序列化，不随 agent 状态或标题更新重投影；「显示后台工作区关闭时，含未归档活跃会话的后台工作区仍强制显示」契约保持不变。
+- `compareWorkspaceSnapshots`、`encodeProjectGroupMeta`、`workspaceGroupKeys` 去掉额外的指示器解析参数，`assembleHostTree` 去掉跨主机协作 / 父会话活动参数，项目与主机状态直接由原生指示器聚合。
+- 最低 Paseo 版本提高到 `>=0.21.2`，SDK 升级到 `0.21.3`。
+
+## v0.9.1 变化
+
+- 保留「移除项目」，并修复非环回监听与本地 IPC 的兼容：监听地址改由 Paseo 的 `parseHostTarget` 解析，通配地址仍映射到环回；Unix Socket / Windows 命名管道改走本地 IPC（`ws` 的 `socketPath`），不再直接报“不支持”。Paseo 0.21 起只在环回或本地 IPC 上接受本地凭证，非环回 LAN / Tailscale 监听会在读取凭据前明确报错，避免静默发送注定被拒的 `localCredential`。
+- 确认前的本地活动提示一行显示：工作区归档为`将中断 N 个活跃代理`（无活跃时代之以`仅隐藏，不删除磁盘文件`），移除项目把实时工作区归档数与活跃代理数合成一行（`归档 N 个工作区并中断 A 个代理`等）。宿主返回的具体warnings/错误仍全文经`formatUiError`可见，不吞关键后果；旧“将同时停止 N 个…”冗长复句已被r6紧凑文案取代。
+- 渲染纯度与 Hook 规则：`readiness.observe` 从渲染期迁入 `useEffect`；去掉 `useAgents` 的条件调用与 `getPaseoClient` 的运行期存在性检查；`WorkspaceRow` 用字段 selector + 浅比较订阅，无关 metadata 变化不再重渲染整行。
+- 新增全局动作、快捷键 `Mod+Shift+H` 与 Command Center 条目，一键在「主机与项目」和 Paseo 默认侧栏之间切换，不占用视图工具栏空间。
+- 新增 `@getpaseo/protocol` 与 `ws` 运行时依赖，安装时以 `npm ci --omit=dev` 准备 IPC 传输。
+
+## v0.9.4 变化
+
+- 适配上游 #13415 私有 IPC（`ownerEndpoint`）：「移除项目」优先拨 `paseo.pid.ownerEndpoint` 本地命名管道 / Unix socket（owner 预准入，无需 `local-credential`，hello 不带 `auth`）。（本条当时「新 daemon 不再写 `local-credential`」的表述对 0.21.5 不成立，已在下文「dev 变化」纠偏：0.21.5 仍无条件写该文件，legacy 为现生效主路径、owner 轨为前向兼容保留。）
+- 旧 daemon 回退容错：无 `ownerEndpoint` 时回退 `listen` 环回/本地 IPC，`local-credential` 缺失、为空或非法一律按无凭据连接，彻底消除 `ENOENT` 抛错。
+- 陈旧 `ownerEndpoint`（daemon 重启换管道名等）连接失败时自动回退一次本地 `listen`；每次移除都新鲜读取 `paseo.pid`，重启后的新随机管道名即时生效。
+- IPC 拨号统一为上游 21b2705 形状：`new WebSocket("ws://localhost/ws", { createConnection: () => net.connect(socketPath), maxPayload })`，Windows 命名管道实测稳定。
+- 安全边界不放松：`ownerEndpoint` 仅接受合法本地 IPC（Windows 命名管道 / 绝对 Unix socket 路径），远程 UNC、目录穿越、相对路径与非 IPC 目标一律拒绝；非环回监听仍在拨号前明确报错。
+- 新增真实 OS 级本地 IPC 集成测试（`tests/project-remover-ipc.test.mjs`）：真实 `http` + `ws WebSocketServer` 监听 Windows 命名管道 / Unix socket，覆盖无凭据 owner 握手、无 `ownerEndpoint` 无凭据不抛 `ENOENT`、陈旧端点回退、重启换新管道重读与远端/注入拒绝。
+- 修正 `client/tree-model.ts` 过时的 0.21.3 SDK 注释为 0.21.4。
+
+## dev 变化（Impl-3 文档纠偏 + 底线对齐）
+
+- 连接主路径现时态纠偏（RWS-4，派单 100-D）：舰队统一 0.22.1 后，本机 `paseo.pid` 携带 `ownerEndpoint`（Windows 命名管道），owner IPC 私有通道为当前实际生效的主路径，legacy `listen` 降为回退轨；凭据读取的缺失容错保持不变。此前基于 0.21.5 源码核实的「legacy listen 为主路径、owner 轨休眠」表述在 0.22.1 已不成立（0.21.5 当时属实，作为历史注记保留）；v0.9.4 历史条目原文不动。
+- 版本底线统一提高到 `>=0.21.5`（舰队统一底线；此前为跨端底线 min(PC 0.21.5, 移动端 0.21.4)）。
+- 私有项目移除执行器、跨主机执行器池与手写 WS 协议层零改动（用户未选 F1，执行器为 #13413 上游缺口下的唯一合法解）；非环回拒拨与 UNC 拒绝等安全边界不变。
+
+
+## v0.11.0（2026-12-23）
+
+- 派单 152-A（SDK 精确对齐 Paseo 0.22.3，仅推 dev 不发版、不改版本号/tag）：`@getpaseo/protocol`（dependencies）与 `@getpaseo/client`、`@getpaseo/plugin`（devDependencies）由精确 `0.22.2` 升精确 `0.22.3` 并同步 `package-lock.json`（连带锁定的 relay 同为 0.22.3）；`requirements.paseo` 保持 `>=0.22.2`。OVERVIEW 现时态 SDK 叙述同步为 0.22.3，宿主 COMPAT/下限语义与历史记录保留；未改业务代码/版本号/母版。
+- 派单 153 / R47（`feat/workspace-sessions` 分支，仅推该分支、不合入 dev、不发版、不改版本号）：侧边栏在每个工作区行下一级显示会话。
+  - 新增纯函数模块 `client/session-model.ts`：不可变 `PluginAgentSnapshot` 经 `Group.title` JSON 编码/解码（按对象缓存编码、按标题复用行对象）；**唯一状态映射 `sessionStatusKind`** 与是否载入无关——permission/未知原因/无原因旧 requiresAttention→需处理（AlertCircle 警告色，最高优先、豁免上限）；`status=error` 或 reason error→出错（红叉、排需处理之后、豁免上限）；普通 running/initializing 保持运行中旋转环/启动中灰环（豁免、排在错误之后）；`finished`+requiresAttention 未读→新增「有新结果」（行图标盒内 7px 实心 accent 圆点，低调未读标记，不用警告/危险色，排启动中之后、普通空闲之前，**计入**最近五条且不豁免）；其余 idle/closed→空闲中性空心圆点（普通 closed 绝不显示成出错/done）；真实 0.22.3 `attentionReason` 仅 `finished|error|permission|null`，原生 `deriveAgentStateBucket` 也把 permission 归 needs_input、未读 error 归 failed、其余 finished 归通用 attention（Ready to review），与本次细分一致；插件公开快照无 pendingPermissions，只能据公开 requires/ reason 映射。排序 需处理 > 出错 > 运行中 > 启动中 > 有新结果 > 普通空闲，同桶按 `lastActivityAt` 降序（同值按身份稳定）；标题空白兜底「未命名会话」；中文相对时间（刚刚 / N 分钟前 / N 小时前 / 昨天 / N 天前 / N 个月前 / N 年前）；汇总 `N 个会话[ · M 运行中]` 的 M 同样由 `sessionStatusKind==="running"` 得出，不直接数原始 status。
+  - 嵌套与几何：仅同主机且同一工作区可见集合内的父会话挂载子会话，视觉深度封顶 2 级；缩进由工作区真实布局共用常量推导为 `paddingLeft(10) + 箭头槽(桌面 28 / compact 36) + levelStep × (1 + min(depth,2))`，`levelStep = fs(11) + 4 + 2`（Pin 图标 + 标题前导间距 + 2px 余量，默认字号 18px），图标盒与间距同令牌，因此会话状态图标和标题都位于工作区图标/标题右侧（Pin 前缀的置顶标题也至少右 2px），子、孙会话逐级右移；无可见会话的工作区不画箭头，但主按钮内部保留同宽左内边距作为可点击打开工作区的占位。跨主机父不嵌套并标「来自 <父主机名>」，留在自己的工作区；父为后台隐藏/不可见/已归档/在别的工作区时子会话为顶层；有向父指针用显式访问状态确定性断环（环内排序最靠前节点置空父指针），自环同型，不丢行、不递归未断环指针。
+  - 上限与后台：`idle`/`closed` 与未读 `new_result` 是受限种类，共享顶层最近 5 个名额，其余显示「显示更多」；20 条 closed+finished 未读最多显示最近五条，不刷屏；顶层自身或任一后代为需处理/出错/运行中/启动中即 exempt，始终显示（旧 closed+permission / closed+error 再多再旧也必可见）；子会话不单独占名额；后台会话默认隐藏，设置页新增「显示后台会话」开关（device 偏好 `showBackgroundSessions`），后台会话不参与后台工作区强制显示口径；工作区无可见会话不显示箭头。
+  - 偏好：`HostTreePreferences` 新增 `showBackgroundSessions`（默认 false）与 `expandedWorkspaceSessions`（默认 []，旧文档缺字段由 zod 补默认）；`PreferenceChange` 新增 `showBackgroundSessions` 与 `toggleWorkspaceSessions`；`pruneCollapsedKeys` 扩展为同时按就绪主机清单裁剪陈旧展开键并复用 200 个确定失效键上限，离线/未就绪主机保留（详见「偏好保存」）。箭头按钮独立于「打开工作区」按钮；普通时提交持久 toggle，搜索自动展开期间只翻转组件内临时折叠、不写偏好。工作区行在按主机/按状态/置顶区三处共用同一组件与同一偏好键。
+  - 搜索：`matchesSessionTitle` 只匹配可见会话的显示标题（全部词命中，后台隐藏不参与）；会话标题命中但工作区自身不匹配时只渲染命中会话并自动展开，工作区自身也匹配时展示全部可见会话并自动展开；搜索自动展开不写偏好、不改变展开键。根以 `{searchKey,collapsed:Set}` 保存本次搜索的临时折叠：搜索强制展开时点箭头只翻转临时集合（折叠后重点可再展开），即使原本 savedExpanded 的工作区也可临时折叠且零 `saveCalls/settings` 改动；词变/清空即丢弃覆盖，清空必回搜索前保存的展开/折叠状态。
+  - 会话菜单（根部单一 `AnchoredActionMenu`）：打开（真实宿主 `navigation.openAgent(ref)` 自带 hostId 跨主机）、复制会话 ID、归档会话（仅此三项，无重命名/中断）。归档走公开 `usePaseo().agents.ref(ref).archive()`（真实 0.22.3 宿主 `createPluginReferenceApi` 对带 hostId 的 AgentRef 解析到目标主机在线 API，SDK 句柄调用 `daemonClient.archiveAgent(id)`）；已核实 `getPaseoClient(serverId)` 同样只在主机在线时可用。二次确认面板按真实 0.22.3 `AgentManager.cascadeArchiveChildren` / `shouldDetachFromArchivedParent` / `detachAgentUnlocked` 语义，从完整未过滤快照（含折叠、隐藏、后台子会话）计算并显示「将一并归档 N 个子会话，其中 M 个正在运行。」：同主机同工作区的后代递归计入；同主机直接子会话跨工作区或打开独立标签页时，宿主只 detach 该直接子节点，其下级仍跟随该子节点均不归档。`detached` 只数直接被分离的直接子节点；`detachedDescendants` 另数其下级保留数。确认文案为「X 个子会话会保留并脱离此会话（其下 K 个也保留）。」，K=0 时省略括号。跨主机子树只披露数量并明确未计入（是否归档取决于所在主机），已 detach 的交接会话无父链接不参与；本插件只归档父会话，不代宿主级联。父会话运行中显示「该会话正在运行，归档会中断当前轮次。」且按钮为「确认归档并中断」，`initializing`/后台工作>0 或存在运行中子会话时也升级为中断确认。`classifySessionArchiveError` 区分明确未连接/未知主机/插件停止（已知失败，可手动重试）与 timeout/传输断开（结果未知）：调用恰一次、提示「归档结果未知，未自动重发，请刷新核对会话状态。」并禁用再次提交。打开/归档失败经 `formatUiError` toast，不白屏。
+  - 性能：全树每渲染仍仅调用一次 `useAgents`；`SessionRow` 与 `WorkspaceRow` 记忆化、根回调 `useCallback` 稳定、节点按行对象与深度复用、工作区视图按可见行引用与选项复用；折叠工作区不渲染任何会话行。真实无头浏览器 4 主机 / 200 工作区 / 1000 会话实测（`tests/browser/ui.test.mjs` R47 性能用例，最终 `npm test` 数字见 `artifacts/self-check-133/fix-153/report-153-r3.md`）：首挂载约 1.29s（1000 会话行各渲染 1 次），单会话状态变化约 128ms 且只重渲染该会话行、其菜单触发器与所属工作区行各 1 个（其余 199 工作区 / 999 会话行由 memo 跳过），单次更新 `useAgents` 调用 1 次，折叠一个工作区使其 5 条会话行从 DOM 消失。
+  - 健壮性：断环后的 `buildSessionTree` 改为显式帧栈后序构造（复用 `reusableNode` 身份），归档影响 `computeSessionArchiveImpact` 的遍历与跨主机/分离分支子树计数改显式栈，`SessionTreeNodes` 改显式栈前序扁平行渲染；不存在随逻辑父链深度增长的递归。6000 层同主机同工作区单链和跨主机边界下 6001 行深支均完整建成并正确计数，深度仍封顶2。
+  - 测试：`tests/session-model.test.mjs` 20 条纯模型用例（原18 + 20条closed/finished未读上限与closed权限/错误必可见1条 + 6000层树与计数边界1条；既有状态/排序/上限/分离断言同步终审口径）；`tests/ui-structure/settings-screen.test.ts` 扩为三行并新增开关保存用例；`tests/ui-structure/host-tree-view.test.ts` 新增箭头只展开/令牌/closed 空闲用例；`tests/browser/ui.test.mjs` 共 27 条（原12既有 + R47 15条：桌面完整流、390宽、显示更多、嵌套/跨主机、搜索自动展开及搜索中临时折叠两次点击零保存、后台开关、归档失败/未知、离线/重连、三视图一致性、增删/重挂载、1000会话性能、几何/占位三视图、级联确认框子会话数、展开键清理、closed finished未读/权限/错误同列的桌面+390截图断言）。测试宿主替身 `tests/browser/host.jsx` 的 `useWorkspace/useProject/useAgent` 为忠实的 `useSyncExternalStoreWithSelector` 语义，并新增会话归档、`useAgent`、`openAgentImpl` 与仅测试用 `renderLog` 探针；`Icon` 按真实像素尺寸绘制 SVG 占位图形、`ActivityIndicator` 绘制可见圆环、`ProjectIcon` 绘制首字母徽记。先红后绿：旧代码首轮纯模型缺失红、ui-structure8红、浏览器R47 11/11红；二轮 `red-r2-session-model.log`/`red-r2-browser.log` 六条定向全红；终审返工轮 `red-r3-session-model.log` 20条中8红（closed权限被吞、finished未读旧归需处理/排序/上限错、分离计数含孙辈、6000层旧递归失败等），`red-r3-browser.log` 五条定向0/5红（搜索旧实现点击无效却写偏好、状态新用例超时、桌面/更多旧排序、旧分离文案）；修复后定向与最终门禁全绿，最终数字见 `artifacts/self-check-133/fix-153/report-153-r3.md`。
+- 派单 153 / R47 r4（主控对 `r47-r3-archive-cascade-confirm.png` 的布局复核；在 `2228f90` 上另起提交，仅推 `feat/workspace-sessions` 不合入 dev/不发版）：【历史与撤回说明：主控复审已撤回r4“确认框底边不得盖过下一行、必须流内占位让位”的错误前提，r6已删除整条占位机制；r4的rnStyle测试替身修复仍有效。r4正文仅作历史归档，当前契约见r6】原记录：行内确认框按实测高度让位下一行 + 确认 Button 对齐真实宿主 md 指标 + 修正测试替身失真。
+  - 真实源码依据：本机 Paseo 渲染包 `Button`（module1551）`base` 为 row / center / center / gap8 / 1px border；默认 md 用 `createControlGeometry`（module783）`minHeight` pointer32、touch44，`paddingHorizontal` pointer16、touch24，label 用 `fontSize.base=14`、`fontWeight.medium=500`；`AppearanceText numberOfLines` 仅透传调用方可选值，不强制截断或 nowrap，minHeight 不是固定 height，长标签可换行增高。插件没有导入宿主 Button，而在 `AnchorCompactButton` 自绘：现按上述 md 几何用 minHeight（不写死 height）、无垂直 padding、row/center/center、1px solid、font14/500（用户大字偏好只增不减）、`flexShrink:1` 自然换行；pointer/coarse 分支对应 32/16 与 44/24。
+  - 真实布局问题与修复：旧 `AnchorMenu` 仅 portal absolute 覆盖在列表上，实测级联确认框 top216/bottom427 压住下一交互行 top214，底下主机二两侧残片可见。现 `AnchorMenu` 仍保持 viewport 有界 maxHeight、单例 ResizeObserver、首测后 opacity1 和固定 footer，同时把实测面板高度经 `onMeasuredHeight` 交根；根 `MenuReservationContext` 按 `{target,rowKey,height=实测高度+ANCHOR_POPOVER_GAP}` 在所属行（WorkspaceRow 行后、SessionTreeNodes 对应会话行后、ProjectSectionFrame 项目头行后）的正常文档流插入 `MenuFlowSpacer`。后续行整体下移，确认框底边不越下一行顶边；高度全来自实测，无固定菜单/行高。
+  - 测试替身：`tests/browser/host.jsx` 新增 `rnStyle`，View/Pressable/Text/ScrollView/TextInput 统一把 RN `padding/marginHorizontal/Vertical` 转为 CSS，并按 RN/RN-web 默认只对确有宽度的边给 solid border 默认值（不再静默丢 padding、也不会给单边误加通配 borderStyle 产生黑框）。旧探针 confirm 仅91×17、padding0/border0 是替身失真；修复后真实 DOM confirm132×32、文字98×18居中，水平padding16、solid1px。测试仍用真实 Chromium 布局/点击，不放松断言。
+  - 横扫覆盖：真实浏览器新增 `R47: 300与390宽确认框底边不越过下一行顶边，短文案与最长文案按钮均不溢出文字` 与 `R47: 行内确认框同类横扫——重命名、强制归档与删除项目在300和390宽均让位下一行并含住按钮文字`；原级联确认用例及400矮窗xxlarge多条警告/长诊断两用例追加同一几何 helper（menu.bottom≤nextRow.top、footer/button在实测面板内、按钮实际高/minHeight/padding/border/row对齐/字号字重/标签内容盒不溢出及scrollWidth）。旧代码红基线 `red-r4-browser.log` 三条定向0/3；修复后定向3/3、I3/L2 2/2、完整浏览器29/29；最终typecheck/build:check/完整npm test数字及新截图见 `artifacts/self-check-133/fix-153/report-153-r3.md` r4续节。
+- 派单 153 / R47 r6（主控撤回r4让位前提+确认框精简；基线`543f5a6`，功能分支另起提交；完整门禁后授权合dev并发v0.11.0，不升级主机不删文件）：**撤占位恢复纯Modal浮层 + 紧凑确认框**。
+  - 浮层真实要求：`AnchorMenu`是Modal portal，覆盖后面列表行正常；删除`MenuReservationContext/MenuFlowSpacer/MenuRowReservation/onMeasuredHeight/menuMeasuredHeight`及host引用，撤销`ANCHOR_POPOVER_GAP`额外导出。r6先红`red-r6-browser.log`在543f5a6上打开首步菜单即见列表下移；实现后真实浏览器桌面1280/300/390验证不透明背景、四边1px solid、命中按钮中心为自身、按钮文字无溢出、浮层全在视口，打开/关闭前后所有列表按钮矩形完全不变；底部向上弹、300/390均不产生占位留白。
+  - 外观与按钮：正文/底部间距收紧不出现大片空白；保留既有菜单宽；`AnchorCompactButton`桌面按宿主SM：pointer最小高28、水平padding12、默认标签12/500，xxlarge按偏好增到17；触屏minHeight44。按钮短文字：会话/工作区归档`取消`/`归档`（强制态`强制归档`），项目`取消`/`移除`，重命名`取消`/`保存`；busy用`归档中…/移除中…/重连中…/保存中…`，未知结果禁用`结果未知`。
+  - 会话确认：标题`归档「名」？`单行省略；唯一`sessionArchiveSummary(session,impact)`只输出四种一行后果：有子会话且子运行中`连同 N 个子会话，M 个运行中将中断`；有子会话均未运行`连同 N 个子会话`；无子会话自身运行`正在运行，将中断`；自身运行且有子会话把自身计入运行数`连同 N 个子会话，共 M+1 个运行中将中断`；否则无说明。running后果用warning色，其余muted；旧三段隐藏/跨主机/脱离文案与crossHost/detached/detachedDescendants统计、类型、渲染、断言全部删除；`computeSessionArchiveImpact`只剩`{children,running}`并继续用r5 host-qualified共享索引，跨主机同ID用例保留只断言精确级联数。宿主归档错误仍全文显示/ toast，已知失败可重试、未知不重发。
+  - 其他确认：工作区正常标题+`仅隐藏，不删除磁盘文件`或`将中断 N 个活跃代理`一行；强制态保留每条宿主原文警告、删静态“将跳过这些检查”，按钮`强制归档`；项目移除一行摘要随实时工作区/活跃代理计数在`仅移除记录，不删除磁盘文件`、`归档 N 个工作区，不删除磁盘文件`、`将中断 A 个活跃代理`、`归档 N 个工作区并中断 A 个代理`间取值，未提交改动等具体损失警告及错误/诊断/CLI复制行均保留；重命名同步紧间距小按钮。
+  - 验证：`r6-dev-typecheck-2.log`exit0；ui-structure34/34；纯模型22/22；真实浏览器R6定向通过（桌面/300/390全场景、逐种文案精确、说明单行无裁切、按钮文字不溢出、打开关闭行位置不变）。最终完整门禁/发版提交/版本/截图以报告r6与发布记录为准。
+- 派单 153 / R47 r5（独立复审`report-154-d.md`第九节 R3-01阻塞/R3-02；在`32cf930`上另起提交，仅推功能分支，不合dev不发版）：**统一 host-qualified 会话键/父子索引 + 对齐公开 backgroundWork 等待态 + 更正r3报告叙述**。
+  - R3-01：`session-model.ts` 原先只有显示树用 host+id、归档影响仍按裸父/子 id 建桶与 visited。现唯一 `sessionKey(hostId,id)`（hostId+NUL+id）同时生成自身键与父地址；唯一 `indexSessionRelations(rows)` 以自身键建`rowsByKey`、以父地址建`childrenByParent`，`buildSessionTree` 的可见性/断环与 `computeSessionArchiveImpact` 的主栈/跨主机与分离子树收集/visited 全部消费这同一索引。无关同名根 h1/h2 `same` 互不串；h1 `R→L(dup)→LC` 与 h2 `Rrem(dup)→RC` 在任意输入顺序一致得到 h1 R `children2,crossHost2`、h2 Rrem `children1,crossHost0`；深层 dup/x2/c 同名跨三主机也稳定。UI 的编码分组/解码缓存键、SessionTreeNodes React key、菜单占位 rowKey 改用同一 sessionKey；节点缓存按行对象WeakMap，workspace 分组/折叠用已有 host-qualified workspace ref.key，打开/归档 API始终传完整 `AgentRef{hostId,id,key}`（`useAgent(action.ref)`/`navigation.openAgent(action.ref)`/`paseo.agents.ref(action.ref).archive()`）；`copyText(session.id)`仅复制展示用裸 ID值，不作身份索引。真实浏览器两主机裸 dup 独立行/跳转/归档和确认计数均通过。
+  - R3-02：公开 `PluginAgentSnapshot` 有 `backgroundWork:{count}`、无 `waitingOn`；宿主投影 `createPluginAgentSnapshot` 用 `countedBackgroundWork`(`runningCount ?? count ??0`)填该count，不投影daemon waitingOn。插件只读公开count，不读内部状态。唯一映射新增 `waiting`：权限/未读error→running→公开backgroundWork.count>0 waiting→generic finished/initializing→idle；waiting排运行中之后、启动中/有新结果/空闲之前，标签“等待中”，图标复用 `StatusGlyph indicator="waiting"` 的静态Clock与indicatorVisual克制青色；pending权限和出错仍先于等待。等待中是活跃后台工作，参照宿主 `isAgentBusy`/桶优先级列exempt，不占五条名额且其祖先继承免限；summary.total含它、running只数kind running。纯模型22项中含新增等待优先级/继承/上限/汇总用例；真实浏览器桌面+390新截图 `r47-r5-waiting-desktop.png`/`r47-r5-waiting-mobile-390.png` 验证4条waiting均Clock青色无新结果点，运行中+后台仍spinner，真实无后台finished未读仍绿点，旧waiting行默认/展开都可见。公开接口看不到仅内部waitingOn的边界在需求/报告诚实列明。
+  - r3报告第74行已改正：旧码先closed→idle只显unread01..05/hidden15不刷屏；只有旧idle+finished夹具才会误归需处理借免责刷屏。红基线`red-r5-session-model.log`22条中2红（waiting实际idle、归档影响crossHost1而非0），`red-r5-browser.log`两条定向0/2（旧等待顺序把finished误作new_result、旧h1 dup确认错误披露h2跨主机1）；修复后定向2/2。完整门禁结果见 `artifacts/self-check-133/fix-153/report-153-r3.md` r5续节。
+- 派单 149（共享脱敏母版定稿同步，仅推 dev 不发版）：经 `sync-gates --apply --repos remote-workspaces-sidebar` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 错误/告警展示与连接日志出口不变，全量门禁通过（typecheck/build:check/npm test/check-requirements/check-docs/check-log-sanitize/sync-gates --check）。
+- 派单 146-N 返工（仅测试基础设施 `tests/project-remover-ws.test.mjs`，生产代码零改动，仅推 dev 不发版、不改版本号、不打 tag）：
+  - 修复 `driveUntil` 用 2000 次 `setImmediate` 轮数（约 12–20 ms）等待真实 `paseo.pid`/凭据 I/O、机械盘繁忙即误败的问题：改为以未被 mock 的 `performance.now()` 单调时钟给 30 秒真实时间上限，原循环体与断言不变；`waitForSocket`（旧 5000 轮约 21 ms）同口径改真实 30 秒上限，`driveClock` 增加同口径真实时间保护。首次失败后进程不退出的根因由失败/超时清理处理：`cleanupTimedOutDrive(t)` 关闭挂起 FakeDaemonSocket（pending reader 拒绝、生产 finally 正常收尾）、迟到 socket 标记中止、`mock.timers.reset()` 恢复真实计时器。
+  - 新增 D146-N 对抗回归：给真实生产 `paseo.pid` 的 `fs.promises.readFile` 加 150 ms 真实延迟，旧 2000 轮算法 16.7 ms 即放弃并红，新实现等待约 158 ms 后通过；另有真实时间上限命中后的清理回归。证据见 `artifacts/self-check-133/fix-146/`。
+- 派单 144（RWS-Z2-01/02 根治＋接入共享私有文本脱敏，仅推 dev 不发版、不改版本号、不打 tag）：
+  - 新增 `shared/private-text-redaction.ts`（sync-gates 母版同步，唯一路径/凭据/邮箱规则来源）。`shared/ui-error.ts` 的 `formatUiError` 删除自带引号/无引号路径扫描与 URL/令牌/键值正则：保留 fs 码中文映射、传输包装剥离、`操作失败：` 中文前缀、空白压缩、300 上限与历史占位 `[路径已隐藏]`/`[redacted]`，脱敏与截断委托共享 `redactPrivateText`。修复撇号/空格/`Program Files (x86)` 路径残片（RWS-Z2-01）与单双引号/JSON 键值凭据明文（RWS-Z2-02），`PGPASSWORD=…` 等无分隔符前缀键名同样遮罩。
+  - 母版 `server/local-daemon-connection.ts` 的 `redactAndCapLog` 改为委托共享模块（mode `home`、主目录整段 `~`、凭据 `<REDACTED>`、邮箱打码、`…[truncated]` 计入上限），旧本地路径/凭据正则删除。
+  - 同步 237 条统一向量夹具；普通向量走真实 `formatUiError`（fs 映射断言精确中文、占位归一），显式 `options` 向量直测共享可选模式，长前缀用中性重复词真实跨过 300 字符边界。新增 `tests/redaction-regression.test.mjs` 与真实无头浏览器 D144-N 归档警告像素/零泄漏回归。先红后绿，证据见 `artifacts/self-check-133/fix-144/`。
+- 派单 139 补充（三仓统一路径脱敏验收，仅推 dev 不发版）：20 条合成验收样例入仓作夹具，逐条断言不得含私有路径片段、保留指引正文、幂等，并加长前缀使路径跨越截断边界验证先脱敏后截断。按规则把全角标点（，。；：！？、）设为路径硬边界——路径后的中文指引（如「，请检查权限后重试」）不再被吞。
+- 派单 139 扩展（错误/告警显示统一漏斗，仅推 dev 不发版、不改版本号、不打 tag）：
+  - 新增本仓唯一显示漏斗 `shared/ui-error.ts` 的 `formatUiError`，语义与文件打开插件一致：Node fs 错误码给中文；绝对路径脱敏（引号内整体、无引号跨空格延伸，覆盖 Windows 正反斜杠/UNC/file:///POSIX，含空格与中文目录，宁多遮不漏）；URL 凭据/令牌脱敏；未识别英文保留脱敏细节并加「操作失败：」中文说明；先脱敏后限长 300、中文结果幂等。侧边栏全部错误/告警出口（操作失败 toast、归档警告、移除失败 toast 与内联提示、设置页错误）统一经此漏斗；依赖原始错误文本的故障转移/超时判断保持先判断、仅显示时脱敏。功能性路径（工作区/项目目录）与计数提示不受影响。新增 wiring 锁：未来新增 toast 或错误文本绕过漏斗即测试变红。真实无头浏览器桌面与 390 宽各一条零路径像素断言。
+- 派单 137-D（R46 集中根治，仅推 dev 不发版、不改版本号、不打 tag）：
+  - `RWS-R46-01`（必修）：偏好被拒保存的重放改为 `[...batch, ...unsaved].reduce(applyPreferenceChange, latest.values)`，根治「保存在途被并发写者拒绝 + 往返内用户再次点击」时后一次变更从显示与存储永久静默丢失、且零冲突提示的缺陷。先红后绿：旧代码单测 4 红 + 真实无头浏览器 1 红（设置页真实点击并发直写后 `collapsedHosts` 为 `[]`），修后单测 27/27、浏览器 9/9 全绿；新增最坏时序对抗回归覆盖在途新变更、撤销语义、第三轮变更、二次被拒回滚与搁浅补存路径。
+  - `RWS-R46-02`（前向兼容）：用户契约不变，显式文档化移除流对宿主 `0.22.2` `COMPAT(workspaceArchiveWarnings)` legacy 分支的依赖与 2027-06-15 到期观察点，写明 COMPAT 移除前必须补「显式声明能力 + warnings/force 两步确认」；本机与隧道内 `hello` 两处注释同步，新增 2 条 hello 契约锁单测。
+  - `C1`：`requirements.paseo` `>=0.22.0` → `>=0.22.2`（舰队统一底线）。
+  - 母版对齐：`sync-gates --apply` 同步门禁脚本与共享 `server/local-daemon-connection.ts`（137-M 的主目录脱敏 + JSON 引号键脱敏升级），运行时无业务改动。
+
+## v0.10.4（2026-12-21）
+
+- 派单 120-C（G3-RWS-01..05）：锚点菜单保活（移除把 measuredHeight 清零的被动 effect，改函数式更新）与测试宿主替身忠实对齐 0.22.2 react-native-web 单例 ResizeObserver；SDK 三包精确 pin `0.22.2`；defaultSleep 支持 AbortSignal 取消，取消/卸载立即 clearTimeout；项目移除开 socket 前先做阶段预算前置校验，预算耗尽快失败不建新连接；精简过时 SDK 注释；同步清理旧凭据与 `sockPath` 死分支引用。
+- 派单 125-Fix-Z101：同步共享母版脱敏门禁 `check-log-sanitize.mjs` 的 `console.*` 全覆盖（consoleRe 扩展至 log/warn/error/info/debug/dir/trace/table，并覆盖 `process.stdout/stderr.write` 全部生产日志出口）；本仓仅同步该门禁脚本，运行时代码零改动。
+
+## v0.10.3（2026-12-20）
+
+- 派单 102-B（RWS-F1，仅推 dev 不发版）：整次项目移除调用建立单一绝对总截止时间（默认 `DEFAULT_OVERALL_BUDGET_MS` 27s，严格 < 30s 宿主 invoke 帽），根治多阶段串行等待（本机最坏 5+5+22=32s、路由最坏 4×5+22=42s、含 stale 回退更高）叠加超过宿主帽的残留缺口：每一个异步等待阶段收敛为 `min(阶段预算, 剩余时间)`，剩余 ≤0 按阶段归属抛结构化错误（发送前 LOCAL/ROUTE 可换路、发送后 RESPONSE_TIMEOUT 不重发）；显式 `timeoutMs` 保持自定义测试行为并兼作总预算。新增 4 项最坏时序对抗回归（慢连接+慢握手+静默移除、慢路由链、发送前预算耗尽归属、27s 常量契约），先红后绿（旧代码 31.8s/33.2s/2.0s 超预算红 → 修后总预算内结构化返回绿）；REQUIREMENTS REQ-03/REQ-04 同步增补与绑定。
+- 派单 100-D（RWS-1/2/3/4 + G1-14 + 底线 `>=0.22.0`，仅推 dev 不发版）：项目移除超时预算收紧到宿主 30s invoke RPC 帽以内（`DEFAULT_TIMEOUT_MS` 15s→5s、`DEFAULT_REMOVE_TIMEOUT_MS` 45s→22s，connect/handshake + remove ≤ 28s），让结构化 `RWS_RESPONSE_TIMEOUT` 先于宿主裸超时返回（RWS-1）；客户端对极端情况下仍收到的裸 `Plugin RPC timed out` 纵深兜底映射为 REQ-04 中文安全指引「移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态」，且 `shouldFailoverToNextCandidate` 对其返回 false 绝不重发（RWS-1）。路由移除等待改为单一绝对 deadline，持续无关路由帧不再延展超时预算（RWS-2）。本机/路由路径握手后发送瞬间 socket 同步抛错统一包码 `RWS_LOCAL_DAEMON_UNAVAILABLE`，`requestSent` 移到发送成功之后，发送失败即确未发出、正常触发 REQ-03 故障转移（RWS-3）。OVERVIEW 现时态连接主路径纠偏为 0.22.1 实况（owner IPC 命名管道主路径、legacy listen 回退，历史 v0.9.4 原文不动）（RWS-4）。宿主底线 `>=0.21.5`→`>=0.22.0`；同步共享母版门禁 G1-11（release 强制 `--managed-install`）/G1-12（log-sanitize 覆盖 stdout/stderr）/G1-14（local-daemon-connection 严格限长）。最坏时序对抗先红后绿回归：红基线 5 项（宿主帽竞态、无关帧重置、发送瞬间断连本机/路由、裸超时映射）→ 全绿。
+
+## v0.10.2（2026-12-20）
+
+- 派单 82-A（L2 根治 + G8）：贴边菜单 `AnchorMenu` 增加有界最大高度 `max(120, windowHeight - 2*margin)`，内容区改为可滚动 `ScrollView`（flexGrow:0 / flexShrink:1），重命名/归档/移除确认的底部按钮行移入 flexShrink:0 固定 footer 槽——矮窗口（如 400px）+ 大字号（xxlarge）+ 多条宿主归档警告或移除失败长诊断时，「强制归档 / 确认移除」永不裁出窗外，警告文本可滚动触达；`anchor-position` 定位高度同步 clamp，超高估计不再把顶部挤出屏外。新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（`tests/browser`，仅 devDependencies 引入 `playwright-core` + `react-dom`，系统 Edge 无头回退）：多主机分组/空主机保留/搜索/排序/置顶/折叠/复制路径、归档两步确认（无 force→警告→force）、400px+xxlarge+≥4 警告 L2 回归（先红后绿）、移除失败长诊断同型、偏好快速连打单在途合并保存；`verify:ui` 串入 `npm test` 并 5 连跑 0 失败。运行时依赖零改动；真实 0.22.1 宿主编译与 `--managed-install` PASS。移动抽屉手势/Android 返回键关闭为真机专属项（M4），待用户确认。
+- Dispatch 65-E (C1/C2/C6): synced check-docs / check-log-sanitize gates and the precise check-requirements skip-detection; configured paseoGates.sanitizers; added the missing v0.10.1 version note below (C1 drift fix).
+- 派单 76-C：SDK 对齐 Paseo `0.22.1`（`@getpaseo/protocol` 运行时依赖与 `@getpaseo/plugin` / `@getpaseo/client` devDependency 三包 `0.22.0` → `0.22.1`，lock 同步，未引入 `zod-aot`），运行时零改动；`@getpaseo/protocol/messages` 规范导入路径保持不变；清单要求保持 `>=0.21.5`。真实 `0.22.1` 宿主只读核验：21/21 锚点 PASS；protocol 0.22.1 运行时依赖仅 `semver`/`zod`，`ws-outbound.aot` 产物不再导入 `zod-aot`；SDK `client/contracts.d.ts` 与 `server/lifecycle.d.ts` 与 `0.22.0` 字节级一致；safer-archive 警告/强制归档契约复核未变。
+
+## v0.10.1（2026-12-20）— 项目移除未知结果不重发（G3，派单 51-C）+ 门禁同步
+
+- 派单 51-C G3：项目移除「未知结果不重发」统一客户端与服务端契约（传输中断且请求可能已发出时保守不换路重发，提示核对）。
+- 派单 53 门禁同步：check-requirements 门禁、精确 ASAR pickle 读取、脱敏 local-daemon-connection。
+
+## v0.10.0（2026-12-19）— 适配 Paseo 0.22.0 safer-archive + 托管安装门禁（R13，派单 34-S1/36-S1）
+
+- SDK 三包 `@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` pin 升到 `0.22.0`（含 lock）；`requirements.paseo` 保持 `>=0.21.5`（舰队统一底线，未提高）。
+- 工作区归档接入 0.22.0 safer-archive：首次「确认归档」由宿主跑安全检查（运行中代理、即将删除的目录内容、插件 `workspace.archive.before` 警告）；被阻止时不做任何变更，弹窗保留并逐条展示宿主返回的 `warnings`（插件警告冠插件名），按钮变为「强制归档」，二次明确确认后才以 `archive({ force: true })` 跳过检查重试。未声明警告能力的旧宿主（0.21.6）首次确认即归档，行为不变；无警告的错误仍按原 toast 提示。
+- 【历史实现记录，其措辞与让位结论已被r6取代】旧「将同时停止 N 个正在运行/等待中的代理」预检曾为确认前提示（覆盖旧宿主与宿主内置检查不计的 waiting 代理）；宿主警告到达后让位隐藏。官方 `inspectWorkspaceArchive` 仅在低层 `DaemonClient` 上，插件公开面（`PaseoApi` / `PluginPaseoApi`）未暴露，故权威警告取自 `archive()` 响应。
+- 托管安装兼容：归档警告类型改从 `@getpaseo/protocol/messages` 导入 `WorkspaceArchiveWarning`（type-only）。宿主编译器对 type-only 的 `@getpaseo/protocol/*` 导入豁免本地解析；而 `@getpaseo/client` 是 devDep、`npm ci --omit=dev` 不装且不在外部化豁免名单，type-only 导入它会在托管编译硬失败。**本仓未引入 zod-aot 运行时依赖**：源码无 protocol/client 运行时导入，编译不触及 protocol 0.22.0 的 `ws-outbound.aot.d.ts → zod-aot` 声明链；托管模拟实测 zod-aot 未安装下编译 PASS、bundle 0 处 zod-aot（舰队 zod-aot pin 仅适用于运行时拖入该链的仓库）。
+- 同步舰队托管安装门禁 `scripts/check-host-compile.mjs --managed-install`（派单 36，sync-gates 同步）：复制插件树 → `npm ci --omit=dev` → 真实宿主编译器编译，捕获 dev 树隐藏的类型依赖。
+- 测试 harness 新增 `workspaceArchiveImpl` 注入归档结果，mock `archive(options)` 记录并透传 options；新增 3 个 ui-structure 用例（阻止→警告→强制、无警告错误、旧宿主直接成功）。
+- 升 **minor**：归档警告/强制功能用到 0.22.0 才有的 `archive({force})` 与 `result.warnings` API（派单 36 步骤 3「用到 0.22.0 才有 API → minor」），非纯兼容修复；`requirements.paseo` 未提高，旧宿主优雅降级。
+
+## v0.9.7（2026-12-19）— 共享本机守护进程连接模块 + 项目移除多监听解析（R10，派单 27A/29A）
+
+- 接入舰队共享 `server/local-daemon-connection.ts`（sync-gates 同步，5 仓逐字节一致，仅依赖 node: 内置模块）。`server/project-remover.ts` 的 `resolvePaseoHome`/`resolveOwnerEndpoint`/`resolveDaemonEndpoint`/`readLocalCredential` 委托该模块（保留精确规范化 URL 与通配映射、owner IPC 校验与安全边界）。
+- 项目移除的本机 daemon 解析支持多监听地址：新增 `resolveListenEndpoint`，对 `paseo.pid.listen` 逗号拆分（如 cage `127.0.0.1:6767,127.0.0.1:6768`）取首个本地候选，修复此前只认单个地址的限制；非本地候选仍拒拨。
+- 文字更正：`client/tree-model.ts` 将 projectless（projectId:null）表述改为「0.21.6 之后的版本（截至 0.21.6 尚未包含）」，防御代码 workspaceProjectRef 保留。
+- 新增 `tests/local-daemon-connection.test.mjs` 回归（多监听/null 就绪/非回环/owner 优先/规范化/owner 拒绝）。既有测试与门禁保留。升 patch：缺陷修复+内部重构；`requirements.paseo` 保持 `>=0.21.5`，SDK pin 不变。
