@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.22.2`（舰队统一底线，派单 137-D 抬升；运行底线保持 `>=0.22.2`，无新接口依赖）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.3`（派单 152-A 精确对齐，0.22.3 与 0.22.2 的 plugin/client/protocol/relay 包除各自 package.json 外逐字节相同）。
+- 最低 Paseo 版本：`>=0.22.2`（舰队统一底线，派单 137-D 抬升；运行底线保持 `>=0.22.2`，无新接口依赖）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.4`（派单 177 前置精确对齐公司-pc 现时态 Paseo `0.22.4`，`package-lock.json` 同步锁定 `@getpaseo/relay` `0.22.4`；`PluginAgentSnapshot`、`PluginSidebarViewProps` 与归档警告类型等公开插件契约未变，插件自身版本保持 `0.12.4`）。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能

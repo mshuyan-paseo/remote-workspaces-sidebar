@@ -2,6 +2,13 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased
+
+### 派单 177 前置：SDK 精确对齐 Paseo 0.22.4
+
+- 公司-pc 已运行 Paseo `0.22.4`（CLI `paseo --version` 与 `check-host-compile` 探测的 `D:\software\Paseo` 一致），而 `v0.12.4`（`c4e761c`）仍精确 pin `0.22.3`，真实宿主编译门禁因版本不等直接拒绝。本前置提交只把 `@getpaseo/protocol`（dependencies）与 `@getpaseo/client`、`@getpaseo/plugin`（devDependencies）由精确 `0.22.3` 升到精确 `0.22.4`，并同步 `package-lock.json`（连同 `@getpaseo/relay` 锁定到 `0.22.4`）；`paseo-plugin.json` 的运行底线 `requirements.paseo >=0.22.2` 保持不变，插件自身 `version` 仍为 `0.12.4`。
+- 只读比对 npm `0.22.3` 与 `0.22.4` tarball：`@getpaseo/plugin` 仅 `dist/server/lifecycle.d.ts` 与 `package.json` 变化；`@getpaseo/client` 仅内部 `dist/sync/registry.js`/`.d.ts` 与 `package.json`；`@getpaseo/protocol` 的 `PluginAgentSnapshot` 与 `agent-state-bucket` 未变，变化在 `agent-attention-notification`/`messages`/`notification-preferences`/`validation/ws-outbound-envelope` 的声明与实现；`@getpaseo/relay` 增加 `pending-sends` 并更新 Cloudflare 适配/加密通道。本插件只使用公开 `addSidebarView`/`useAgents`/`deriveAgentStateBucket` 等稳定入口，业务代码零改动，`OVERVIEW.md` 现时态 SDK 叙述同步为 `0.22.4`。`check-docs` 的 SDK pin 门禁是唯一版本锁定检查（无独立单测文件）。
+
 ## v0.12.4（2026-12-23）
 
 ### R70 / 派单 172：侧边栏整体配色收敛调优（基于 v0.12.3 `ffd4de7`）
