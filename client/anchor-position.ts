@@ -22,7 +22,7 @@ export interface PopoverPositionResult {
 }
 
 /** Distance between the trigger rectangle and the anchored surface. */
-export const ANCHOR_POPOVER_GAP = 4;
+const ANCHOR_POPOVER_GAP = 4;
 
 function clamp(value: number, min: number, max: number): number {
   if (max <= min) return min;

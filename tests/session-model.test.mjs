@@ -18,7 +18,7 @@ import {
   encodeSessionGroup,
   formatRelativeTime,
   formatSessionSummary,
-  sessionArchiveWarning,
+  sessionArchiveSummary,
   sessionDisplayTitle,
   sessionIsIdleLimited,
   sessionOriginHostId,
@@ -582,17 +582,18 @@ test("session-model: unchanged workspaces keep view identity when one session ch
   assert.ok(!rows.includes(a2));
 });
 
-test("session-model: archive warning names interruption only for live work", () => {
-  const running = sessionArchiveWarning(makeRow("run", { status: "running" }));
-  assert.ok(running && running.includes("正在运行") && running.includes("会中断"));
-  const initializing = sessionArchiveWarning(makeRow("init", { status: "initializing" }));
-  assert.ok(initializing && initializing.includes("启动") && initializing.includes("中断"));
-  const background = sessionArchiveWarning(makeRow("bgwork", { status: "idle", backgroundWork: { count: 2 } }));
-  assert.ok(background && background.includes("后台工作") && background.includes("中断") && background.includes("2"));
-  assert.equal(sessionArchiveWarning(makeRow("idle", { status: "idle" })), null);
-  assert.equal(sessionArchiveWarning(makeRow("closed", { status: "closed" })), null);
-  assert.equal(sessionArchiveWarning(makeRow("error", { status: "error" })), null);
-  assert.equal(sessionArchiveWarning(makeRow("attention", { requiresAttention: true, attentionReason: "finished" })), null);
+test("session-model: compact archive summary has only the four decision consequences plus silence", () => {
+  const running = makeRow("run", { status: "running" });
+  const idle = makeRow("idle", { status: "idle" });
+  assert.equal(sessionArchiveSummary(idle, { children: 4, running: 3 }), "连同 4 个子会话，3 个运行中将中断");
+  assert.equal(sessionArchiveSummary(idle, { children: 4, running: 0 }), "连同 4 个子会话");
+  assert.equal(sessionArchiveSummary(running, { children: 0, running: 0 }), "正在运行，将中断");
+  assert.equal(sessionArchiveSummary(running, { children: 4, running: 3 }), "连同 4 个子会话，共 4 个运行中将中断");
+  assert.equal(sessionArchiveSummary(running, { children: 2, running: 0 }), "连同 2 个子会话，共 1 个运行中将中断");
+  assert.equal(sessionArchiveSummary(idle, { children: 0, running: 0 }), null);
+  for (const status of ["closed", "error", "initializing"]) {
+    assert.equal(sessionArchiveSummary(makeRow(status, { status }), { children: 0, running: 0 }), null);
+  }
 });
 
 test("session-model: archive impact counts every descendant the host cascades, including background helpers", () => {
@@ -606,21 +607,15 @@ test("session-model: archive impact counts every descendant the host cascades, i
   assert.deepEqual(computeSessionArchiveImpact(rows, parent), {
     children: 5,
     running: 2,
-    crossHost: 0,
-    detached: 0,
-    detachedDescendants: 0,
   });
   // A leaf has an explicit zero impact rather than an omitted count.
   assert.deepEqual(computeSessionArchiveImpact(rows, idleGrandchild), {
     children: 0,
     running: 0,
-    crossHost: 0,
-    detached: 0,
-    detachedDescendants: 0,
   });
 });
 
-test("session-model: archive impact counts only directly detached children and reports their surviving descendants separately", () => {
+test("session-model: archive impact counts only same-host same-workspace cascaded children; non-archived branches have no retired counters", () => {
   const parent = makeRow("parent", { title: "父会话", hostId: "h1", workspaceId: "w1" });
   const crossHostChild = makeRow("cross-host-child", { title: "跨主机子会话", hostId: "h2", workspaceId: "w1", parentAgent: parent.ref, status: "running" });
   const crossHostGrandchild = makeRow("cross-host-grandchild", { title: "跨主机孙会话", hostId: "h2", workspaceId: "w1", parentAgent: crossHostChild.ref, status: "running" });
@@ -637,22 +632,16 @@ test("session-model: archive impact counts only directly detached children and r
   assert.deepEqual(computeSessionArchiveImpact(rows, parent), {
     children: 1,
     running: 0,
-    crossHost: 2,
-    detached: 2,
-    detachedDescendants: 2,
   });
   // Detached handoffs have no parent link in snapshots, so they are never counted for any parent.
   assert.deepEqual(computeSessionArchiveImpact(rows, detachedHandoff), {
     children: 0,
     running: 0,
-    crossHost: 0,
-    detached: 0,
-    detachedDescendants: 0,
   });
 });
 
 test("session-model: R3-01 host-qualified session/parent keys keep archive impact identical for forward, reverse and shuffled multi-host snapshots", () => {
-  const EMPTY_IMPACT = { children: 0, running: 0, crossHost: 0, detached: 0, detachedDescendants: 0 };
+  const EMPTY_IMPACT = { children: 0, running: 0 };
   const treeKeys = (tree) => flatten(tree.roots).map((node) => `${node.row.hostId}:${node.row.id}@${node.depth}`);
 
   // Case 1 (review): two unrelated roots on h1/h2 both have bare id "same"
@@ -692,7 +681,7 @@ test("session-model: R3-01 host-qualified session/parent keys keep archive impac
   ];
   for (const order of case2Orders) {
     const label = `dup-child order ${order.map((row) => `${row.hostId}:${row.id}`).join(",")}`;
-    assert.deepEqual(computeSessionArchiveImpact(order, root), { ...EMPTY_IMPACT, children: 2, crossHost: 2 }, `${label}: host1 cascade + foreign branch`);
+    assert.deepEqual(computeSessionArchiveImpact(order, root), { ...EMPTY_IMPACT, children: 2 }, `${label}: host1 cascade + foreign branch`);
     assert.deepEqual(computeSessionArchiveImpact(order, remoteDup), { ...EMPTY_IMPACT, children: 1 }, `${label}: Rrem only owns RC on h2`);
     const tree = buildSessionTree(order);
     assert.equal(flatten(tree.roots).length, 5, `${label}: every row appears once`);
@@ -719,7 +708,7 @@ test("session-model: R3-01 host-qualified session/parent keys keep archive impac
     [foreignQ, deepRoot, unrelatedZ, deepA, foreignT, unrelatedX, deepC, unrelatedRoot, foreignS, deepB, unrelatedY],
   ];
   for (const order of deepOrders) {
-    assert.deepEqual(computeSessionArchiveImpact(order, deepRoot), { ...EMPTY_IMPACT, children: 3, running: 1, crossHost: 3 }, "deep h1 local + h3 foreign branch; h2 unrelated same-id branch excluded");
+    assert.deepEqual(computeSessionArchiveImpact(order, deepRoot), { ...EMPTY_IMPACT, children: 3, running: 1 }, "deep h1 local + h3 foreign branch; h2 unrelated same-id branch excluded");
     assert.deepEqual(computeSessionArchiveImpact(order, unrelatedRoot), { ...EMPTY_IMPACT, children: 3 }, "h2 unrelated root counts only its own descendants");
     assert.deepEqual(computeSessionArchiveImpact(order, foreignQ), { ...EMPTY_IMPACT, children: 2 }, "h3 direct branch counts only its h3 descendants");
   }
@@ -743,9 +732,6 @@ test("session-model: explicit stacks build 6000-level trees and count deep archi
   assert.deepEqual(computeSessionArchiveImpact(chain, chain[0]), {
     children: DEPTH,
     running: 0,
-    crossHost: 0,
-    detached: 0,
-    detachedDescendants: 0,
   });
 
   // A single cross-host boundary followed by a 6001-row branch exercises the iterative subtree collector.
@@ -760,9 +746,6 @@ test("session-model: explicit stacks build 6000-level trees and count deep archi
   assert.deepEqual(computeSessionArchiveImpact([root, ...remote], root), {
     children: 0,
     running: 0,
-    crossHost: DEPTH + 1,
-    detached: 0,
-    detachedDescendants: 0,
   });
 });
 

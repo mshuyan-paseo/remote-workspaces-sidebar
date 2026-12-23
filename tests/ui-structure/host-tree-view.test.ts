@@ -400,7 +400,7 @@ test("ui-structure: archiving a workspace warns about the agents it will stop", 
     archive.props.onPress();
   });
   assert.ok(
-    textNodes(renderer, "将同时停止 1 个正在运行/等待中的代理。").length >= 1,
+    textNodes(renderer, "将中断 1 个活跃代理").length >= 1,
     "the archive confirmation names the one running agent it would stop",
   );
   await unmountStructure(renderer);
@@ -429,7 +429,7 @@ test("ui-structure: removing a project warns about running and waiting agents", 
     remove.props.onPress();
   });
   assert.ok(
-    textNodes(renderer, "将同时停止 2 个正在运行/等待中的代理。").length >= 1,
+    textNodes(renderer, "归档 2 个工作区并中断 2 个代理").length >= 1,
     "one running agent plus one waiting workspace are both counted",
   );
   await unmountStructure(renderer);
@@ -556,7 +556,7 @@ test("ui-structure: the remove confirmation counts live workspaces, excluding ar
   await act(async () => {
     remove.props.onPress();
   });
-  assert.ok(textNodes(renderer, "其下 2 个工作区将被归档。").length >= 1);
+  assert.ok(textNodes(renderer, "归档 2 个工作区，不删除磁盘文件").length >= 1);
 
   // A workspace created while the confirmation is open is counted immediately —
   // the dialog must not keep the snapshot captured when the menu opened.
@@ -567,7 +567,7 @@ test("ui-structure: the remove confirmation counts live workspaces, excluding ar
   await act(async () => {
     renderer.update(h(HostTreeSidebarView, sidebarProps()));
   });
-  assert.ok(textNodes(renderer, "其下 3 个工作区将被归档。").length >= 1, "the count follows live state");
+  assert.ok(textNodes(renderer, "归档 3 个工作区，不删除磁盘文件").length >= 1, "the count follows live state");
 
   // An already-archiving workspace will not be archived again and is excluded.
   harness.clientState.workspaces = [
@@ -577,8 +577,8 @@ test("ui-structure: the remove confirmation counts live workspaces, excluding ar
   await act(async () => {
     renderer.update(h(HostTreeSidebarView, sidebarProps()));
   });
-  assert.ok(textNodes(renderer, "其下 3 个工作区将被归档。").length >= 1);
-  assert.equal(textNodes(renderer, "其下 4 个工作区将被归档。").length, 0);
+  assert.ok(textNodes(renderer, "归档 3 个工作区，不删除磁盘文件").length >= 1);
+  assert.equal(textNodes(renderer, "归档 4 个工作区，不删除磁盘文件").length, 0);
   await unmountStructure(renderer);
 });
 
@@ -664,8 +664,8 @@ test("ui-structure: a host-blocked archive shows the warnings and forces only af
   await openArchivePanel(renderer, "运行工作区");
 
   // Before the first attempt the local live-agent hint is shown.
-  assert.ok(textNodes(renderer, "将同时停止 1 个正在运行/等待中的代理。").length >= 1);
-  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "确认归档" })[0]!;
+  assert.ok(textNodes(renderer, "将中断 1 个活跃代理").length >= 1);
+  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "归档" })[0]!;
   await act(async () => {
     confirm.props.onPress();
   });
@@ -678,12 +678,12 @@ test("ui-structure: a host-blocked archive shows the warnings and forces only af
   assert.ok(textNodes(renderer, "1 agent is still running and will be stopped.").length >= 1);
   assert.ok(textNodes(renderer, "This workspace's folder contains 3 items that will be permanently deleted.").length >= 1);
   assert.ok(textNodes(renderer, "Agent Evolver：进化会话正在运行").length >= 1);
-  assert.ok(textNodes(renderer, "强制归档将跳过这些检查").length >= 1);
+  assert.equal(textNodes(renderer, "强制归档将跳过这些检查").length, 0, "verbose force boilerplate removed; host warnings remain visible above");
   // The local hint yields to the authoritative host warnings.
-  assert.equal(textNodes(renderer, "将同时停止 1 个正在运行/等待中的代理。").length, 0);
+  assert.equal(textNodes(renderer, "将中断 1 个活跃代理").length, 0);
   // Nothing was archived and no success toast fired.
   assert.equal(harness.toastCalls.filter((t) => t.kind === "show" && t.message === "已归档工作区").length, 0);
-  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "确认归档" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "归档" }).length, 0);
 
   // The explicit second press forces the archive and closes the popover.
   const force = renderer.root.findAllByProps({ accessibilityLabel: "强制归档" })[0]!;
@@ -714,14 +714,14 @@ test("ui-structure: an archive error without warnings still toasts and keeps the
 
   const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
   await openArchivePanel(renderer, "消失工作区");
-  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "确认归档" })[0]!;
+  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "归档" })[0]!;
   await act(async () => {
     confirm.props.onPress();
   });
   assert.ok(harness.toastCalls.some((t) => t.kind === "error" && t.message === "操作失败：Workspace not found: ws-gone"));
   assert.equal(textNodes(renderer, "主机阻止了本次归档：").length, 0);
   assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制归档" }).length, 0);
-  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "确认归档" }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "归档" }).length, 1);
   await unmountStructure(renderer);
 });
 
@@ -736,7 +736,7 @@ test("ui-structure: a host without archive warnings archives on the first confir
 
   const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
   await openArchivePanel(renderer, "空闲工作区");
-  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "确认归档" })[0]!;
+  const confirm = renderer.root.findAllByProps({ accessibilityLabel: "归档" })[0]!;
   await act(async () => {
     confirm.props.onPress();
   });

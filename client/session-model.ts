@@ -704,19 +704,11 @@ export function buildSessionIndex(
   return { views, cache: { optionsKey, views } };
 }
 
-type ArchiveWorkSource = Pick<SessionRowSnapshot, "status" | "backgroundWork">;
-
 export interface SessionArchiveImpact {
   /** Same-host same-workspace children (recursively) the daemon archives together with the parent. */
   readonly children: number;
   /** How many of those `children` have a running turn right now. */
   readonly running: number;
-  /** Descendants on another host: outside this host's local cascade, so never counted in `children`. */
-  readonly crossHost: number;
-  /** Direct same-host children the daemon actually detaches (other workspace or pinned tab). */
-  readonly detached: number;
-  /** Descendants below those directly detached children: kept, not detached, and never archived. */
-  readonly detachedDescendants: number;
 }
 
 /**
@@ -724,11 +716,11 @@ export interface SessionArchiveImpact {
  * snapshot. 0.22.3 `AgentManager.cascadeArchiveChildren` scans only this
  * host's active registry by direct `parent-agent-id`, recursively archives a
  * child only when it is in the same workspace and has no open-agent-tab label,
- * and otherwise calls `detachAgentUnlocked` only on that direct child; its own
- * children keep their parent link, are not detached themselves and are never
- * archived. `detached` counts those direct children; `detachedDescendants`
- * separately counts the surviving rows below them. Cross-host rows live in
- * another host's registry and are not reached. `rows` must be the unfiltered
+ * and otherwise detaches only that direct child without archiving it. This
+ * confirmation only needs the rows archived together (`children`) and how many
+ * of them are `running`; the removed cross-host/detached disclosures no longer
+ * consume any counts. Cross-host rows live in another host's registry and are
+ * not reached. `rows` must be the unfiltered
  * snapshot (background and hidden rows included), not a workspace's visible
  * rows. Rows and parent addresses use the same host-qualified `sessionKey` and
  * shared `indexSessionRelations` as the display forest, so equal bare ids on
@@ -744,25 +736,7 @@ export function computeSessionArchiveImpact(
   // lookup and visited entry below is a full session key, never a bare id.
   const { childrenByParent } = indexSessionRelations(rows);
   const visited = new Set<string>([sessionKey(parent.hostId, parent.id)]);
-  const collectSubtree = (root: SessionRowSnapshot): number => {
-    const rootKey = sessionKey(root.hostId, root.id);
-    if (visited.has(rootKey)) return 0;
-    let count = 0;
-    const pending = [root];
-    while (pending.length > 0) {
-      const current = pending.pop()!;
-      const currentKey = sessionKey(current.hostId, current.id);
-      if (visited.has(currentKey)) continue;
-      visited.add(currentKey);
-      count += 1;
-      // Descendants belong to this branch only when their parent address is
-      // this exact host+id row, not an unrelated same-id row on another host.
-      const children = childrenByParent.get(currentKey);
-      if (children) for (const child of children) pending.push(child);
-    }
-    return count;
-  };
-  const impact = { children: 0, running: 0, crossHost: 0, detached: 0, detachedDescendants: 0 };
+  const impact = { children: 0, running: 0 };
   type ImpactFrame = { readonly parentKey: string; readonly parentHostId: string; readonly parentWorkspaceId: string };
   const pending: ImpactFrame[] = [{
     parentKey: sessionKey(parent.hostId, parent.id),
@@ -774,18 +748,11 @@ export function computeSessionArchiveImpact(
     for (const child of childrenByParent.get(frame.parentKey) ?? []) {
       const childKey = sessionKey(child.hostId, child.id);
       if (visited.has(childKey)) continue;
-      // The host's registry is per daemon: a child living on another host is never scanned.
-      if (child.hostId !== frame.parentHostId) {
-        impact.crossHost += collectSubtree(child);
-        continue;
-      }
-      // `shouldDetachFromArchivedParent`: a different workspace or an open tab detaches only this direct child.
-      if (child.workspaceId !== frame.parentWorkspaceId || child.openAgentTab) {
-        const branchSize = collectSubtree(child);
-        impact.detached += 1;
-        impact.detachedDescendants += branchSize - 1;
-        continue;
-      }
+      // The host's registry is per daemon: a child on another host is neither
+      // archived nor counted here. A different workspace/open tab is detached
+      // by the host, not archived, so it is not part of the compact copy.
+      if (child.hostId !== frame.parentHostId) continue;
+      if (child.workspaceId !== frame.parentWorkspaceId || child.openAgentTab) continue;
       visited.add(childKey);
       impact.children += 1;
       if (child.status === "running") impact.running += 1;
@@ -795,13 +762,23 @@ export function computeSessionArchiveImpact(
   return impact;
 }
 
-/** Explicit interruption warning for the session archive confirmation, or null. */
-export function sessionArchiveWarning(session: ArchiveWorkSource): string | null {
-  if (session.status === "running") return "该会话正在运行，归档会中断当前轮次。";
-  if (session.status === "initializing") return "该会话仍在启动，归档会中断启动过程。";
-  const backgroundCount = Math.max(0, Number(session.backgroundWork?.count ?? 0) || 0);
-  if (backgroundCount > 0) return `该会话仍有 ${backgroundCount} 项后台工作在运行，归档会中断它们。`;
-  return null;
+/**
+ * One optional consequence line for a session archive confirmation. Running
+ * children are counted from the cascade impact; when the target itself is
+ * running it is included in the displayed total. No children + not running
+ * needs no explanation.
+ */
+export function sessionArchiveSummary(
+  session: Pick<SessionRowSnapshot, "status">,
+  impact: Pick<SessionArchiveImpact, "children" | "running">,
+): string | null {
+  const selfRunning = session.status === "running";
+  if (impact.children > 0) {
+    if (selfRunning) return `连同 ${impact.children} 个子会话，共 ${impact.running + 1} 个运行中将中断`;
+    if (impact.running > 0) return `连同 ${impact.children} 个子会话，${impact.running} 个运行中将中断`;
+    return `连同 ${impact.children} 个子会话`;
+  }
+  return selfRunning ? "正在运行，将中断" : null;
 }
 
 export interface SessionArchiveFailure {

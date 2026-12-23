@@ -5,7 +5,7 @@ import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWind
 import { type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
 import { useScaleSize } from "./text-scale.ts";
 
-export { ANCHOR_POPOVER_GAP, type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
+export { type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
 
 /** Viewport margin kept in sync with computePopoverPosition's default. */
 const VIEWPORT_MARGIN = 8;
@@ -19,7 +19,6 @@ export function AnchorMenu({
   onClose,
   children,
   footer,
-  onMeasuredHeight,
 }: {
   anchor: AnchorRect;
   width: number;
@@ -35,12 +34,6 @@ export function AnchorMenu({
    * 82-A). The scrollable children above carry the variable-length content.
    */
   footer?: ReactNode;
-  /**
-   * Reports the measured, already viewport-bounded panel height so an owning
-   * inline row can reserve the same real layout space below itself. Never a
-   * hard-coded menu height: 0/null until ResizeObserver reports.
-   */
-  onMeasuredHeight?: (height: number | null) => void;
 }) {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   // G3-RWS-01: keep the menu hidden ONLY until the very first ResizeObserver
@@ -86,7 +79,6 @@ export function AnchorMenu({
             const nextHeight = Math.ceil(event.nativeEvent.layout.height);
             if (nextHeight > 0) {
               setMeasuredHeight((prev) => (prev === nextHeight ? prev : nextHeight));
-              onMeasuredHeight?.(nextHeight);
             }
           }}
           style={{
@@ -205,18 +197,18 @@ export function AnchorCompactButton({
   onPress: () => void;
 }) {
   // Paseo 0.22.3 renderer module 1551 (Button) + module 783
-  // (createControlGeometry): default md uses control minHeight 32 on a fine
-  // pointer (44 for coarse/touch), horizontal padding spacing[4]=16
-  // (spacing[6]=24 for touch), a 1px border, centred row content, base label
-  // 14px/500. Heights are minimums, never fixed: labels may wrap and grow.
+  // (createControlGeometry): compact confirmations use the host SM geometry on
+  // desktop: pointer minHeight 28, horizontal padding spacing[3]=12, 1px solid
+  // border, sm label 12px/500. Touch keeps the required 44px hit height.
+  // Heights are minimums, never fixed: labels may wrap and grow.
   const media = (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
   const coarsePointer = Platform.OS !== "web" || Boolean(media?.call(globalThis, "(pointer: coarse)").matches);
-  const minHeight = coarsePointer ? 44 : 32;
-  const paddingHorizontal = coarsePointer ? 24 : 16;
+  const minHeight = coarsePointer ? 44 : 28;
+  const paddingHorizontal = 12;
   const fs = useScaleSize();
-  // Host Button md base label is 14 at default appearance; larger plugin text
-  // preferences may enlarge it, never shrink below the host's readable base.
-  const fontSize = Math.max(theme.fontSize?.base ?? 14, fs(13));
+  // Host Button sm text is 12 at default appearance; larger plugin text
+  // preferences may enlarge it, never shrink below the host's small label.
+  const fontSize = Math.max(theme.fontSize?.sm ?? 12, fs(11));
   return (
     <Pressable
       accessibilityRole="button"

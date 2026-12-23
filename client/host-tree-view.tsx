@@ -24,7 +24,7 @@ import {
   useWorkspaces,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { formatUiError } from "../shared/ui-error.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
@@ -56,7 +56,7 @@ import {
   encodeSessionGroup,
   formatRelativeTime,
   formatSessionSummary,
-  sessionArchiveWarning,
+  sessionArchiveSummary,
   sessionDisplayTitle,
   sessionKey,
   sessionOriginHostId,
@@ -64,7 +64,6 @@ import {
   sessionStatusLabel,
 } from "./session-model.ts";
 import {
-  ANCHOR_POPOVER_GAP,
   type AnchorRect,
   AnchorCompactButton,
   AnchorMenu,
@@ -93,7 +92,6 @@ import {
   assembleStatusSections,
   compareWorkspaceSnapshots,
   decodeProjectGroupMeta,
-  describeActiveAgents,
   hostEmptyProjectsLabel,
   hostStatusLabel,
   indicatorColor,
@@ -138,24 +136,6 @@ type MenuAction =
       anchor: AnchorRect;
       errorMessage?: string;
     };
-
-/**
- * Space reserved in normal document flow immediately below the row that owns
- * the active anchored menu. The measured menu stays in its viewport-bounded
- * portal; this placeholder moves following rows below its real bottom edge so
- * a confirmation never paints over the next row's fragments.
- */
-interface MenuRowReservation {
-  readonly target: MenuAction["target"];
-  readonly rowKey: string;
-  readonly height: number;
-}
-
-const MenuReservationContext = createContext<MenuRowReservation | null>(null);
-
-function MenuFlowSpacer({ height }: { height: number }) {
-  return <View testID="inline-menu-flow-reservation" style={{ height, width: "100%", flexShrink: 0 }} />;
-}
 
 function measureTriggerAnchor(
   triggerView: View | null,
@@ -639,7 +619,6 @@ function SessionTreeNodes({
   // Flatten pre-order with an explicit stack. Node.depth is already capped at
   // two visual levels, and an arbitrarily deep logical chain stays a flat list
   // of row elements instead of recursing through SessionTreeNodes.
-  const menuReservation = useContext(MenuReservationContext);
   const flattened: SessionNode[] = [];
   const pending: SessionNode[] = [];
   for (let index = nodes.length - 1; index >= 0; index -= 1) pending.push(nodes[index]!);
@@ -652,10 +631,6 @@ function SessionTreeNodes({
     <>
       {flattened.map((node) => {
         const rowKey = sessionKey(node.row.hostId, node.row.id);
-        const reservedMenuHeight =
-          menuReservation?.target === "session" && menuReservation.rowKey === rowKey
-            ? menuReservation.height
-            : 0;
         return (
           <View key={rowKey}>
             <SessionRow
@@ -668,7 +643,6 @@ function SessionTreeNodes({
               nowMs={nowMs}
               onOpenMenu={onOpenMenu}
             />
-            {reservedMenuHeight > 0 && <MenuFlowSpacer height={reservedMenuHeight} />}
           </View>
         );
       })}
@@ -787,7 +761,6 @@ const WorkspaceRow = memo(function WorkspaceRow({
 }) {
   const fs = useScaleSize();
   const menuTriggerRef = useRef<View>(null);
-  const menuReservation = useContext(MenuReservationContext);
   const workspace = useWorkspace(reference, selectWorkspaceRow, shallowEqualSelection);
   if (!workspace) return null;
 
@@ -835,11 +808,6 @@ const WorkspaceRow = memo(function WorkspaceRow({
   const sessionsOpen = hasVisibleSessions
     && (autoExpandSessions ? !temporarilyCollapsedBySearch : savedSessionsExpanded);
   const metaParts = [summaryText, contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
-  const reservedMenuHeight =
-    menuReservation?.target === "workspace" && menuReservation.rowKey === reference.key
-      ? menuReservation.height
-      : 0;
-
   return (
     <>
     <View
@@ -981,7 +949,6 @@ const WorkspaceRow = memo(function WorkspaceRow({
         </Pressable>
       </View>
     </View>
-    {reservedMenuHeight > 0 && <MenuFlowSpacer height={reservedMenuHeight} />}
     {sessionsOpen && activeSessionTree && activeSessionTree.roots.length > 0 && (
       <SessionList
         tree={activeSessionTree}
@@ -1090,12 +1057,6 @@ function ProjectSectionFrame({
 }) {
   const fs = useScaleSize();
   const expanded = searching || !collapsed;
-  const menuReservation = useContext(MenuReservationContext);
-  const reservedMenuHeight =
-    menuReservation?.target === "project" && menuReservation.rowKey === section.projectRef.key
-      ? menuReservation.height
-      : 0;
-
   return (
     <View style={{ marginBottom: 2 }}>
       <View
@@ -1150,7 +1111,6 @@ function ProjectSectionFrame({
         {headerActions}
       </View>
 
-      {reservedMenuHeight > 0 && <MenuFlowSpacer height={reservedMenuHeight} />}
       {expanded && section.workspaceRefs.length > 0 && (
         <View
           style={{
@@ -1562,7 +1522,6 @@ function AnchoredActionMenu({
   navigation,
   onChangeAction,
   onClose,
-  onMeasuredHeight,
 }: {
   action: MenuAction;
   allSessions: readonly SessionRowSnapshot[];
@@ -1570,7 +1529,6 @@ function AnchoredActionMenu({
   navigation: PluginSidebarViewProps["navigation"];
   onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
-  onMeasuredHeight: (height: number | null) => void;
 }) {
   if (action.target === "session") {
     return (
@@ -1578,48 +1536,43 @@ function AnchoredActionMenu({
         action={action}
         allSessions={allSessions}
         theme={theme}
-        navigation={navigation}
-        onChangeAction={onChangeAction}
-        onClose={onClose}
-        onMeasuredHeight={onMeasuredHeight}
-      />
+          navigation={navigation}
+          onChangeAction={onChangeAction}
+          onClose={onClose}
+        />
     );
   }
   if (action.target === "project") {
     return (
       <ProjectPopoverMenu
         action={action}
-        theme={theme}
-        onChangeAction={onChangeAction}
-        onClose={onClose}
-        onMeasuredHeight={onMeasuredHeight}
-      />
+          theme={theme}
+          onChangeAction={onChangeAction}
+          onClose={onClose}
+        />
     );
   }
   return (
     <WorkspacePopoverMenu
       action={action}
-      theme={theme}
-      onChangeAction={onChangeAction}
-      onClose={onClose}
-      onMeasuredHeight={onMeasuredHeight}
-    />
+        theme={theme}
+        onChangeAction={onChangeAction}
+        onClose={onClose}
+      />
   );
 }
 
 function WorkspacePopoverMenu({
   action,
-  theme,
-  onChangeAction,
-  onClose,
-  onMeasuredHeight,
-}: {
+    theme,
+    onChangeAction,
+    onClose,
+  }: {
   action: Extract<MenuAction, { target: "workspace" }>;
-  theme: PluginSidebarViewProps["theme"];
-  onChangeAction: (next: MenuAction) => void;
-  onClose: () => void;
-  onMeasuredHeight: (height: number | null) => void;
-}) {
+    theme: PluginSidebarViewProps["theme"];
+    onChangeAction: (next: MenuAction) => void;
+    onClose: () => void;
+  }) {
   const fs = useScaleSize();
   const paseo = usePaseo();
   const toast = useToast();
@@ -1647,7 +1600,7 @@ function WorkspacePopoverMenu({
     waitingWorkspaceKeys: workspace.indicator === "waiting" ? [action.ref.key] : [],
     scopeWorkspaceKeys: new Set([action.ref.key]),
   });
-  const activeAgentWarning = describeActiveAgents(activeAgents);
+  const activeAgentWarning = activeAgents.total > 0 ? `将中断 ${activeAgents.total} 个活跃代理` : null;
 
   const title = workspaceDisplayTitle(workspace);
   const pinned = Boolean(workspace.pinnedAt);
@@ -1696,28 +1649,27 @@ function WorkspacePopoverMenu({
   const width = action.kind === "rename" ? 244 : action.kind === "archive" ? 232 : 184;
   const estimatedHeight =
     action.kind === "rename"
-      ? 128
+      ? 108
       : action.kind === "archive"
         ? archiveWarnings
-          ? 190 + archiveWarnings.length * 15
+          ? 116 + archiveWarnings.length * 15
           : activeAgentWarning
-            ? 150
-            : 124
+            ? 98
+            : 82
         : workspace.branch
           ? 186
           : 150;
 
   // Fixed bottom action rows (L2, dispatch 82-A): rendered in AnchorMenu's
   // flexShrink:0 footer slot so warnings / big text / short viewports can never
-  // push the confirm action out of bounds. Padding mirrors the original
-  // in-content placement (content padding 6 + gap 8).
+  // push the confirm action out of bounds. Compact r6 spacing.
   const footerRowStyle = {
     flexDirection: "row" as const,
     justifyContent: "flex-end" as const,
     gap: 6,
     paddingHorizontal: 6,
-    paddingBottom: 6,
-    paddingTop: 8,
+    paddingBottom: 4,
+    paddingTop: 4,
   };
   const renameFooter = (
     <View style={footerRowStyle}>
@@ -1732,7 +1684,7 @@ function WorkspacePopoverMenu({
       />
       <AnchorCompactButton
         theme={theme}
-        label={busy ? "保存中..." : "保存"}
+        label={busy ? "保存中…" : "保存"}
         borderColor={theme.colors.accent}
         backgroundColor={theme.colors.accent}
         textColor={theme.colors.accentForeground}
@@ -1760,7 +1712,7 @@ function WorkspacePopoverMenu({
       />
       <AnchorCompactButton
         theme={theme}
-        label={busy ? "归档中..." : archiveWarnings ? "强制归档" : "确认归档"}
+        label={busy ? "归档中…" : archiveWarnings ? "强制归档" : "归档"}
         borderColor={theme.colors.statusDanger}
         backgroundColor={theme.colors.statusDanger}
         textColor={theme.colors.accentForeground}
@@ -1775,11 +1727,10 @@ function WorkspacePopoverMenu({
       anchor={action.anchor}
       width={width}
       estimatedHeight={estimatedHeight}
-      busy={busy}
-      theme={theme}
-      onClose={onClose}
-      onMeasuredHeight={onMeasuredHeight}
-      footer={action.kind === "rename" ? renameFooter : action.kind === "archive" ? archiveFooter : undefined}
+        busy={busy}
+        theme={theme}
+        onClose={onClose}
+        footer={action.kind === "rename" ? renameFooter : action.kind === "archive" ? archiveFooter : undefined}
     >
       {action.kind === "menu" && (
         <View>
@@ -1860,7 +1811,7 @@ function WorkspacePopoverMenu({
       )}
 
       {action.kind === "rename" && (
-        <View style={{ padding: 6, gap: 8 }}>
+        <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 4, gap: 4 }}>
           <Text
             numberOfLines={1}
             style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
@@ -1878,7 +1829,7 @@ function WorkspacePopoverMenu({
               borderColor: theme.colors.border,
               borderRadius: 6,
               paddingHorizontal: 8,
-              paddingVertical: 6,
+              paddingVertical: 4,
               fontSize: fs(12),
               color: theme.colors.foreground,
               backgroundColor: theme.colors.surface1,
@@ -1888,18 +1839,21 @@ function WorkspacePopoverMenu({
       )}
 
       {action.kind === "archive" && (
-        <View style={{ padding: 6, gap: 8 }}>
+        <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 4, gap: 4 }}>
           <Text
-            numberOfLines={2}
-            style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
+            numberOfLines={1}
+            style={{ fontSize: fs(12), lineHeight: fs(16), fontWeight: "600", color: theme.colors.foreground }}
           >
             归档「{title}」？
           </Text>
-          <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
-            归档后从侧边栏隐藏，不删除磁盘文件夹。
-          </Text>
+          {!archiveWarnings && !activeAgentWarning && (
+            <Text numberOfLines={1} style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
+              仅隐藏，不删除磁盘文件
+            </Text>
+          )}
           {activeAgentWarning && !archiveWarnings && (
             <Text
+              numberOfLines={1}
               style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}
             >
               {activeAgentWarning}
@@ -1925,11 +1879,6 @@ function WorkspacePopoverMenu({
                   {warning.plugin ? `${warning.plugin.name}：${formatUiError(warning.message)}` : formatUiError(warning.message)}
                 </Text>
               ))}
-              <Text
-                style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}
-              >
-                强制归档将跳过这些检查，警告中提到的后果仍会发生。
-              </Text>
             </View>
           )}
         </View>
@@ -1942,19 +1891,17 @@ function SessionPopoverMenu({
   action,
   allSessions,
   theme,
-  navigation,
-  onChangeAction,
-  onClose,
-  onMeasuredHeight,
-}: {
+    navigation,
+    onChangeAction,
+    onClose,
+  }: {
   action: Extract<MenuAction, { target: "session" }>;
   allSessions: readonly SessionRowSnapshot[];
   theme: PluginSidebarViewProps["theme"];
-  navigation: PluginSidebarViewProps["navigation"];
-  onChangeAction: (next: MenuAction) => void;
-  onClose: () => void;
-  onMeasuredHeight: (height: number | null) => void;
-}) {
+    navigation: PluginSidebarViewProps["navigation"];
+    onChangeAction: (next: MenuAction) => void;
+    onClose: () => void;
+  }) {
   const fs = useScaleSize();
   const paseo = usePaseo();
   const toast = useToast();
@@ -1965,10 +1912,10 @@ function SessionPopoverMenu({
   if (!session) return null;
 
   const title = sessionDisplayTitle(session);
-  const warning = sessionArchiveWarning(session);
   // Counts come from the whole unfiltered snapshot (including collapsed,
   // hidden-by-limit and background children), never from rendered rows.
   const archiveImpact = computeSessionArchiveImpact(allSessions, session);
+  const archiveSummary = sessionArchiveSummary(session, archiveImpact);
 
   const handleOpen = () => {
     if (busy) return;
@@ -2028,26 +1975,20 @@ function SessionPopoverMenu({
   const width = action.kind === "archive" ? 244 : 190;
   const estimatedHeight = action.kind === "menu"
     ? 158
-    : 194 +
-      (warning ? 34 : 0) +
-      (archiveImpact.crossHost > 0 ? 36 : 0) +
-      (archiveImpact.detached > 0 ? 36 : 0) +
-      (errorMessage ? 34 : 0);
+    : 94 + (archiveSummary ? 19 : 0) + (errorMessage ? 34 : 0);
   const footerRowStyle = {
     flexDirection: "row" as const,
     justifyContent: "flex-end" as const,
     gap: 6,
     paddingHorizontal: 6,
-    paddingBottom: 6,
-    paddingTop: 8,
+    paddingBottom: 4,
+    paddingTop: 4,
   };
   const confirmLabel = busy
-    ? "归档中..."
+    ? "归档中…"
     : outcomeUnknown
       ? "结果未知"
-      : warning || archiveImpact.running > 0
-        ? "确认归档并中断"
-        : "确认归档";
+      : "归档";
   const archiveFooter = (
     <View style={footerRowStyle}>
       <AnchorCompactButton
@@ -2076,11 +2017,10 @@ function SessionPopoverMenu({
       anchor={action.anchor}
       width={width}
       estimatedHeight={estimatedHeight}
-      busy={busy}
-      theme={theme}
-      onClose={onClose}
-      onMeasuredHeight={onMeasuredHeight}
-      footer={action.kind === "archive" ? archiveFooter : undefined}
+        busy={busy}
+        theme={theme}
+        onClose={onClose}
+        footer={action.kind === "archive" ? archiveFooter : undefined}
     >
       {action.kind === "menu" && (
         <View>
@@ -2117,36 +2057,23 @@ function SessionPopoverMenu({
       )}
 
       {action.kind === "archive" && (
-        <View style={{ padding: 6, gap: 8 }}>
+        <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 4, gap: 4 }}>
           <Text
-            numberOfLines={2}
-            style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
+            numberOfLines={1}
+            style={{ fontSize: fs(12), lineHeight: fs(16), fontWeight: "600", color: theme.colors.foreground }}
           >
-            归档会话「{title}」？
+            归档「{title}」？
           </Text>
-          <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
-            归档后此会话将从侧边栏隐藏。
-          </Text>
-          <Text style={{ fontSize: fs(11), lineHeight: fs(15), fontWeight: "600", color: theme.colors.foreground }}>
-            将一并归档 {archiveImpact.children} 个子会话，其中 {archiveImpact.running} 个正在运行。
-          </Text>
-          {archiveImpact.crossHost > 0 && (
-            <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
-              另有 {archiveImpact.crossHost} 个跨主机子会话未计入；它们是否随之归档由所在主机决定。
-            </Text>
-          )}
-          {archiveImpact.detached > 0 && (
-            <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
-              {`${archiveImpact.detached} 个子会话会保留并脱离此会话${
-                archiveImpact.detachedDescendants > 0
-                  ? `（其下 ${archiveImpact.detachedDescendants} 个也保留）`
-                  : ""
-              }。`}
-            </Text>
-          )}
-          {warning && (
-            <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}>
-              {warning}
+          {archiveSummary && (
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: fs(11),
+                lineHeight: fs(15),
+                color: archiveSummary.includes("中断") ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+              }}
+            >
+              {archiveSummary}
             </Text>
           )}
           {errorMessage && (
@@ -2162,17 +2089,15 @@ function SessionPopoverMenu({
 
 function ProjectPopoverMenu({
   action,
-  theme,
-  onChangeAction,
-  onClose,
-  onMeasuredHeight,
-}: {
+    theme,
+    onChangeAction,
+    onClose,
+  }: {
   action: Extract<MenuAction, { target: "project" }>;
-  theme: PluginSidebarViewProps["theme"];
-  onChangeAction: (next: MenuAction) => void;
-  onClose: () => void;
-  onMeasuredHeight: (height: number | null) => void;
-}) {
+    theme: PluginSidebarViewProps["theme"];
+    onChangeAction: (next: MenuAction) => void;
+    onClose: () => void;
+  }) {
   const fs = useScaleSize();
   const toast = useToast();
   const project = useProject(action.ref);
@@ -2224,21 +2149,28 @@ function ProjectPopoverMenu({
 
   if (!project) return null;
 
-  const activeAgentWarning = describeActiveAgents(
-    summarizeActiveAgents({
-      runningWorkspaceKeys: projectRunningAgents.flatMap((group) =>
-        group.items.map(() => group.key),
-      ),
-      waitingWorkspaceKeys: projectWaitingWorkspaces.map((workspace) => workspace.key),
-      scopeWorkspaceKeys: projectWorkspaceKeys,
-    }),
-  );
+  const projectActiveAgents = summarizeActiveAgents({
+    runningWorkspaceKeys: projectRunningAgents.flatMap((group) =>
+      group.items.map(() => group.key),
+    ),
+    waitingWorkspaceKeys: projectWaitingWorkspaces.map((workspace) => workspace.key),
+    scopeWorkspaceKeys: projectWorkspaceKeys,
+  }).total;
+  const projectWorkspaceCount = projectWorkspaces.length;
+  const removeSummary = projectActiveAgents > 0
+    ? projectWorkspaceCount > 0
+      ? `归档 ${projectWorkspaceCount} 个工作区并中断 ${projectActiveAgents} 个代理`
+      : `将中断 ${projectActiveAgents} 个活跃代理`
+    : projectWorkspaceCount > 0
+      ? `归档 ${projectWorkspaceCount} 个工作区，不删除磁盘文件`
+      : "仅移除记录，不删除磁盘文件";
 
   const width = action.kind === "remove" ? 244 : 184;
-  // Error state needs room for a multi-line Chinese diagnostic plus the CLI copy row.
+  // The compact normal copy is one optional line; an exceptional host error
+  // still expands the bounded scroll area for the full diagnostic + CLI row.
   const estimatedHeight =
     action.kind === "remove"
-      ? (action.errorMessage ? 268 : 140) + (activeAgentWarning ? 24 : 0)
+      ? action.errorMessage ? 268 : 98
       : 84;
   const cliDeleteCommand = `paseo project delete ${action.ref.id}`;
 
@@ -2252,8 +2184,8 @@ function ProjectPopoverMenu({
         justifyContent: "flex-end",
         gap: 6,
         paddingHorizontal: 6,
-        paddingBottom: 6,
-        paddingTop: 8,
+        paddingBottom: 4,
+        paddingTop: 4,
       }}
     >
       <AnchorCompactButton
@@ -2267,7 +2199,7 @@ function ProjectPopoverMenu({
       />
       <AnchorCompactButton
         theme={theme}
-        label={busy ? (retrying ? "重连中..." : "移除中...") : "确认移除"}
+        label={busy ? (retrying ? "重连中…" : "移除中…") : "移除"}
         borderColor={theme.colors.statusDanger}
         backgroundColor={theme.colors.statusDanger}
         textColor={theme.colors.accentForeground}
@@ -2361,11 +2293,10 @@ function ProjectPopoverMenu({
       anchor={action.anchor}
       width={width}
       estimatedHeight={estimatedHeight}
-      busy={busy}
-      theme={theme}
-      onClose={onClose}
-      onMeasuredHeight={onMeasuredHeight}
-      footer={action.kind === "remove" ? removeFooter : undefined}
+        busy={busy}
+        theme={theme}
+        onClose={onClose}
+        footer={action.kind === "remove" ? removeFooter : undefined}
     >
       {action.kind === "menu" && (
         <View>
@@ -2398,26 +2329,23 @@ function ProjectPopoverMenu({
       )}
 
       {action.kind === "remove" && (
-        <View style={{ padding: 6, gap: 8 }}>
+        <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 4, gap: 4 }}>
           <Text
-            numberOfLines={2}
-            style={{ fontSize: fs(12), fontWeight: "600", color: theme.colors.foreground }}
+            numberOfLines={1}
+            style={{ fontSize: fs(12), lineHeight: fs(16), fontWeight: "600", color: theme.colors.foreground }}
           >
             移除「{project.displayName}」？
           </Text>
-          <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
-            仅从 Paseo 移除记录，不会删除磁盘上的工作目录文件夹。
-            {projectWorkspaces.length > 0
-              ? ` 其下 ${projectWorkspaces.length} 个工作区将被归档。`
-              : ""}
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: fs(11),
+              lineHeight: fs(15),
+              color: projectActiveAgents > 0 ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+            }}
+          >
+            {removeSummary}
           </Text>
-          {activeAgentWarning && (
-            <Text
-              style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}
-            >
-              {activeAgentWarning}
-            </Text>
-          )}
           {Boolean(action.errorMessage) && (
             <View style={{ gap: 4 }}>
               <Text
@@ -2458,10 +2386,7 @@ export function HostTreeSidebarView({
     readonly searchKey: string;
     readonly collapsed: ReadonlySet<string>;
   } | null>(null);
-  // Actual measured height reported by AnchoredMenu's ResizeObserver. Used
-  // only to reserve document flow under the owning row while a menu is open.
-  const [menuMeasuredHeight, setMenuMeasuredHeight] = useState<number | null>(null);
-  const [menuAction, setMenuAction] = useState<MenuAction | null>(null);
+    const [menuAction, setMenuAction] = useState<MenuAction | null>(null);
   // One shared minute clock keeps relative times fresh without a timer per row.
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -2789,22 +2714,9 @@ export function HostTreeSidebarView({
     : allHostIds.length > 0 && allHostIds.every((id) => collapsedHostSet.has(id));
   const hasMainSections = isStatusView ? statusSections.length > 0 : tree.length > 0;
   const isEmpty = !hasMainSections && pinnedRefs.length === 0;
-  const activeMenuReservation = useMemo<MenuRowReservation | null>(() => {
-    if (!menuAction || menuMeasuredHeight === null) return null;
-    return {
-      target: menuAction.target,
-      rowKey: menuAction.target === "session"
-        ? sessionKey(menuAction.ref.hostId, menuAction.ref.id)
-        : menuAction.ref.key,
-      // Measured panel plus the same trigger→panel gap the popover uses.
-      height: menuMeasuredHeight + ANCHOR_POPOVER_GAP,
-    };
-  }, [menuAction, menuMeasuredHeight]);
-
-  return (
-    <TextScaleContext.Provider value={textScale}>
-    <MenuReservationContext.Provider value={activeMenuReservation}>
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    return (
+      <TextScaleContext.Provider value={textScale}>
+      <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View
         style={{
           paddingHorizontal: 10,
@@ -3074,15 +2986,13 @@ export function HostTreeSidebarView({
           action={menuAction}
           allSessions={sessionRows}
           theme={theme}
-          navigation={navigation}
-          onChangeAction={setMenuAction}
-          onClose={() => setMenuAction(null)}
-          onMeasuredHeight={setMenuMeasuredHeight}
-        />
+            navigation={navigation}
+            onChangeAction={setMenuAction}
+            onClose={() => setMenuAction(null)}
+          />
       )}
     </View>
-    </MenuReservationContext.Provider>
-    </TextScaleContext.Provider>
+      </TextScaleContext.Provider>
   );
 }
 

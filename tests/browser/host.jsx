@@ -373,7 +373,7 @@ export function Text({ children, style, numberOfLines, accessibilityRole, access
   // line-height as a unitless multiplier — convert to keep pixel fidelity.
   if (typeof resolved.lineHeight === 'number') resolved.lineHeight = `${resolved.lineHeight}px`;
   const clamp = numberOfLines
-    ? { display: '-webkit-box', WebkitLineClamp: numberOfLines, WebkitBoxOrient: 'vertical', overflow: 'hidden' }
+    ? { display: '-webkit-box', WebkitLineClamp: numberOfLines, WebkitBoxOrient: 'vertical', overflow: 'hidden', textOverflow: 'ellipsis' }
     : {};
   return <span role={accessibilityRole} aria-label={accessibilityLabel} style={{ whiteSpace: 'pre-wrap', ...resolved, ...clamp }}>{children}</span>;
 }

@@ -163,7 +163,7 @@ const domClick = (page, label, role = 'button') => page.evaluate(({ label, role 
 async function openArchivePanel(page, title) {
   await openWorkspaceMenu(page, title);
   await page.getByRole('menuitem', { name: '归档工作区', exact: true }).click();
-  await page.getByRole('button', { name: '确认归档', exact: true }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: '归档', exact: true }).waitFor({ state: 'visible' });
 }
 /** Measure the anchored menu + its confirm button relative to the viewport. */
 const menuGeometry = (page, buttonLabel) => page.evaluate((label) => {
@@ -186,18 +186,20 @@ const menuGeometry = (page, buttonLabel) => page.evaluate((label) => {
 }, buttonLabel);
 
 /**
- * Read the real layout of an inline confirmation: its measured panel, the
- * next interactive row after the owning trigger row, and the action button's
- * label box. The host Button contract is pointer/regular md:
- * minHeight 32, horizontal padding 16, border 1, base label 14px / medium 500.
+ * Paseo menus are floating RN Modals, not in-flow panels: covering later list
+ * rows is expected. Read the real overlay surface (opaque background, visible
+ * border, viewport bounds, hit-test stacking) and the action Button's label
+ * box. r6 compact confirmation buttons follow the host Button SM geometry on
+ * desktop (pointer minHeight 28, paddingHorizontal 12, label 12px/500), while
+ * touch keeps the user-required 44px hit height. Widths stay those of the
+ * existing menus (session 244, workspace 232, project 244).
  */
-const readConfirmationLayout = (page, buttonLabel, triggerLabel) => page.evaluate(({ buttonLabel: label, triggerLabel: trigger }) => {
+const readFloatingMenuLayout = (page, buttonLabel, triggerLabel) => page.evaluate(({ buttonLabel: label, triggerLabel: trigger }) => {
   const box = (node) => {
     const r = node.getBoundingClientRect();
     return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
   };
-  const outsideModal = [...document.querySelectorAll('[role="button"]')].filter((node) => !node.closest('[data-rn-modal]'));
-  const triggerNode = outsideModal.find((node) => node.getAttribute('aria-label') === trigger);
+  const triggerNode = [...document.querySelectorAll('[role="button"]')].find((node) => !node.closest('[data-rn-modal]') && node.getAttribute('aria-label') === trigger);
   const button = [...document.querySelectorAll('[data-rn-modal] [role="button"]')].find((node) => node.getAttribute('aria-label') === label);
   if (!triggerNode || !button) return null;
   let menu = button;
@@ -206,20 +208,35 @@ const readConfirmationLayout = (page, buttonLabel, triggerLabel) => page.evaluat
   const footer = button.parentElement;
   if (!menu || !text || !footer) return null;
   const triggerRect = box(triggerNode);
-  const rowPrefixes = ['打开工作区 ', '打开会话 ', '切换项目 ', '切换未归属 ', '切换分组 ', '主机 ', '项目操作 ', '工作区操作 ', '会话操作 '];
-  const nextRow = outsideModal
-    .map((node) => ({ label: node.getAttribute('aria-label') ?? '', rect: box(node) }))
-    .filter((entry) => entry.rect.height > 0 && entry.rect.width > 0 && entry.rect.top > triggerRect.top + 2 && rowPrefixes.some((prefix) => entry.label.startsWith(prefix) || entry.label === prefix.trim()))
-    .sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left)[0];
+  const menuRect = box(menu);
+  const buttonRect = box(button);
   const buttonStyle = getComputedStyle(button);
   const textStyle = getComputedStyle(text);
+  const menuCss = getComputedStyle(menu);
+  const hitNode = document.elementFromPoint(buttonRect.left + buttonRect.width / 2, buttonRect.top + buttonRect.height / 2);
   return {
     trigger: { label: trigger, rect: triggerRect },
-    menu: box(menu),
+    menu: menuRect,
     footer: box(footer),
-    button: box(button),
+    button: buttonRect,
     text: { ...box(text), scrollWidth: text.scrollWidth, clientWidth: text.clientWidth },
-    nextRow: nextRow ?? null,
+    placement: menuRect.bottom <= triggerRect.top + 0.5 ? 'above' : menuRect.top >= triggerRect.bottom - 0.5 ? 'below' : 'overlaps-trigger',
+    viewport: { width: window.innerWidth, height: window.innerHeight },
+    hit: {
+      insideButton: Boolean(hitNode && (hitNode === button || button.contains(hitNode))),
+      tag: hitNode?.tagName ?? null,
+      label: hitNode?.closest?.('[aria-label]')?.getAttribute('aria-label') ?? null,
+    },
+    menuStyle: {
+      backgroundColor: menuCss.backgroundColor,
+      borderTopWidth: menuCss.borderTopWidth, borderRightWidth: menuCss.borderRightWidth,
+      borderBottomWidth: menuCss.borderBottomWidth, borderLeftWidth: menuCss.borderLeftWidth,
+      borderTopStyle: menuCss.borderTopStyle, borderRightStyle: menuCss.borderRightStyle,
+      borderBottomStyle: menuCss.borderBottomStyle, borderLeftStyle: menuCss.borderLeftStyle,
+      borderTopColor: menuCss.borderTopColor, borderRightColor: menuCss.borderRightColor,
+      borderBottomColor: menuCss.borderBottomColor, borderLeftColor: menuCss.borderLeftColor,
+      position: menuCss.position, zIndex: menuCss.zIndex,
+    },
     buttonStyle: {
       minHeight: buttonStyle.minHeight,
       paddingLeft: buttonStyle.paddingLeft, paddingRight: buttonStyle.paddingRight,
@@ -234,9 +251,9 @@ const readConfirmationLayout = (page, buttonLabel, triggerLabel) => page.evaluat
   };
 }, { buttonLabel, triggerLabel });
 
-const settleConfirmationLayout = async (page, buttonLabel, triggerLabel) => {
+const settleFloatingMenuLayout = async (page, buttonLabel, triggerLabel) => {
   // Wait for AnchoredMenu's first ResizeObserver measurement (opacity 0→1),
-  // then let the owning list commit the measured reservation before reading.
+  // then read after two animation frames with the overlay settled.
   await page.waitForFunction((label) => {
     const button = [...document.querySelectorAll('[data-rn-modal] [role="button"]')].find((node) => node.getAttribute('aria-label') === label);
     if (!button) return false;
@@ -245,39 +262,76 @@ const settleConfirmationLayout = async (page, buttonLabel, triggerLabel) => {
     return Boolean(menu) && Number(getComputedStyle(menu).opacity) === 1;
   }, buttonLabel);
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  return readConfirmationLayout(page, buttonLabel, triggerLabel);
+  return readFloatingMenuLayout(page, buttonLabel, triggerLabel);
 };
 
-function assertInlineConfirmationLayout(geometry, context, { expectedFontSize = '14px' } = {}) {
-  assert.ok(geometry, `${context}: confirmation button, owning trigger and menu must exist`);
-  const { menu, footer, button, text, nextRow, buttonStyle: bs, textStyle: ts } = geometry;
-  assert.ok(nextRow, `${context}: a following row must be measurable to prove non-overlap`);
-  assert.ok(menu.bottom <= nextRow.rect.top + 0.5,
-    `${context}: confirmation bottom ${menu.bottom} must not pass the next row top ${nextRow.rect.top} (${nextRow.label}); next bottom=${nextRow.rect.bottom}, menu=${JSON.stringify(menu)}, button=${JSON.stringify(button)}, text=${JSON.stringify(text)}`);
-  assert.ok(footer.bottom <= menu.bottom + 0.5 && button.bottom <= menu.bottom + 0.5,
-    `${context}: footer/button must remain inside the measured panel: footer.bottom=${footer.bottom}, button.bottom=${button.bottom}, menu.bottom=${menu.bottom}`);
-  assert.ok(button.left >= menu.left - 0.5 && button.right <= menu.right + 0.5 && button.top >= menu.top - 0.5,
-    `${context}: action button must be inside the panel horizontally/vertically: ${JSON.stringify({ menu, button })}`);
+/** Visible interactive list rows outside the modal, rounded to 0.01px. */
+const listRowPositions = (page) => page.evaluate(() => [...document.querySelectorAll('[role="button"][aria-label]')]
+  .filter((node) => !node.closest('[data-rn-modal]'))
+  .map((node) => ({ node, rect: node.getBoundingClientRect() }))
+  .filter(({ rect }) => rect.width > 0 && rect.height > 0)
+  .map(({ node, rect }) => ({
+    label: node.getAttribute('aria-label'),
+    left: Number(rect.left.toFixed(2)), top: Number(rect.top.toFixed(2)),
+    right: Number(rect.right.toFixed(2)), bottom: Number(rect.bottom.toFixed(2)),
+  })));
 
-  // Real host Button md geometry (Paseo 0.22.3 renderer module 1551 + control
-  // geometry module 783): pointer primary → height minimum 32, paddingHorizontal 16.
+function colorAlpha(color) {
+  const match = /^rgba?\(([^)]+)\)$/.exec(color);
+  if (!match) return 0;
+  const parts = match[1].split(/[,\s/]+/).filter(Boolean).map(Number);
+  return parts.length >= 4 ? parts[3] : 1;
+}
+
+function assertFloatingMenuLayout(geometry, context, { expectedFontSize = '12px', expectedWidth = null } = {}) {
+  assert.ok(geometry, `${context}: action button, owning trigger and floating menu must exist`);
+  const { menu, footer, button, text, viewport, menuStyle: ms, buttonStyle: bs, textStyle: ts, hit } = geometry;
+
+  // Real Modal surface: opaque background, visible solid border on all sides.
+  assert.equal(ms.position, 'absolute', `${context}: AnchorMenu uses its anchored absolute surface inside the host Modal portal`);
+  assert.ok(colorAlpha(ms.backgroundColor) === 1,
+    `${context}: floating menu needs an opaque background, got ${ms.backgroundColor}; menu=${JSON.stringify(menu)}`);
+  if (expectedWidth !== null) assert.equal(menu.width, expectedWidth, `${context}: compact confirmation keeps the existing menu width ${expectedWidth}`);
+  for (const side of ['Top', 'Right', 'Bottom', 'Left']) {
+    const width = Number.parseFloat(ms[`border${side}Width`]);
+    const style = ms[`border${side}Style`];
+    const color = ms[`border${side}Color`];
+    assert.ok(width >= 1 - 0.1 && style === 'solid' && colorAlpha(color) > 0,
+      `${context}: floating menu needs a visible ${side.toLowerCase()} border, got ${width}/${style}/${color}`);
+  }
+
+  // Stacking above the list: the real hit-test at the action center hits the
+  // portal Button (or its label), never an underlying list row.
+  assert.equal(hit.insideButton, true,
+    `${context}: center of action button must be hit-testable above the list, got ${JSON.stringify(hit)}; button=${JSON.stringify(button)}`);
+
+  // Entire overlay (including border) stays inside the visible viewport.
+  assert.ok(menu.left >= -0.5 && menu.top >= -0.5 && menu.right <= viewport.width + 0.5 && menu.bottom <= viewport.height + 0.5,
+    `${context}: floating menu [${menu.left},${menu.top},${menu.right},${menu.bottom}] must stay inside viewport ${viewport.width}×${viewport.height}`);
+  assert.ok(footer.bottom <= menu.bottom + 0.5 && button.bottom <= menu.bottom + 0.5,
+    `${context}: footer/button must remain inside the measured floating panel: footer.bottom=${footer.bottom}, button.bottom=${button.bottom}, menu.bottom=${menu.bottom}`);
+  assert.ok(button.left >= menu.left - 0.5 && button.right <= menu.right + 0.5 && button.top >= menu.top - 0.5,
+    `${context}: action button must be inside the floating panel: ${JSON.stringify({ menu, button })}`);
+
+  // Real host Button SM geometry (Paseo 0.22.3 renderer module 1551 + control
+  // geometry): pointer minHeight 28, paddingHorizontal spacing[3]=12, sm label 12.
   const paddingLeft = Number.parseFloat(bs.paddingLeft);
   const paddingRight = Number.parseFloat(bs.paddingRight);
   const borderLeft = Number.parseFloat(bs.borderLeftWidth);
   const borderRight = Number.parseFloat(bs.borderRightWidth);
-  assert.ok(Number.parseFloat(bs.minHeight) >= 32 - 0.1, `${context}: host Button md minHeight must be >=32px, got ${bs.minHeight}`);
-  assert.ok(button.height >= 32 - 0.1, `${context}: rendered action height must be >= host Button md 32px, got ${button.height}`);
-  assert.ok(paddingLeft >= 16 - 0.1 && paddingRight >= 16 - 0.1, `${context}: host Button md horizontal padding must be >=16px each side, got ${bs.paddingLeft}/${bs.paddingRight}`);
+  assert.ok(Number.parseFloat(bs.minHeight) >= 28 - 0.1, `${context}: host Button sm pointer minHeight must be >=28px, got ${bs.minHeight}`);
+  assert.ok(button.height >= 28 - 0.1 && button.height <= 32, `${context}: compact desktop action height must match host Button sm (28px minimum, <=32px with growth), got ${button.height}`);
+  assert.ok(paddingLeft >= 12 - 0.1 && paddingRight >= 12 - 0.1, `${context}: host Button sm horizontal padding must be >=12px each side, got ${bs.paddingLeft}/${bs.paddingRight}`);
   assert.ok(borderLeft >= 1 - 0.1 && borderRight >= 1 - 0.1 && bs.borderStyle === 'solid', `${context}: host Button 1px solid border missing: ${JSON.stringify(bs)}`);
   assert.equal(bs.flexDirection, 'row', `${context}: host Button base lays out its label in a row`);
   assert.equal(bs.alignItems, 'center');
   assert.equal(bs.justifyContent, 'center');
-  assert.equal(ts.fontSize, expectedFontSize, `${context}: host Button md label uses the readable base font (14px default)`);
+  assert.equal(ts.fontSize, expectedFontSize, `${context}: compact Button label uses host sm 12px at default (scales up with larger text preferences)`);
   assert.equal(ts.fontWeight, '500', `${context}: host Button label uses theme.fontWeight.medium=500`);
   assert.ok(ts.whiteSpace !== 'nowrap', `${context}: label must not force nowrap, got ${ts.whiteSpace}`);
 
-  // Text must be laid out in the Button's content box: never over the padding
-  // or past the red background, and never horizontally overflowing its span.
+  // Text stays inside the Button content box: never over padding/border or
+  // past the colored background; no horizontal glyph overflow.
   const contentLeft = button.left + borderLeft + paddingLeft;
   const contentRight = button.right - borderRight - paddingRight;
   assert.ok(text.left >= contentLeft - 0.75 && text.right <= contentRight + 0.75,
@@ -286,6 +340,64 @@ function assertInlineConfirmationLayout(geometry, context, { expectedFontSize = 
     `${context}: label vertical box [${text.top},${text.bottom}] must stay inside button [${button.top},${button.bottom}]`);
   assert.ok(text.scrollWidth <= Math.ceil(text.width) + 1, `${context}: label glyphs must not overflow horizontally: scrollWidth=${text.scrollWidth}, width=${text.width}`);
 }
+
+/** Read visible body texts + button labels inside the active anchored portal. */
+async function readConfirmationCopy(page, confirmLabel) {
+  await page.getByRole('button', { name: confirmLabel, exact: true }).waitFor({ state: 'visible' });
+  await settleFrames(page);
+  return page.evaluate((label) => {
+    const button = [...document.querySelectorAll('[data-rn-modal] [role="button"]')].find((node) => node.getAttribute('aria-label') === label);
+    let menu = button;
+    while (menu && menu.style.position !== 'absolute') menu = menu.parentElement;
+    const visible = (node) => { const r = node.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const read = (span) => {
+      const css = getComputedStyle(span);
+      const r = span.getBoundingClientRect();
+      return {
+        text: span.textContent, top: Number(r.top.toFixed(2)), bottom: Number(r.bottom.toFixed(2)),
+        width: Number(r.width.toFixed(2)), height: Number(r.height.toFixed(2)),
+        lineHeight: css.lineHeight === 'normal' ? null : Number.parseFloat(css.lineHeight),
+        overflow: css.overflow, textOverflow: css.textOverflow, whiteSpace: css.whiteSpace,
+        scrollWidth: span.scrollWidth, clientWidth: span.clientWidth, color: css.color, fontWeight: css.fontWeight,
+      };
+    };
+    const spans = [...menu.querySelectorAll('span')].filter(visible);
+    return {
+      menuWidth: menu.getBoundingClientRect().width,
+      body: spans.filter((span) => !span.closest('[role="button"]')).map(read),
+      buttons: [...menu.querySelectorAll('[role="button"]')].filter(visible).map((node) => ({ label: node.getAttribute('aria-label'), box: { width: node.getBoundingClientRect().width, height: node.getBoundingClientRect().height }, text: read(node.querySelector('span')) })),
+      menuBackground: getComputedStyle(menu).backgroundColor,
+    };
+  }, confirmLabel);
+}
+
+function assertCompactConfirmationCopy(copy, { title, description = null, confirm = '归档', width, context }) {
+  const expected = description === null ? [title] : [title, description];
+  assert.deepEqual(copy.body.map((entry) => entry.text), expected, `${context}: only the compact title and needed one-line consequence are shown`);
+  assert.deepEqual(copy.buttons.map((entry) => entry.label), ['取消', confirm], `${context}: short cancel/confirm button labels`);
+  assert.equal(copy.menuWidth, width, `${context}: keep the existing menu width ${width}`);
+  const [titleBox] = copy.body;
+  assert.equal(titleBox.overflow, 'hidden', `${context}: title is a single truncated line`);
+  assert.ok(titleBox.height <= (titleBox.lineHeight ?? titleBox.height) + 1, `${context}: title occupies one line (${titleBox.height}px)`);
+  if (copy.body[1]) {
+    const detail = copy.body[1];
+    assert.ok(detail.lineHeight !== null && detail.height <= detail.lineHeight + 1,
+      `${context}: consequence must stay on one line at width ${width}: height=${detail.height}, lineHeight=${detail.lineHeight}, text=${detail.text}`);
+    assert.ok(detail.scrollWidth <= detail.clientWidth + 1,
+      `${context}: one-line consequence must not be clipped: scrollWidth=${detail.scrollWidth}, clientWidth=${detail.clientWidth}, text=${detail.text}`);
+    assert.ok(detail.top - titleBox.bottom <= 8, `${context}: title/description spacing is compact (${detail.top - titleBox.bottom}px)`);
+  }
+  for (const button of copy.buttons) {
+    assert.ok(button.box.width > 0 && button.box.height >= 28 && button.box.height <= 32, `${context}: button ${button.label} uses the compact host SM height (${button.box.height}px)`);
+    assert.ok(button.text.width > 0 && button.text.scrollWidth <= Math.ceil(button.text.width) + 1, `${context}: button text ${button.label} must not overflow its measured text line`);
+  }
+  // The default desktop assertion is one compact line + optional one line + footer;
+  // there must be no large blank area inside a short confirmation.
+  assert.ok(copy.body[copy.body.length - 1].bottom - titleBox.top <= 58,
+    `${context}: body content must be tight (${copy.body[copy.body.length - 1].bottom - titleBox.top}px for ${copy.body.length} lines)`);
+}
+
+const settleFrames = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
 // ---------------------------------------------------------------------------
 // I1 — grouping / empty hosts / search / sort / pin / collapse (real clicks)
@@ -471,22 +583,26 @@ test('R47: 归档父会话确认框写明一并归档与运行中子会话数，
   await page.getByRole('button', { name: '展开会话 级联工作区', exact: true }).click();
   await sessionRow(page, '父编排会话').waitFor({ state: 'visible' });
   assert.equal(await page.getByText('后台运行的子会话', { exact: true }).count(), 0, 'background child stays hidden under the default preference');
+  const rowsBeforeMenu = await listRowPositions(page);
   await page.getByRole('button', { name: '会话操作 父编排会话', exact: true }).click();
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-  await page.getByText('归档会话「父编排会话」？', { exact: true }).waitFor({ state: 'visible' });
-  assert.equal(await page.getByText('该会话正在运行，归档会中断当前轮次。', { exact: true }).count(), 0, 'the idle parent has no parent-level interruption warning');
-  assert.ok(await page.getByText('将一并归档 4 个子会话，其中 3 个正在运行。', { exact: true }).isVisible(), 'hidden, collapsed, grandchild and background children are all counted from the snapshot');
-  assert.ok(await page.getByText('另有 1 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).isVisible(), 'cross-host child is disclosed, never counted in the local cascade number');
-  assert.ok(await page.getByText('2 个子会话会保留并脱离此会话（其下 2 个也保留）。', { exact: true }).isVisible(), 'only direct children are counted as detached; their surviving descendants are reported separately');
-  assert.equal(await page.getByRole('button', { name: '确认归档并中断', exact: true }).count(), 1, 'running descendants upgrade the confirm action to an explicit interruption');
+  await page.getByText('归档「父编排会话」？', { exact: true }).waitFor({ state: 'visible' });
+  assert.ok(await page.getByText('连同 4 个子会话，3 个运行中将中断', { exact: true }).isVisible(), 'hidden, collapsed, grandchild and background children are still counted accurately from the full snapshot');
+  const cascadeMenuText = await page.evaluate(() => document.querySelector('[data-rn-modal]').innerText);
+  for (const removed of ['另有', '跨主机子会话未计入', '会保留并脱离', '归档后将从侧边栏隐藏']) assert.equal(cascadeMenuText.includes(removed), false, `compact cascade copy never shows ${removed}`);
+  assert.equal(await page.getByRole('button', { name: '归档', exact: true }).count(), 1, 'running descendants upgrade the confirm action to an explicit interruption');
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0);
-  assertInlineConfirmationLayout(
-    await settleConfirmationLayout(page, '确认归档并中断', '会话操作 父编排会话'),
+  const rowsWhileMenu = await listRowPositions(page);
+  assert.deepEqual(rowsWhileMenu, rowsBeforeMenu, 'opening the floating archive confirmation must not move any underlying list row');
+  assertFloatingMenuLayout(
+    await settleFloatingMenuLayout(page, '归档', '会话操作 父编排会话'),
     '父编排会话级联归档确认（主控截图原始场景）',
   );
   await shot(page, 'r47-r3-archive-cascade-confirm.png');
   await page.getByRole('button', { name: '取消', exact: true }).click();
-  await page.getByText('归档会话「父编排会话」？', { exact: true }).waitFor({ state: 'detached' });
+  await page.getByText('归档「父编排会话」？', { exact: true }).waitFor({ state: 'detached' });
+  await settleFrames(page);
+  assert.deepEqual(await listRowPositions(page), rowsBeforeMenu, 'closing the floating confirmation restores identical list row positions');
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0);
   assert.deepEqual(errors, []);
   await page.close();
@@ -686,25 +802,24 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   // Running archive: explicit interruption warning + second confirmation; cancel sends nothing.
   await openMenu('正在修复登录');
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-  await page.getByText('归档会话「正在修复登录」？', { exact: true }).waitFor({ state: 'visible' });
-  assert.ok(await page.getByText('该会话正在运行，归档会中断当前轮次。', { exact: true }).isVisible());
-  assert.ok(await page.getByText('将一并归档 0 个子会话，其中 0 个正在运行。', { exact: true }).isVisible(), 'a leaf parent states its zero child impact explicitly');
-  assert.ok(await page.getByText('另有 1 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).isVisible(), 'the cross-host child is disclosed as outside the local cascade, never counted as archived');
-  assert.equal(await page.getByRole('button', { name: '确认归档并中断', exact: true }).count(), 1);
+  await page.getByText('归档「正在修复登录」？', { exact: true }).waitFor({ state: 'visible' });
+  assert.ok(await page.getByText('正在运行，将中断', { exact: true }).isVisible(), 'a running leaf states only its own interruption consequence; cross-host rows are never local cascade work');
+  assert.equal(await page.getByText(/将一并归档|另有|跨主机子会话未计入/).count(), 0, 'removed verbose cross-host/zero-count paragraphs are absent');
+  assert.equal(await page.getByRole('button', { name: '归档', exact: true }).count(), 1);
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0, 'opening the confirm panel sends nothing');
   await shot(page, 'r47-desktop-running-archive-confirm.png');
   await page.getByRole('button', { name: '取消', exact: true }).click();
-  await page.getByText('归档会话「正在修复登录」？', { exact: true }).waitFor({ state: 'detached' });
+  await page.getByText('归档「正在修复登录」？', { exact: true }).waitFor({ state: 'detached' });
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0);
   assert.ok(await sessionRow(page, '正在修复登录').isVisible());
 
   // Idle archive: normal confirmation, one call, row disappears and the summary drops.
   await openMenu('空闲整理文档');
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-  await page.getByText('归档会话「空闲整理文档」？', { exact: true }).waitFor({ state: 'visible' });
-  assert.equal(await page.getByText('该会话正在运行，归档会中断当前轮次。', { exact: true }).count(), 0);
-  assert.equal(await page.getByRole('button', { name: '确认归档', exact: true }).count(), 1);
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByText('归档「空闲整理文档」？', { exact: true }).waitFor({ state: 'visible' });
+  assert.equal(await page.getByText('正在运行，将中断', { exact: true }).count(), 0, 'idle leaf shows title + buttons only');
+  assert.equal(await page.getByRole('button', { name: '归档', exact: true }).count(), 1);
+  await page.getByRole('button', { name: '归档', exact: true }).click();
   await page.waitForFunction(() => window.fixture.agentArchiveCalls.length === 1);
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls[0].id), 'a-idle');
   await sessionRow(page, '空闲整理文档').waitFor({ state: 'detached' });
@@ -727,92 +842,6 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   await shot(page, 'r47-desktop-expanded.png');
   assert.deepEqual(errors, []);
   await page.close();
-});
-
-test('R47: 300与390宽确认框底边不越过下一行顶边，短文案与最长文案按钮均不溢出文字', { timeout: 180000 }, async () => {
-  for (const width of [300, 390]) {
-    const viewport = width === 300 ? { width: 1280, height: 900 } : { width: 390, height: 844 };
-    // Short copy: workspace archive confirmation "确认归档".
-    const workspacePage = await openPage(viewport);
-    await setFrameWidth(workspacePage.page, width);
-    await seedAndMount(workspacePage.page);
-    await workspacePage.page.getByRole('button', { name: '工作区操作 运行工作区', exact: true }).click();
-    await workspacePage.page.getByRole('menuitem', { name: '归档工作区', exact: true }).click();
-    await workspacePage.page.getByRole('button', { name: '确认归档', exact: true }).waitFor({ state: 'visible' });
-    const shortGeometry = await settleConfirmationLayout(workspacePage.page, '确认归档', '工作区操作 运行工作区');
-    assertInlineConfirmationLayout(shortGeometry, `宽度${width}·短文案确认归档（归档工作区）`);
-    await shot(workspacePage.page, `r47-r4-workspace-short-${width}.png`);
-    assert.deepEqual(workspacePage.errors, []);
-    await workspacePage.page.close();
-
-    // Longest copy: session archive with live work → "确认归档并中断".
-    const sessionPage = await openPage(viewport);
-    await setFrameWidth(sessionPage.page, width);
-    await seedAndMount(sessionPage.page, { data: r47DesktopFixture() });
-    await sessionPage.page.getByRole('button', { name: '展开会话 桌面工作区', exact: true }).click();
-    await sessionRow(sessionPage.page, '正在修复登录').waitFor({ state: 'visible' });
-    await sessionPage.page.getByRole('button', { name: '会话操作 正在修复登录', exact: true }).click();
-    await sessionPage.page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-    await sessionPage.page.getByRole('button', { name: '确认归档并中断', exact: true }).waitFor({ state: 'visible' });
-    const longGeometry = await settleConfirmationLayout(sessionPage.page, '确认归档并中断', '会话操作 正在修复登录');
-    assertInlineConfirmationLayout(longGeometry, `宽度${width}·最长文案确认归档并中断（归档会话）`);
-    await shot(sessionPage.page, `r47-r4-session-longest-${width}.png`);
-    assert.deepEqual(sessionPage.errors, []);
-    await sessionPage.page.close();
-  }
-});
-
-test('R47: 行内确认框同类横扫——重命名、强制归档与删除项目在300和390宽均让位下一行并含住按钮文字', { timeout: 180000 }, async () => {
-  for (const width of [300, 390]) {
-    const viewport = width === 300 ? { width: 1280, height: 900 } : { width: 390, height: 844 };
-    // Workspace rename footer: "保存".
-    const rename = await openPage(viewport);
-    await setFrameWidth(rename.page, width);
-    await seedAndMount(rename.page);
-    await rename.page.getByRole('button', { name: '工作区操作 运行工作区', exact: true }).click();
-    await rename.page.getByRole('menuitem', { name: '重命名', exact: true }).click();
-    await rename.page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'visible' });
-    assertInlineConfirmationLayout(
-      await settleConfirmationLayout(rename.page, '保存', '工作区操作 运行工作区'),
-      `宽度${width}·重命名工作区保存`,
-    );
-    await shot(rename.page, `r47-r4-workspace-rename-${width}.png`);
-    assert.deepEqual(rename.errors, []);
-    await rename.page.close();
-
-    // Workspace archive after host warnings: "强制归档".
-    const forced = await openPage(viewport);
-    await setFrameWidth(forced.page, width);
-    await forced.page.evaluate(() => window.fixture.setArchiveWarnings([
-      { message: '仍有任务正在运行，强制归档会中断当前轮次并可能丢失未保存结果。' },
-    ]));
-    await seedAndMount(forced.page);
-    await openArchivePanel(forced.page, '运行工作区');
-    await forced.page.getByRole('button', { name: '确认归档', exact: true }).click();
-    await forced.page.getByRole('button', { name: '强制归档', exact: true }).waitFor({ state: 'visible' });
-    assertInlineConfirmationLayout(
-      await settleConfirmationLayout(forced.page, '强制归档', '工作区操作 运行工作区'),
-      `宽度${width}·强警告归档工作区`,
-    );
-    await shot(forced.page, `r47-r4-workspace-force-${width}.png`);
-    assert.deepEqual(forced.errors, []);
-    await forced.page.close();
-
-    // Project delete/remove confirmation: "确认移除".
-    const removal = await openPage(viewport);
-    await setFrameWidth(removal.page, width);
-    await seedAndMount(removal.page);
-    await removal.page.getByRole('button', { name: '项目操作 演示项目', exact: true }).click();
-    await removal.page.getByRole('menuitem', { name: '移除项目', exact: true }).click();
-    await removal.page.getByRole('button', { name: '确认移除', exact: true }).waitFor({ state: 'visible' });
-    assertInlineConfirmationLayout(
-      await settleConfirmationLayout(removal.page, '确认移除', '项目操作 演示项目'),
-      `宽度${width}·删除项目确认移除`,
-    );
-    await shot(removal.page, `r47-r4-project-remove-${width}.png`);
-    assert.deepEqual(removal.errors, []);
-    await removal.page.close();
-  }
 });
 
 test('R47: 390 宽度标题不被挤没、点击区不小于现有行、展开跳转与归档仍可点', { timeout: 90000 }, async () => {
@@ -889,7 +918,7 @@ test('R47: 390 宽度标题不被挤没、点击区不小于现有行、展开�
   await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.id === 'm-run'));
   await page.getByRole('button', { name: `会话操作 ${longSession}`, exact: true }).click();
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-  const confirm = page.getByRole('button', { name: '确认归档并中断', exact: true });
+  const confirm = page.getByRole('button', { name: '归档', exact: true });
   await confirm.waitFor({ state: 'visible' });
   const confirmBox = await confirm.boundingBox();
   assert.ok(confirmBox && confirmBox.x >= 0 && confirmBox.x + confirmBox.width <= 390 && confirmBox.y + confirmBox.height <= 844, `confirm reachable at 390: ${JSON.stringify(confirmBox)}`);
@@ -1079,8 +1108,8 @@ test('I2: 归档两步确认——首次无 force，宿主警告可见，强制�
   ]));
   await seedAndMount(page);
   await openArchivePanel(page, '运行工作区');
-  assert.ok(await page.getByText('将同时停止 1 个正在运行/等待中的代理。', { exact: true }).isVisible(), 'local live-agent hint before first attempt');
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  assert.ok(await page.getByText('将中断 1 个活跃代理', { exact: true }).isVisible(), 'compact local live-agent warning before first attempt');
+  await page.getByRole('button', { name: '归档', exact: true }).click();
   await page.getByText('主机阻止了本次归档：', { exact: true }).waitFor({ state: 'visible' });
   const calls = await page.evaluate(() => window.fixture.archiveCalls);
   assert.equal(calls.length, 1);
@@ -1089,7 +1118,8 @@ test('I2: 归档两步确认——首次无 force，宿主警告可见，强制�
   // unrecognized English keeps its redacted detail and gains a Chinese explanation.
   assert.ok(await page.getByText('操作失败：1 agent is still running and will be stopped.', { exact: true }).isVisible());
   assert.ok(await page.getByText('Agent Evolver：进化会话正在运行', { exact: true }).isVisible());
-  assert.equal(await page.getByText('将同时停止 1 个正在运行/等待中的代理。', { exact: true }).count(), 0, 'local hint yields to host warnings');
+  assert.equal(await page.getByText('将中断 1 个活跃代理', { exact: true }).count(), 0, 'local hint yields to full host warnings');
+  assert.ok(await page.getByText('1 agent is still running and will be stopped.', { exact: false }).isVisible(), 'specific host warning stays readable');
   await shot(page, 'i2-archive-warnings.png');
   await page.getByRole('button', { name: '强制归档', exact: true }).click();
   await page.waitForFunction(() => window.fixture.archiveCalls.length === 2);
@@ -1112,7 +1142,7 @@ test('R139: 桌面宽屏归档警告携带 fs 错误与私有路径——中文�
   ]));
   await seedAndMount(page);
   await openArchivePanel(page, '运行工作区');
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByRole('button', { name: '归档', exact: true }).click();
   await page.getByText('主机阻止了本次归档：', { exact: true }).waitFor({ state: 'visible' });
   await page.getByText('权限不足，无法读取此文件', { exact: false }).waitFor({ state: 'visible' });
   const bodyText = await page.evaluate(() => document.body.innerText);
@@ -1139,8 +1169,8 @@ test('R139: 390 宽移除失败含空格私有路径——内联错误像素可�
   await seedAndMount(page);
   await domClick(page, '项目操作 演示项目');
   await domClick(page, '移除项目', 'menuitem');
-  await page.getByRole('button', { name: '确认移除', exact: true }).waitFor({ state: 'visible' });
-  await domClick(page, '确认移除');
+  await page.getByRole('button', { name: '移除', exact: true }).waitFor({ state: 'visible' });
+  await domClick(page, '移除');
   await page.waitForFunction(() => [...document.querySelectorAll('span')].some((n) => n.textContent.includes('操作失败：')));
   const info = await page.evaluate(() => {
     const el = [...document.querySelectorAll('span')].find((n) => n.textContent.includes('操作失败：'));
@@ -1173,7 +1203,7 @@ test('D144-N: 归档警告含空格/撇号路径与前缀凭据——共享漏�
   ]));
   await seedAndMount(page);
   await openArchivePanel(page, '运行工作区');
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByRole('button', { name: '归档', exact: true }).click();
   await page.getByText('主机阻止了本次归档：', { exact: true }).waitFor({ state: 'visible' });
   await page.getByText('操作失败：PGPASSWORD=[redacted] rejected by upstream proxy', { exact: true }).waitFor({ state: 'visible' });
   const bodyText = await page.evaluate(() => document.body.innerText);
@@ -1209,16 +1239,16 @@ test('I3/L2: 400px 矮窗 xxlarge ≥4 条警告——强制归档按钮完整�
   // can already overflow the short window before the warnings even arrive.
   await domClick(page, '工作区操作 运行工作区');
   await domClick(page, '归档工作区', 'menuitem');
-  await page.getByRole('button', { name: '确认归档', exact: true }).waitFor({ state: 'visible' });
-  await domClick(page, '确认归档');
+  await page.getByRole('button', { name: '归档', exact: true }).waitFor({ state: 'visible' });
+  await domClick(page, '归档');
   await page.getByText('主机阻止了本次归档：', { exact: true }).waitFor({ state: 'visible' });
 
   const geometry = await menuGeometry(page, '强制归档');
   assert.ok(geometry, 'force button and its anchored menu must exist');
-  assertInlineConfirmationLayout(
-    await settleConfirmationLayout(page, '强制归档', '工作区操作 运行工作区'),
+  assertFloatingMenuLayout(
+    await settleFloatingMenuLayout(page, '强制归档', '工作区操作 运行工作区'),
     '400px矮窗xxlarge·多条宿主警告后强制归档',
-    { expectedFontSize: '20px' },
+    { expectedFontSize: '17px' },
   );
   assert.equal(geometry.menuOpacity, 1, `G3-RWS-01: force-archive menu must stay visible (got opacity=${geometry.menuOpacity})`);
   assert.ok(geometry.menuTop >= 8, `menu top must stay inside the window margin (got ${geometry.menuTop})`);
@@ -1269,16 +1299,16 @@ test('I3/L2: 移除失败长诊断 + CLI 复制行——确认移除按钮在矮
   await seedAndMount(page, { prefs: defaultPrefs({ textSize: 'xxlarge' }) });
   await domClick(page, '项目操作 演示项目');
   await domClick(page, '移除项目', 'menuitem');
-  await page.getByRole('button', { name: '确认移除', exact: true }).waitFor({ state: 'visible' });
-  await domClick(page, '确认移除');
+  await page.getByRole('button', { name: '移除', exact: true }).waitFor({ state: 'visible' });
+  await domClick(page, '移除');
   await page.getByRole('menuitem', { name: '复制 CLI 删除命令', exact: true }).waitFor({ state: 'visible' });
 
-  const geometry = await menuGeometry(page, '确认移除');
+  const geometry = await menuGeometry(page, '移除');
   assert.ok(geometry, 'confirm-remove button and its anchored menu must exist');
-  assertInlineConfirmationLayout(
-    await settleConfirmationLayout(page, '确认移除', '项目操作 演示项目'),
+  assertFloatingMenuLayout(
+    await settleFloatingMenuLayout(page, '移除', '项目操作 演示项目'),
     '400px矮窗xxlarge·移除失败长诊断后确认移除',
-    { expectedFontSize: '20px' },
+    { expectedFontSize: '17px' },
   );
   assert.equal(geometry.menuOpacity, 1, `G3-RWS-01: confirm-remove menu must stay visible (got opacity=${geometry.menuOpacity})`);
   assert.ok(geometry.menuTop >= 8, `menu top inside window margin (got ${geometry.menuTop})`);
@@ -1288,7 +1318,7 @@ test('I3/L2: 移除失败长诊断 + CLI 复制行——确认移除按钮在矮
   await domClick(page, '复制 CLI 删除命令', 'menuitem');
   await page.waitForFunction(() => window.fixture.copied.some((text) => text.startsWith('paseo project delete')));
   // The confirm button remains clickable for a manual retry.
-  await page.getByRole('button', { name: '确认移除', exact: true }).click();
+  await page.getByRole('button', { name: '移除', exact: true }).click();
   await page.waitForFunction(() => window.fixture.removeCalls.length >= 2);
   assert.deepEqual(errors, []);
   await page.close();
@@ -1734,34 +1764,33 @@ test('R47: R3-01 跨主机同ID会话各自独立渲染/跳转/归档，影响�
   const openArchiveDialog = async (title) => {
     await page.getByRole('button', { name: `会话操作 ${title}`, exact: true }).click();
     await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-    await page.getByText(`归档会话「${title}」？`, { exact: true }).waitFor({ state: 'visible' });
+    await page.getByText(`归档「${title}」？`, { exact: true }).waitFor({ state: 'visible' });
   };
   const cancelDialog = async (title) => {
     await page.getByRole('button', { name: '取消', exact: true }).click();
-    await page.getByText(`归档会话「${title}」？`, { exact: true }).waitFor({ state: 'detached' });
+    await page.getByText(`归档「${title}」？`, { exact: true }).waitFor({ state: 'detached' });
   };
 
   // h1 root id "same": local h1 L→LC (2 archived) + one entire h2 branch
   // Rrem→RC (2 cross-host). h2 unrelated root also named "same" is excluded.
   await openArchiveDialog('甲主机根会话');
-  assert.ok(await page.getByText('将一并归档 2 个子会话，其中 0 个正在运行。', { exact: true }).isVisible());
-  assert.ok(await page.getByText('另有 2 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).isVisible());
+  assert.ok(await page.getByText('连同 2 个子会话', { exact: true }).isVisible(), 'host-qualified cascade still counts only h1 L and LC (2), never h2 same-id rows');
+  assert.equal(/另有|跨主机|将一并归档/.test(await page.evaluate(() => document.querySelector('[data-rn-modal]').innerText)), false, 'cross-host disclosure removed from compact copy');
   await shot(page, 'r47-r5-cross-host-id-root.png');
   await cancelDialog('甲主机根会话');
 
   // h2 unrelated root id "same" owns only uc; it must not absorb h1's rows.
   await openArchiveDialog('乙主机同名根');
-  assert.ok(await page.getByText('将一并归档 1 个子会话，其中 0 个正在运行。', { exact: true }).isVisible());
-  assert.equal(await page.getByText('另有 1 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).count(), 0);
+  assert.ok(await page.getByText('连同 1 个子会话', { exact: true }).isVisible());
   await cancelDialog('乙主机同名根');
 
   // h1 local child id "dup" owns only LC; h2's same-id Rrem/RC branch is not
   // its child. Confirming removes exactly the h1 ref and leaves h2 visible.
   await openArchiveDialog('甲主机本机子会话');
-  assert.ok(await page.getByText('将一并归档 1 个子会话，其中 0 个正在运行。', { exact: true }).isVisible());
-  assert.equal(await page.getByText(/另有 \d+ 个跨主机子会话未计入/).count(), 0, 'no foreign branch belongs to h1 dup');
+  assert.ok(await page.getByText('连同 1 个子会话', { exact: true }).isVisible(), 'h1 dup archives only its one local child LC');
+  assert.equal(/另有|跨主机|将一并归档/.test(await page.evaluate(() => document.querySelector('[data-rn-modal]').innerText)), false, 'no foreign branch belongs to h1 dup');
   await shot(page, 'r47-r5-cross-host-id-dup.png');
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByRole('button', { name: '归档', exact: true }).click();
   await page.waitForFunction(() => window.fixture.agentArchiveCalls.length === 1);
   assert.deepEqual(await page.evaluate(() => window.fixture.agentArchiveCalls[0]), {
     key: h1Dup.ref.key, id: 'dup', hostId: 'h1',
@@ -1772,6 +1801,171 @@ test('R47: R3-01 跨主机同ID会话各自独立渲染/跳转/归档，影响�
   assert.ok((await sessionRow(page, '乙主机跨主机子会话').getAttribute('aria-label')).includes('，运行中，'));
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test('R47: R6紧凑确认框——纯浮层、小号按钮、单行说明与全部确认场景（桌面/300/390）', { timeout: 240000 }, async () => {
+  const now = Date.now();
+  const iso = (secondsAgo) => new Date(now - secondsAgo * 1000).toISOString();
+  for (const width of [1280, 300, 390]) {
+    const suffix = width === 1280 ? 'desktop' : String(width);
+    const viewport = width === 390 ? { width: 390, height: 844 } : width === 300 ? { width: 1280, height: 900 } : { width: 1280, height: 900 };
+    // Workspace menu, normal archive, rename, and project removal on one page.
+    const { page, errors } = await openPage(viewport);
+    if (width !== 1280) await setFrameWidth(page, width);
+    await seedAndMount(page);
+    const before = await listRowPositions(page);
+    assert.ok(before.length >= 5, `${suffix}: list rows are rendered`);
+    await page.getByRole('button', { name: '工作区操作 运行工作区', exact: true }).click();
+    await page.getByRole('menuitem', { name: '归档工作区', exact: true }).waitFor({ state: 'visible' });
+    await settleFrames(page);
+    assert.deepEqual(await listRowPositions(page), before, `${suffix}: opening the first-step floating action menu never moves list rows`);
+    await shot(page, `r47-r6-menu-${suffix}.png`);
+    await page.getByRole('menuitem', { name: '归档工作区', exact: true }).click();
+    let copy = await readConfirmationCopy(page, '归档');
+    assertCompactConfirmationCopy(copy, {
+      title: '归档「运行工作区」？', description: '将中断 1 个活跃代理', confirm: '归档', width: 232,
+      context: `${suffix}·归档工作区`,
+    });
+    const wsGeometry = await settleFloatingMenuLayout(page, '归档', '工作区操作 运行工作区');
+    assertFloatingMenuLayout(wsGeometry, `${suffix}·归档工作区`, { expectedWidth: 232 });
+    assert.deepEqual(await listRowPositions(page), before, `${suffix}: archive confirmation floats without inserting any spacer`);
+    await shot(page, `r47-r6-workspace-archive-${suffix}.png`);
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '取消', exact: true }).waitFor({ state: 'detached' });
+    await settleFrames(page);
+    assert.deepEqual(await listRowPositions(page), before, `${suffix}: closing restores the exact list row positions`);
+
+    await page.getByRole('button', { name: '工作区操作 运行工作区', exact: true }).click();
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+    copy = await readConfirmationCopy(page, '保存');
+    assertCompactConfirmationCopy(copy, { title: '重命名工作区', confirm: '保存', width: 244, context: `${suffix}·重命名工作区` });
+    assertFloatingMenuLayout(await settleFloatingMenuLayout(page, '保存', '工作区操作 运行工作区'), `${suffix}·重命名工作区`, { expectedWidth: 244 });
+    assert.deepEqual(await listRowPositions(page), before, `${suffix}: rename panel floats without moving rows`);
+    await shot(page, `r47-r6-workspace-rename-${suffix}.png`);
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '取消', exact: true }).waitFor({ state: 'detached' });
+    await settleFrames(page);
+    assert.deepEqual(await listRowPositions(page), before);
+
+    await page.getByRole('button', { name: '项目操作 演示项目', exact: true }).click();
+    await page.getByRole('menuitem', { name: '移除项目', exact: true }).click();
+    copy = await readConfirmationCopy(page, '移除');
+    assertCompactConfirmationCopy(copy, {
+      title: '移除「演示项目」？', description: '归档 2 个工作区并中断 1 个代理', confirm: '移除', width: 244,
+      context: `${suffix}·移除项目`,
+    });
+    assertFloatingMenuLayout(await settleFloatingMenuLayout(page, '移除', '项目操作 演示项目'), `${suffix}·移除项目`, { expectedWidth: 244 });
+    assert.deepEqual(await listRowPositions(page), before, `${suffix}: project removal floats above unchanged list rows`);
+    await shot(page, `r47-r6-project-remove-${suffix}.png`);
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '取消', exact: true }).waitFor({ state: 'detached' });
+    await settleFrames(page);
+    assert.deepEqual(await listRowPositions(page), before);
+    assert.deepEqual(errors, []);
+    await page.close();
+
+    // Host returns a true loss warning: it must stay fully readable on the
+    // force step; only the static boilerplate is gone.
+    const forced = await openPage(viewport);
+    if (width !== 1280) await setFrameWidth(forced.page, width);
+    const lossWarning = '仍有未提交改动，强制归档会丢失这些更改。';
+    await forced.page.evaluate((message) => window.fixture.setArchiveWarnings([{ code: 'workspace.dirty', message }]), lossWarning);
+    await seedAndMount(forced.page);
+    const forcedBefore = await listRowPositions(forced.page);
+    await openArchivePanel(forced.page, '运行工作区');
+    await forced.page.getByRole('button', { name: '归档', exact: true }).click();
+    copy = await readConfirmationCopy(forced.page, '强制归档');
+    assert.deepEqual(copy.buttons.map((entry) => entry.label), ['取消', '强制归档'], `${suffix}: force uses short buttons`);
+    assert.equal(copy.body[0].text, '归档「运行工作区」？');
+    assert.equal(copy.body[1].text, '主机阻止了本次归档：');
+    assert.ok(copy.body.some((entry) => entry.text.includes(lossWarning)), `${suffix}: host loss warning remains fully visible, not swallowed`);
+    assert.equal(copy.body.some((entry) => entry.text.includes('跳过这些检查')), false, `${suffix}: verbose force boilerplate removed`);
+    assert.equal(copy.body.some((entry) => entry.text.includes('归档后从侧边栏隐藏')), false);
+    assertFloatingMenuLayout(await settleFloatingMenuLayout(forced.page, '强制归档', '工作区操作 运行工作区'), `${suffix}·强制归档`, { expectedWidth: 232 });
+    assert.deepEqual(await listRowPositions(forced.page), forcedBefore, `${suffix}: host warnings update floating content without shifting any row`);
+    await shot(forced.page, `r47-r6-workspace-force-${suffix}.png`);
+    await forced.page.getByRole('button', { name: '取消', exact: true }).click();
+    await forced.page.getByRole('button', { name: '取消', exact: true }).waitFor({ state: 'detached' });
+    await settleFrames(forced.page);
+    assert.deepEqual(await listRowPositions(forced.page), forcedBefore);
+    assert.deepEqual(forced.errors, []);
+    await forced.page.close();
+
+    // Four decisive session templates + no-explanation quiet case + long title.
+    const sessionPage = await openPage(viewport);
+    if (width !== 1280) await setFrameWidth(sessionPage.page, width);
+    const p = makeProject('p-copy', '文案项目');
+    const ws = makeWorkspace(p, 'w-copy', 'done', { title: '归档文案工作区', lastPromptAt: iso(1) });
+    const agents = [];
+    const addRoot = (id, title, status, seconds) => {
+      const row = makeAgent(ws, id, { title, status, lastActivityAt: iso(seconds) });
+      agents.push(row);
+      return row;
+    };
+    const addChildren = (parent, count, runningCount, prefix) => {
+      for (let i = 0; i < count; i += 1) {
+        agents.push(makeAgent(ws, `${prefix}-${i + 1}`, {
+          title: `${prefix}子会话 ${i + 1}`, status: i < runningCount ? 'running' : 'idle',
+          parentAgent: parent.ref, lastActivityAt: iso(20 + i),
+        }));
+      }
+    };
+    addChildren(addRoot('copy-parent-running', '父会话三名运行', 'idle', 10), 4, 3, 'copy-r');
+    addChildren(addRoot('copy-parent-idle', '父会话均未运行', 'idle', 11), 4, 0, 'copy-i');
+    addRoot('copy-self-running', '独自运行', 'running', 12);
+    addChildren(addRoot('copy-self-and-children', '自身与子会话运行', 'running', 13), 4, 3, 'copy-s');
+    addRoot('copy-quiet', '安静归档', 'idle', 14);
+    const longTitle = '这是一个非常非常长的会话名称用于验证归档确认标题只显示一行并在末尾截断而不会撑高面板或挤出底部按钮';
+    addRoot('copy-long-title', longTitle, 'idle', 15);
+    await seedAndMount(sessionPage.page, {
+      data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p], workspaces: [ws], agents },
+    });
+    await sessionPage.page.getByRole('button', { name: '展开会话 归档文案工作区', exact: true }).click();
+    await sessionRow(sessionPage.page, '安静归档').waitFor({ state: 'visible' });
+    if (await sessionPage.page.getByRole('button', { name: '显示更多', exact: true }).count()) {
+      await sessionPage.page.getByRole('button', { name: '显示更多', exact: true }).click();
+    }
+    await sessionRow(sessionPage.page, longTitle).waitFor({ state: 'visible' });
+    const beforeSessions = await listRowPositions(sessionPage.page);
+    const cases = [
+      { title: '父会话三名运行', desc: '连同 4 个子会话，3 个运行中将中断', shot: 'session-children-running' },
+      { title: '父会话均未运行', desc: '连同 4 个子会话', shot: 'session-children-idle' },
+      { title: '独自运行', desc: '正在运行，将中断', shot: 'session-self-running' },
+      { title: '自身与子会话运行', desc: '连同 4 个子会话，共 4 个运行中将中断', shot: 'session-self-and-children' },
+      { title: '安静归档', desc: null, shot: 'session-quiet' },
+      { title: longTitle, desc: null, shot: 'session-long-title' },
+    ];
+    for (const entry of cases) {
+      await sessionPage.page.getByRole('button', { name: `会话操作 ${entry.title}`, exact: true }).click();
+      await sessionPage.page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
+      copy = await readConfirmationCopy(sessionPage.page, '归档');
+      assertCompactConfirmationCopy(copy, {
+        title: `归档「${entry.title}」？`, description: entry.desc, confirm: '归档', width: 244,
+        context: `${suffix}·${entry.shot}`,
+      });
+      if (entry.title === longTitle) {
+        assert.equal(copy.body[0].textOverflow, 'ellipsis', `${suffix}: truncation uses an ellipsis`);
+        assert.ok(copy.body[0].width <= 244 && entry.title.length > 40, `${suffix}: an overlong session name stays within the one-line title box`);
+      }
+      if (entry.desc && entry.desc.includes('运行')) assert.equal(copy.body[1].fontWeight, '400', `${suffix}: consequence text stays regular-weight one-liner`);
+      assertFloatingMenuLayout(
+        await settleFloatingMenuLayout(sessionPage.page, '归档', `会话操作 ${entry.title}`),
+        `${suffix}·${entry.shot}`, { expectedWidth: 244 },
+      );
+      assert.deepEqual(await listRowPositions(sessionPage.page), beforeSessions, `${suffix}·${entry.shot}: opening overlays without moving rows`);
+      await shot(sessionPage.page, `r47-r6-${entry.shot}-${suffix}.png`);
+      const rendered = await sessionPage.page.evaluate(() => document.querySelector('[data-rn-modal]').innerText);
+      for (const removed of ['归档后将从侧边栏隐藏', '跨主机子会话未计入', '会保留并脱离', '将一并归档', '另有', '的子会话会保留']) {
+        assert.equal(rendered.includes(removed), false, `${suffix}: removed verbose phrase ${removed} must not be rendered`);
+      }
+      await sessionPage.page.getByRole('button', { name: '取消', exact: true }).click();
+      await sessionPage.page.getByRole('button', { name: '取消', exact: true }).waitFor({ state: 'detached' });
+      await settleFrames(sessionPage.page);
+      assert.deepEqual(await listRowPositions(sessionPage.page), beforeSessions, `${suffix}·${entry.shot}: closing overlays without moving rows`);
+    }
+    assert.deepEqual(sessionPage.errors, []);
+    await sessionPage.page.close();
+  }
 });
 
 test('R47: 设置页显示后台会话开关默认关闭并持久化，开启后展示后台会话', { timeout: 90000 }, async () => {
@@ -1833,14 +2027,14 @@ test('R47: 归档失败保留菜单且不自动重发，结果未知时只发一
   });
   await page.getByRole('button', { name: '会话操作 待归档会话', exact: true }).click();
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByRole('button', { name: '归档', exact: true }).click();
   await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'error' && toast.message.includes('archive rejected by host policy')));
   const knownToast = await page.evaluate(() => window.fixture.toasts.find((toast) => toast.kind === 'error').message);
   assert.ok(knownToast.startsWith('操作失败：'), `known failure gains the funnel prefix: ${knownToast}`);
   await page.waitForTimeout(350);
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 1, 'a rejected archive is never retried automatically');
-  assert.ok(await page.getByText('归档会话「待归档会话」？', { exact: true }).isVisible(), 'the confirmation panel remains open after a known failure');
-  assert.ok(await page.getByRole('button', { name: '确认归档', exact: true }).isEnabled(), 'manual retry stays possible for a definite failure');
+  assert.ok(await page.getByText('归档「待归档会话」？', { exact: true }).isVisible(), 'the confirmation panel remains open after a known failure');
+  assert.ok(await page.getByRole('button', { name: '归档', exact: true }).isEnabled(), 'manual retry stays possible for a definite failure');
   assert.ok(await sessionRow(page, '待归档会话').isVisible());
   await page.getByRole('button', { name: '取消', exact: true }).click();
 
@@ -1853,8 +2047,8 @@ test('R47: 归档失败保留菜单且不自动重发，结果未知时只发一
   });
   await page.getByRole('button', { name: '会话操作 待归档会话', exact: true }).click();
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
-  await page.getByText('归档中...', { exact: true }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: '归档', exact: true }).click();
+  await page.getByText('归档中…', { exact: true }).waitFor({ state: 'visible' });
   const unknown = '归档结果未知，未自动重发，请刷新核对会话状态。';
   await page.waitForFunction((message) => window.fixture.toasts.some((toast) => toast.kind === 'error' && toast.message === message), unknown);
   await page.getByText(unknown, { exact: true }).first().waitFor({ state: 'visible' });
@@ -1900,10 +2094,10 @@ test('R47: 主机离线列出缓存会话，跳转/归档失败可读不白屏',
   });
   await page.getByRole('button', { name: '会话操作 离线缓存会话', exact: true }).click();
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByRole('button', { name: '归档', exact: true }).click();
   await page.waitForFunction(() => window.fixture.toasts.some((toast) => toast.kind === 'error' && toast.message.includes('操作失败：Paseo host is disconnected: h2')));
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 1);
-  assert.ok(await page.getByText('归档会话「离线缓存会话」？', { exact: true }).isVisible(), 'offline archive failure keeps the menu usable');
+  assert.ok(await page.getByText('归档「离线缓存会话」？', { exact: true }).isVisible(), 'offline archive failure keeps the menu usable');
   await page.getByRole('button', { name: '取消', exact: true }).click();
   await shot(page, 'r47-offline-host.png');
 
@@ -2048,7 +2242,7 @@ test('R47: 会话增删不改变展开状态，重新挂载后从偏好恢复展
   // Delete one session through the real archive flow.
   await page.getByRole('button', { name: '会话操作 将被归档的会话', exact: true }).click();
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
-  await page.getByRole('button', { name: '确认归档', exact: true }).click();
+  await page.getByRole('button', { name: '归档', exact: true }).click();
   await sessionRow(page, '将被归档的会话').waitFor({ state: 'detached' });
   assert.ok(await sessionRow(page, '会保留的会话').isVisible(), 'remaining session stays visible after a sibling is deleted');
   assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [expandedKey]);
