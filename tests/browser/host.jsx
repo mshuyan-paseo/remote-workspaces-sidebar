@@ -275,6 +275,41 @@ export const flat = (style) => Array.isArray(style)
   : typeof style === 'function' ? flat(style({ pressed: false, hovered: false }))
   : typeof style === 'object' && style !== null ? style : {};
 
+/**
+ * Translate the React Native style shorthands used by the real plugin into
+ * the CSS properties react-native-web emits. React DOM ignores unknown keys
+ * such as paddingHorizontal/paddingVertical, and CSS border-width computes to
+ * 0 unless a border-style exists (RN/RN-web default to solid). Without this
+ * translation buttons lose their entire padding and border and report a
+ * smaller box than the actual host, which made confirm-footer screenshots lie.
+ */
+export const rnStyle = (style) => {
+  const source = flat(style);
+  const css = {};
+  const assignPair = (prefix, suffixA, suffixB, value) => {
+    css[`${prefix}${suffixA}`] = value;
+    css[`${prefix}${suffixB}`] = value;
+  };
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (key === 'paddingHorizontal') assignPair('padding', 'Left', 'Right', value);
+    else if (key === 'paddingVertical') assignPair('padding', 'Top', 'Bottom', value);
+    else if (key === 'marginHorizontal') assignPair('margin', 'Left', 'Right', value);
+    else if (key === 'marginVertical') assignPair('margin', 'Top', 'Bottom', value);
+    else css[key] = value;
+  }
+  // Only the all-sides shorthand justifies borderStyle:"solid". Setting it
+  // for a single side would give CSS's initial `medium` width to the other
+  // three sides and paint black outlines that the real RN style never had.
+  if (css.borderStyle === undefined && Number(css.borderWidth) > 0) css.borderStyle = 'solid';
+  for (const side of ['Top', 'Right', 'Bottom', 'Left']) {
+    const widthKey = `border${side}Width`;
+    const styleKey = `border${side}Style`;
+    if (css[styleKey] === undefined && Number(css[widthKey]) > 0) css[styleKey] = 'solid';
+  }
+  return css;
+};
+
 const layoutEntries = new WeakMap();
 const sharedResizeObserver = typeof ResizeObserver === 'function'
   ? new ResizeObserver((entries) => {
@@ -326,14 +361,14 @@ export const View = forwardRef(function View({ children, style, testID, onLayout
   useOnLayout(nodeRef, onLayout);
   return (
     <div ref={nodeRef} data-testid={testID} role={accessibilityRole} aria-label={accessibilityLabel}
-      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, pointerEvents: pointerEvents === 'box-none' ? 'none' : (pointerEvents ?? 'auto'), ...flat(style) }}>
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, pointerEvents: pointerEvents === 'box-none' ? 'none' : (pointerEvents ?? 'auto'), ...rnStyle(style) }}>
       {children}
     </div>
   );
 });
 
 export function Text({ children, style, numberOfLines, accessibilityRole, accessibilityLabel }) {
-  const resolved = flat(style);
+  const resolved = rnStyle(style);
   // RN lineHeight is an absolute px value; React DOM treats a numeric
   // line-height as a unitless multiplier — convert to keep pixel fidelity.
   if (typeof resolved.lineHeight === 'number') resolved.lineHeight = `${resolved.lineHeight}px`;
@@ -353,7 +388,7 @@ export function Pressable({ children, style, onPress, onLongPress, disabled, acc
       onClick={isDisabled ? undefined : (event) => onPress?.(event)}
       onContextMenu={onLongPress ? (event) => { event.preventDefault(); if (!isDisabled) onLongPress(event); } : undefined}
       onPointerDown={() => setPressed(true)} onPointerUp={() => setPressed(false)} onPointerLeave={() => setPressed(false)}
-      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, pointerEvents: 'auto', cursor: isDisabled ? 'default' : 'pointer', ...flat(resolved) }}>
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, pointerEvents: 'auto', cursor: isDisabled ? 'default' : 'pointer', ...rnStyle(resolved) }}>
       {children}
     </div>
   );
@@ -368,8 +403,8 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
   useOnLayout(nodeRef, onLayout);
   return (
     <div ref={nodeRef} data-scrollview="true" data-testid={testID}
-      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', pointerEvents: 'auto', ...flat(style) }}>
-      <div data-scrollview-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...flat(contentContainerStyle) }}>
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', pointerEvents: 'auto', ...rnStyle(style) }}>
+      <div data-scrollview-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>
         {children}
       </div>
     </div>
@@ -379,7 +414,7 @@ export const ScrollView = forwardRef(function ScrollView({ children, style, cont
 export function TextInput({ value, defaultValue, onChangeText, placeholder, accessibilityLabel, editable, style }) {
   return (
     <input aria-label={accessibilityLabel} placeholder={placeholder} disabled={editable === false}
-      style={{ boxSizing: 'border-box', ...flat(style) }}
+      style={{ boxSizing: 'border-box', ...rnStyle(style) }}
       {...(value !== undefined ? { value } : { defaultValue })}
       onChange={(event) => onChangeText?.(event.target.value)} />
   );

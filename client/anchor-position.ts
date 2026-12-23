@@ -21,6 +21,9 @@ export interface PopoverPositionResult {
   placement: "below" | "above";
 }
 
+/** Distance between the trigger rectangle and the anchored surface. */
+export const ANCHOR_POPOVER_GAP = 4;
+
 function clamp(value: number, min: number, max: number): number {
   if (max <= min) return min;
   return Math.min(max, Math.max(min, value));
@@ -38,7 +41,7 @@ export function computePopoverPosition({
   windowWidth,
   windowHeight,
   margin = 8,
-  gap = 4,
+  gap = ANCHOR_POPOVER_GAP,
 }: PopoverPositionInput): PopoverPositionResult {
   const maxLeft = Math.max(margin, windowWidth - menuWidth - margin);
   const preferredLeft = anchor.x + anchor.width - menuWidth;

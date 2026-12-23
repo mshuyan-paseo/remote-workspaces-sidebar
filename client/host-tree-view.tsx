@@ -24,7 +24,7 @@ import {
   useWorkspaces,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { formatUiError } from "../shared/ui-error.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
@@ -63,6 +63,7 @@ import {
   sessionStatusLabel,
 } from "./session-model.ts";
 import {
+  ANCHOR_POPOVER_GAP,
   type AnchorRect,
   AnchorCompactButton,
   AnchorMenu,
@@ -136,6 +137,24 @@ type MenuAction =
       anchor: AnchorRect;
       errorMessage?: string;
     };
+
+/**
+ * Space reserved in normal document flow immediately below the row that owns
+ * the active anchored menu. The measured menu stays in its viewport-bounded
+ * portal; this placeholder moves following rows below its real bottom edge so
+ * a confirmation never paints over the next row's fragments.
+ */
+interface MenuRowReservation {
+  readonly target: MenuAction["target"];
+  readonly rowKey: string;
+  readonly height: number;
+}
+
+const MenuReservationContext = createContext<MenuRowReservation | null>(null);
+
+function MenuFlowSpacer({ height }: { height: number }) {
+  return <View testID="inline-menu-flow-reservation" style={{ height, width: "100%", flexShrink: 0 }} />;
+}
 
 function measureTriggerAnchor(
   triggerView: View | null,
@@ -618,6 +637,7 @@ function SessionTreeNodes({
   // Flatten pre-order with an explicit stack. Node.depth is already capped at
   // two visual levels, and an arbitrarily deep logical chain stays a flat list
   // of row elements instead of recursing through SessionTreeNodes.
+  const menuReservation = useContext(MenuReservationContext);
   const flattened: SessionNode[] = [];
   const pending: SessionNode[] = [];
   for (let index = nodes.length - 1; index >= 0; index -= 1) pending.push(nodes[index]!);
@@ -628,20 +648,27 @@ function SessionTreeNodes({
   }
   return (
     <>
-      {flattened.map((node) => (
-        <View key={node.row.ref.key}>
-          <SessionRow
-            session={node.row}
-            depth={node.depth}
-            theme={theme}
-            compact={compact}
-            onOpenSession={onOpenSession}
-            hostLabels={hostLabels}
-            nowMs={nowMs}
-            onOpenMenu={onOpenMenu}
-          />
-        </View>
-      ))}
+      {flattened.map((node) => {
+        const reservedMenuHeight =
+          menuReservation?.target === "session" && menuReservation.rowKey === node.row.ref.key
+            ? menuReservation.height
+            : 0;
+        return (
+          <View key={node.row.ref.key}>
+            <SessionRow
+              session={node.row}
+              depth={node.depth}
+              theme={theme}
+              compact={compact}
+              onOpenSession={onOpenSession}
+              hostLabels={hostLabels}
+              nowMs={nowMs}
+              onOpenMenu={onOpenMenu}
+            />
+            {reservedMenuHeight > 0 && <MenuFlowSpacer height={reservedMenuHeight} />}
+          </View>
+        );
+      })}
     </>
   );
 }
@@ -757,6 +784,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
 }) {
   const fs = useScaleSize();
   const menuTriggerRef = useRef<View>(null);
+  const menuReservation = useContext(MenuReservationContext);
   const workspace = useWorkspace(reference, selectWorkspaceRow, shallowEqualSelection);
   if (!workspace) return null;
 
@@ -804,6 +832,10 @@ const WorkspaceRow = memo(function WorkspaceRow({
   const sessionsOpen = hasVisibleSessions
     && (autoExpandSessions ? !temporarilyCollapsedBySearch : savedSessionsExpanded);
   const metaParts = [summaryText, contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
+  const reservedMenuHeight =
+    menuReservation?.target === "workspace" && menuReservation.rowKey === reference.key
+      ? menuReservation.height
+      : 0;
 
   return (
     <>
@@ -946,6 +978,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
         </Pressable>
       </View>
     </View>
+    {reservedMenuHeight > 0 && <MenuFlowSpacer height={reservedMenuHeight} />}
     {sessionsOpen && activeSessionTree && activeSessionTree.roots.length > 0 && (
       <SessionList
         tree={activeSessionTree}
@@ -1054,6 +1087,11 @@ function ProjectSectionFrame({
 }) {
   const fs = useScaleSize();
   const expanded = searching || !collapsed;
+  const menuReservation = useContext(MenuReservationContext);
+  const reservedMenuHeight =
+    menuReservation?.target === "project" && menuReservation.rowKey === section.projectRef.key
+      ? menuReservation.height
+      : 0;
 
   return (
     <View style={{ marginBottom: 2 }}>
@@ -1109,6 +1147,7 @@ function ProjectSectionFrame({
         {headerActions}
       </View>
 
+      {reservedMenuHeight > 0 && <MenuFlowSpacer height={reservedMenuHeight} />}
       {expanded && section.workspaceRefs.length > 0 && (
         <View
           style={{
@@ -1520,6 +1559,7 @@ function AnchoredActionMenu({
   navigation,
   onChangeAction,
   onClose,
+  onMeasuredHeight,
 }: {
   action: MenuAction;
   allSessions: readonly SessionRowSnapshot[];
@@ -1527,6 +1567,7 @@ function AnchoredActionMenu({
   navigation: PluginSidebarViewProps["navigation"];
   onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
+  onMeasuredHeight: (height: number | null) => void;
 }) {
   if (action.target === "session") {
     return (
@@ -1537,6 +1578,7 @@ function AnchoredActionMenu({
         navigation={navigation}
         onChangeAction={onChangeAction}
         onClose={onClose}
+        onMeasuredHeight={onMeasuredHeight}
       />
     );
   }
@@ -1547,6 +1589,7 @@ function AnchoredActionMenu({
         theme={theme}
         onChangeAction={onChangeAction}
         onClose={onClose}
+        onMeasuredHeight={onMeasuredHeight}
       />
     );
   }
@@ -1556,6 +1599,7 @@ function AnchoredActionMenu({
       theme={theme}
       onChangeAction={onChangeAction}
       onClose={onClose}
+      onMeasuredHeight={onMeasuredHeight}
     />
   );
 }
@@ -1565,11 +1609,13 @@ function WorkspacePopoverMenu({
   theme,
   onChangeAction,
   onClose,
+  onMeasuredHeight,
 }: {
   action: Extract<MenuAction, { target: "workspace" }>;
   theme: PluginSidebarViewProps["theme"];
   onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
+  onMeasuredHeight: (height: number | null) => void;
 }) {
   const fs = useScaleSize();
   const paseo = usePaseo();
@@ -1673,6 +1719,7 @@ function WorkspacePopoverMenu({
   const renameFooter = (
     <View style={footerRowStyle}>
       <AnchorCompactButton
+        theme={theme}
         label="取消"
         borderColor={theme.colors.border}
         backgroundColor="transparent"
@@ -1681,6 +1728,7 @@ function WorkspacePopoverMenu({
         onPress={onClose}
       />
       <AnchorCompactButton
+        theme={theme}
         label={busy ? "保存中..." : "保存"}
         borderColor={theme.colors.accent}
         backgroundColor={theme.colors.accent}
@@ -1699,6 +1747,7 @@ function WorkspacePopoverMenu({
   const archiveFooter = (
     <View style={footerRowStyle}>
       <AnchorCompactButton
+        theme={theme}
         label="取消"
         borderColor={theme.colors.border}
         backgroundColor="transparent"
@@ -1707,6 +1756,7 @@ function WorkspacePopoverMenu({
         onPress={onClose}
       />
       <AnchorCompactButton
+        theme={theme}
         label={busy ? "归档中..." : archiveWarnings ? "强制归档" : "确认归档"}
         borderColor={theme.colors.statusDanger}
         backgroundColor={theme.colors.statusDanger}
@@ -1725,6 +1775,7 @@ function WorkspacePopoverMenu({
       busy={busy}
       theme={theme}
       onClose={onClose}
+      onMeasuredHeight={onMeasuredHeight}
       footer={action.kind === "rename" ? renameFooter : action.kind === "archive" ? archiveFooter : undefined}
     >
       {action.kind === "menu" && (
@@ -1891,6 +1942,7 @@ function SessionPopoverMenu({
   navigation,
   onChangeAction,
   onClose,
+  onMeasuredHeight,
 }: {
   action: Extract<MenuAction, { target: "session" }>;
   allSessions: readonly SessionRowSnapshot[];
@@ -1898,6 +1950,7 @@ function SessionPopoverMenu({
   navigation: PluginSidebarViewProps["navigation"];
   onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
+  onMeasuredHeight: (height: number | null) => void;
 }) {
   const fs = useScaleSize();
   const paseo = usePaseo();
@@ -1995,6 +2048,7 @@ function SessionPopoverMenu({
   const archiveFooter = (
     <View style={footerRowStyle}>
       <AnchorCompactButton
+        theme={theme}
         label="取消"
         borderColor={theme.colors.border}
         backgroundColor="transparent"
@@ -2003,6 +2057,7 @@ function SessionPopoverMenu({
         onPress={onClose}
       />
       <AnchorCompactButton
+        theme={theme}
         label={confirmLabel}
         borderColor={theme.colors.statusDanger}
         backgroundColor={theme.colors.statusDanger}
@@ -2021,6 +2076,7 @@ function SessionPopoverMenu({
       busy={busy}
       theme={theme}
       onClose={onClose}
+      onMeasuredHeight={onMeasuredHeight}
       footer={action.kind === "archive" ? archiveFooter : undefined}
     >
       {action.kind === "menu" && (
@@ -2106,11 +2162,13 @@ function ProjectPopoverMenu({
   theme,
   onChangeAction,
   onClose,
+  onMeasuredHeight,
 }: {
   action: Extract<MenuAction, { target: "project" }>;
   theme: PluginSidebarViewProps["theme"];
   onChangeAction: (next: MenuAction) => void;
   onClose: () => void;
+  onMeasuredHeight: (height: number | null) => void;
 }) {
   const fs = useScaleSize();
   const toast = useToast();
@@ -2196,6 +2254,7 @@ function ProjectPopoverMenu({
       }}
     >
       <AnchorCompactButton
+        theme={theme}
         label="取消"
         borderColor={theme.colors.border}
         backgroundColor="transparent"
@@ -2204,6 +2263,7 @@ function ProjectPopoverMenu({
         onPress={onClose}
       />
       <AnchorCompactButton
+        theme={theme}
         label={busy ? (retrying ? "重连中..." : "移除中...") : "确认移除"}
         borderColor={theme.colors.statusDanger}
         backgroundColor={theme.colors.statusDanger}
@@ -2301,6 +2361,7 @@ function ProjectPopoverMenu({
       busy={busy}
       theme={theme}
       onClose={onClose}
+      onMeasuredHeight={onMeasuredHeight}
       footer={action.kind === "remove" ? removeFooter : undefined}
     >
       {action.kind === "menu" && (
@@ -2394,6 +2455,9 @@ export function HostTreeSidebarView({
     readonly searchKey: string;
     readonly collapsed: ReadonlySet<string>;
   } | null>(null);
+  // Actual measured height reported by AnchoredMenu's ResizeObserver. Used
+  // only to reserve document flow under the owning row while a menu is open.
+  const [menuMeasuredHeight, setMenuMeasuredHeight] = useState<number | null>(null);
   const [menuAction, setMenuAction] = useState<MenuAction | null>(null);
   // One shared minute clock keeps relative times fresh without a timer per row.
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -2722,9 +2786,19 @@ export function HostTreeSidebarView({
     : allHostIds.length > 0 && allHostIds.every((id) => collapsedHostSet.has(id));
   const hasMainSections = isStatusView ? statusSections.length > 0 : tree.length > 0;
   const isEmpty = !hasMainSections && pinnedRefs.length === 0;
+  const activeMenuReservation = useMemo<MenuRowReservation | null>(() => {
+    if (!menuAction || menuMeasuredHeight === null) return null;
+    return {
+      target: menuAction.target,
+      rowKey: menuAction.ref.key,
+      // Measured panel plus the same trigger→panel gap the popover uses.
+      height: menuMeasuredHeight + ANCHOR_POPOVER_GAP,
+    };
+  }, [menuAction, menuMeasuredHeight]);
 
   return (
     <TextScaleContext.Provider value={textScale}>
+    <MenuReservationContext.Provider value={activeMenuReservation}>
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View
         style={{
@@ -2998,9 +3072,11 @@ export function HostTreeSidebarView({
           navigation={navigation}
           onChangeAction={setMenuAction}
           onClose={() => setMenuAction(null)}
+          onMeasuredHeight={setMenuMeasuredHeight}
         />
       )}
     </View>
+    </MenuReservationContext.Provider>
     </TextScaleContext.Provider>
   );
 }

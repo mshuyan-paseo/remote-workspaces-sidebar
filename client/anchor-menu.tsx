@@ -1,11 +1,11 @@
 import type { PluginSidebarViewProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useState } from "react";
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
 import { useScaleSize } from "./text-scale.ts";
 
-export { type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
+export { ANCHOR_POPOVER_GAP, type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
 
 /** Viewport margin kept in sync with computePopoverPosition's default. */
 const VIEWPORT_MARGIN = 8;
@@ -19,6 +19,7 @@ export function AnchorMenu({
   onClose,
   children,
   footer,
+  onMeasuredHeight,
 }: {
   anchor: AnchorRect;
   width: number;
@@ -34,6 +35,12 @@ export function AnchorMenu({
    * 82-A). The scrollable children above carry the variable-length content.
    */
   footer?: ReactNode;
+  /**
+   * Reports the measured, already viewport-bounded panel height so an owning
+   * inline row can reserve the same real layout space below itself. Never a
+   * hard-coded menu height: 0/null until ResizeObserver reports.
+   */
+  onMeasuredHeight?: (height: number | null) => void;
 }) {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   // G3-RWS-01: keep the menu hidden ONLY until the very first ResizeObserver
@@ -79,6 +86,7 @@ export function AnchorMenu({
             const nextHeight = Math.ceil(event.nativeEvent.layout.height);
             if (nextHeight > 0) {
               setMeasuredHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+              onMeasuredHeight?.(nextHeight);
             }
           }}
           style={{
@@ -184,6 +192,7 @@ export function AnchorCompactButton({
   borderColor,
   backgroundColor,
   textColor,
+  theme,
   disabled = false,
   onPress,
 }: {
@@ -191,10 +200,23 @@ export function AnchorCompactButton({
   borderColor: string;
   backgroundColor: string;
   textColor: string;
+  theme: PluginSidebarViewProps["theme"];
   disabled?: boolean;
   onPress: () => void;
 }) {
+  // Paseo 0.22.3 renderer module 1551 (Button) + module 783
+  // (createControlGeometry): default md uses control minHeight 32 on a fine
+  // pointer (44 for coarse/touch), horizontal padding spacing[4]=16
+  // (spacing[6]=24 for touch), a 1px border, centred row content, base label
+  // 14px/500. Heights are minimums, never fixed: labels may wrap and grow.
+  const media = (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
+  const coarsePointer = Platform.OS !== "web" || Boolean(media?.call(globalThis, "(pointer: coarse)").matches);
+  const minHeight = coarsePointer ? 44 : 32;
+  const paddingHorizontal = coarsePointer ? 24 : 16;
   const fs = useScaleSize();
+  // Host Button md base label is 14 at default appearance; larger plugin text
+  // preferences may enlarge it, never shrink below the host's readable base.
+  const fontSize = Math.max(theme.fontSize?.base ?? 14, fs(13));
   return (
     <Pressable
       accessibilityRole="button"
@@ -202,16 +224,21 @@ export function AnchorCompactButton({
       disabled={disabled}
       onPress={onPress}
       style={{
-        paddingHorizontal: 10,
-        paddingVertical: 5,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 8,
+        minHeight,
+        paddingHorizontal,
         borderRadius: 6,
         borderWidth: 1,
+        borderStyle: "solid",
         borderColor,
         backgroundColor,
         opacity: disabled ? 0.5 : 1,
       }}
     >
-      <Text style={{ fontSize: fs(12), lineHeight: fs(16), fontWeight: "600", color: textColor }}>
+      <Text style={{ flexShrink: 1, fontSize, fontWeight: "500", textAlign: "center", color: textColor }}>
         {label}
       </Text>
     </Pressable>
