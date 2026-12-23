@@ -759,7 +759,7 @@ test("ui-structure: a host without archive warnings archives on the first confir
   await unmountStructure(renderer);
 });
 
-test("ui-structure: REQ-07 official non-done rows only — running listed with spinner, closed/idle done rows omitted, totals and hidden-idle notice kept", async () => {
+test("ui-structure: REQ-07 official non-done rows only — running listed with spinner, closed/idle done rows omitted, totals and clickable hidden-idle toggle kept", async () => {
   resetHarness();
   const project = makeProject("p1", "演示项目");
   const workspace = makeWorkspace(project, "运行工作区", "running");
@@ -804,7 +804,7 @@ test("ui-structure: REQ-07 official non-done rows only — running listed with s
   assert.equal(
     renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 运行工作区，运行中，1 个活跃，共 3 个会话，另有 2 个空闲未列出").length,
     1,
-    "R160 addendum 2/4: visible official running counts as active, closed and idle are official done hidden from the list but kept in total with the idle notice; hidden background helper excluded",
+    "R160 addendum 2/4: visible official running counts as active, closed and idle are official done hidden from the default list but kept in total with the clickable idle toggle; hidden background helper excluded",
   );
   assert.ok(!textNodes(renderer, "后台会话").length, "background sessions are hidden by default");
   assert.equal(

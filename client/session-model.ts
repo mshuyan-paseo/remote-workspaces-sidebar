@@ -725,6 +725,12 @@ export interface WorkspaceSessionsView {
   readonly titleHit: boolean;
   /** R160 addendum 2: normal expanded list — visible non-idle rows only. */
   readonly listedTree: SessionTree;
+  /**
+   * Explicit user-expanded idle view: every visible row (official non-done
+   * plus done), preserving real parent/child structure and the normal sort.
+   * Never selected by default; only when the user clicks the idle toggle.
+   */
+  readonly withIdleTree: SessionTree;
   /** Title-only search result: exactly the title matches, including matched idle rows (search exception). */
   readonly matchedTree: SessionTree;
   /** Workspace-own search result: every visible non-idle row plus idle rows whose title matches. */
@@ -802,6 +808,9 @@ export function buildSessionIndex(
       ? buildSessionTree(visibleRows.filter((row) => sessionIsListed(row) || sessionMatchesTitle(row, terms)))
       : listedTree;
     const summaryAll = summarizeSessions(visibleRows);
+    // R-ShowAllIdle: additive full tree for explicit "查看全部". With no done
+    // rows it is byte-for-byte the same tree; default listedTree stays untouched.
+    const withIdleTree = summaryAll.idle > 0 ? buildSessionTree(visibleRows) : listedTree;
     const summaryMatched =
       searching && !sameRows(titleMatches, visibleRows) ? summarizeSessions(titleMatches) : summaryAll;
     const unlistedIdleInOwnSearch = searching
@@ -816,6 +825,7 @@ export function buildSessionIndex(
         titleMatches: Object.freeze(titleMatches),
         titleHit: searching && titleMatches.length > 0,
         listedTree,
+        withIdleTree,
         matchedTree,
         searchListedTree,
         summaryAll,

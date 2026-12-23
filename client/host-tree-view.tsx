@@ -743,7 +743,9 @@ function SessionTreeNodes({
 
 function SessionList({
   tree,
-  hiddenIdleCount,
+  idleTree,
+  idleCount,
+  idleScopeKey,
   theme,
   compact,
   onOpenSession,
@@ -757,7 +759,12 @@ function SessionList({
   onBlurSession,
 }: {
   tree: SessionTree;
-  hiddenIdleCount: number;
+  /** Additive full tree used only while this workspace's idle toggle is expanded. */
+  idleTree: SessionTree | null;
+  /** Number of official done sessions omitted by the current default tree (0 disables the toggle). */
+  idleCount: number;
+  /** Search/normal context: changing query or clearing search resets temporary idle expansion. */
+  idleScopeKey: string;
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
   onOpenSession: (ref: AgentRef) => void;
@@ -778,7 +785,17 @@ function SessionList({
   const fs = useScaleSize();
   const coarse = isCoarsePointer();
   const [showAll, setShowAll] = useState(false);
-  const allocation = allocateVisibleRoots(tree, showAll || autoExpanded);
+  const [idleState, setIdleState] = useState<{ scope: string; expanded: boolean }>({ scope: idleScopeKey, expanded: false });
+  const idleAvailable = Boolean(idleTree && idleCount > 0);
+  const showingIdle = idleState.expanded && idleState.scope === idleScopeKey && idleAvailable;
+  // Render-phase normalization: collapse/clear-data/query changes reset the
+  // temporary "查看全部" state before laying out rows, so an old normal-mode
+  // expansion can never reactivate after a search is cleared.
+  if (idleState.scope !== idleScopeKey || (idleState.expanded && !idleAvailable)) {
+    setIdleState({ scope: idleScopeKey, expanded: false });
+  }
+  const displayedTree = showingIdle && idleTree ? idleTree : tree;
+  const allocation = allocateVisibleRoots(displayedTree, showAll || autoExpanded);
   return (
     <View>
       <SessionTreeNodes
@@ -822,20 +839,35 @@ function SessionList({
           </Text>
         </Pressable>
       )}
-      {hiddenIdleCount > 0 && (
-        <Text
-          testID="workspace-hidden-idle-notice"
+      {idleAvailable && (
+        <Pressable
+          testID="workspace-show-idle-toggle"
+          accessibilityRole="button"
+          accessibilityLabel={showingIdle ? "收起空闲" : `查看全部 (${idleCount} 个空闲)`}
+          accessibilityState={{ expanded: showingIdle }}
+          onPress={() => setIdleState({ scope: idleScopeKey, expanded: !showingIdle })}
           style={{
+            alignSelf: "flex-start",
+            justifyContent: "center",
+            minHeight: rowMinimumHeight(compact, coarse),
             paddingLeft: sessionContentLeft(fs, compact, coarse),
             paddingRight: 8,
-            paddingVertical: 3,
-            fontSize: fs(11),
-            lineHeight: fs(15),
-            color: theme.colors.foregroundMuted,
+            paddingVertical: 4,
+            borderRadius: 6,
           }}
         >
-          {`另有 ${hiddenIdleCount} 个空闲未列出`}
-        </Text>
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: fs(11),
+              lineHeight: fs(14),
+              fontWeight: "600",
+              color: theme.colors.accent,
+            }}
+          >
+            {showingIdle ? "收起空闲" : `查看全部 (${idleCount} 个空闲)`}
+          </Text>
+        </Pressable>
       )}
     </View>
   );
@@ -1009,7 +1041,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
     workspaceOwnMatch,
   );
   // r9-ui-fix: any session (including an all-idle workspace) earns an arrow so its
-  // expanded hidden-idle notice is reachable; only a zero-session workspace has none.
+  // expanded idle toggle is reachable; only a zero-session workspace has none.
   const hasSessionsForArrow = Boolean(sessionSummary && sessionSummary.total > 0);
   const idleNotice = hiddenIdleCount > 0 ? `，另有 ${hiddenIdleCount} 个空闲未列出` : "";
   const statusText = badgeLabel ?? metaStatusLabel ?? visual.label;
@@ -1216,7 +1248,9 @@ const WorkspaceRow = memo(function WorkspaceRow({
         />
         <SessionList
           tree={activeSessionTree}
-          hiddenIdleCount={hiddenIdleCount}
+          idleTree={sessionView?.withIdleTree ?? null}
+          idleCount={hiddenIdleCount}
+          idleScopeKey={searching ? `search:${searchTerms.join("\u0000")}` : "normal"}
           theme={theme}
           compact={compact}
           onOpenSession={onOpenSession}

@@ -3605,14 +3605,16 @@ test('R47: R160 r9-ui-fix 置顶/主机/状态层级——有会话即有箭头�
     await verify();
     await shot(page, entry.shotName);
 
-    // Expand the all-idle workspace: it now opens into an explicit hidden-idle notice (no fake session rows).
+    // Expand the all-idle workspace: default still lists no done row, but exposes a real clickable "查看全部" button.
     await page.getByRole('button', { name: '展开会话 设备管理', exact: true }).click();
-    const idleHint = page.getByText('另有 1 个空闲未列出', { exact: true });
-    await idleHint.waitFor({ state: 'visible' });
-    assert.equal(await idleHint.count(), 1, `${entry.label}: all-idle expansion shows the hidden-idle notice`);
+    const idleToggle = page.getByRole('button', { name: '查看全部 (1 个空闲)', exact: true });
+    await idleToggle.waitFor({ state: 'visible' });
+    assert.equal(await idleToggle.count(), 1, `${entry.label}: all-idle expansion shows one clickable view-all idle button`);
+    assert.equal(await page.getByTestId('workspace-hidden-idle-notice').count(), 0, `${entry.label}: old static hidden-idle notice is gone`);
+    assert.equal(await page.getByText('另有 1 个空闲未列出', { exact: true }).count(), 0, `${entry.label}: no inert explanatory sentence remains in the DOM`);
     assert.equal(await page.getByRole('button', { name: '折叠会话 设备管理', exact: true }).count(), 1);
     assert.equal(await sessionRow(page, '设备巡检空闲会话').count(), 0, `${entry.label}: expanding all-idle still lists no done rows`);
-    if (entry.label === '390-light') await shot(page, 'r9-fix-idle-hint-390-light.png');
+    if (entry.label === '390-light') await shot(page, 'r9-fix-idle-button-390-light.png');
     // The same WorkspaceRow renders in the status list and pinned copies.
     await page.getByRole('button', { name: '按状态', exact: true }).click();
     await page.getByRole('button', { name: '折叠会话 发布收尾', exact: true }).waitFor({ state: 'visible' });
@@ -3624,7 +3626,7 @@ test('R47: R160 r9-ui-fix 置顶/主机/状态层级——有会话即有箭头�
   }
 });
 
-test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移出；全空闲仍有箭头并展开显示隐藏空闲提示、偏好保留；重新活跃按偏好展开；搜索例外；键盘焦点行消失时回收至工作区', { timeout: 180000 }, async () => {
+test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移出；全空闲仍有箭头并展开显示可点击查看全部按钮、偏好保留；重新活跃按偏好展开；搜索例外；键盘焦点行消失时回收至工作区', { timeout: 180000 }, async () => {
   const now = Date.now();
   const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
   const project = makeProject('p-r9-dyn', '动态项目');
@@ -3685,9 +3687,12 @@ test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移
   assert.equal(await sessionOpenCount(page), 0, 'all three sessions are now effective idle: nothing is listed');
   assert.equal(await page.getByRole('button', { name: '折叠会话 动态工作区', exact: true }).count(), 1, 'all-idle workspace with total 3 still keeps its arrow and remains expanded');
   assert.equal(await page.getByRole('button', { name: '展开会话 动态工作区', exact: true }).count(), 0);
-  assert.equal(await hasListSibling(), true, 'expanded block renders only the hidden-idle notice, never session rows');
+  assert.equal(await hasListSibling(), true, 'expanded block renders only the idle toggle, never session rows by default');
   assert.equal(await sessionOpenCount(page), 0);
-  assert.equal(await page.getByText('另有 3 个空闲未列出', { exact: true }).count(), 1, 'all-idle expansion visibly announces existing hidden-idle wording');
+  const allIdleToggle = page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true });
+  assert.equal(await allIdleToggle.count(), 1, 'all-idle expansion exposes a clickable view-all button with its count');
+  assert.equal(await allIdleToggle.isDisabled(), false, 'the text button is interactive');
+  assert.equal(await page.getByText('另有 3 个空闲未列出', { exact: true }).count(), 0, 'the old inert static wording is gone');
   assert.equal((await workspaceRowCount(page, '动态工作区'))?.text, '3', 'all-idle workspace still shows grey total 3');
   assert.equal((await workspaceRowCount(page, '动态工作区'))?.aria, '打开工作区 动态工作区，运行中，0 个活跃，共 3 个会话，另有 3 个空闲未列出');
   assert.ok(Math.abs((await workspaceTitleLeft()) - titleLeftExpanded) <= 0.5, 'the workspace title does not jump horizontally when the arrow disappears');
@@ -3698,7 +3703,7 @@ test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移
   }));
   assert.ok(!focusedAfterLastRemoval.isBody, 'focus stays on the page even when the last row disappears');
   assert.ok(focusedAfterLastRemoval.label.startsWith('打开工作区 动态工作区，'), `focus returns to the owning workspace button: ${JSON.stringify(focusedAfterLastRemoval)}`);
-  await shot(page, 'r9-all-idle-expanded-hint.png');
+  await shot(page, 'r9-all-idle-expanded-button.png');
 
   // Search exception: an idle row is shown when its own title matches, then disappears again on clear.
   const search = page.getByRole('textbox', { name: '搜索主机与工作区' });
@@ -3713,8 +3718,9 @@ test('R47: R160追加二 r9-ui-fix 运行→完成未读→查看为空闲即移
   await page.getByRole('button', { name: '清空搜索', exact: true }).click();
   await sessionRow(page, '普通空闲会话').waitFor({ state: 'detached' });
   assert.equal(await sessionOpenCount(page), 0);
-  assert.equal(await hasListSibling(), true, 'clearing search returns to saved-expanded all-idle hint block');
-  assert.equal(await page.getByText('另有 3 个空闲未列出', { exact: true }).count(), 1);
+  assert.equal(await hasListSibling(), true, 'clearing search returns to saved-expanded all-idle button block');
+  assert.equal(await allIdleToggle.count(), 1, 'clearing search restores default view-all button without auto-listing done rows');
+  assert.equal(await page.getByText('另有 3 个空闲未列出', { exact: true }).count(), 0);
 
   // Reactivate one session later: the untouched saved expansion opens the list again without a click.
   await page.evaluate((agents) => window.fixture.seed({ agents }), makeAgents({ runStatus: 'running' }));
@@ -3854,4 +3860,238 @@ test('R67 session rename: “…” adds 重命名 after 复制会话 ID with ma
     assert.deepEqual(errors, [], `${label}: no page errors`);
     await page.close();
   }
+});
+
+test('R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”取代静态提示；默认仅非空闲，点击列出官方done行（灰空闲图标/可打开/菜单含重命名），再点收起；引导线与块后间距贯穿按钮及空闲行，图标与…同列；折叠重置；全空闲同样适用；1280/390×浅深', { timeout: 300000 }, async () => {
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light', tag: '1280-light' },
+    { width: 1280, height: 900, theme: 'dark', tag: '1280-dark' },
+    { width: 390, height: 844, theme: 'light', tag: '390-light' },
+    { width: 390, height: 844, theme: 'dark', tag: '390-dark' },
+  ]) {
+    const tag = entry.tag;
+    const now = Date.now();
+    const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+    const project = makeProject('p-show', '设备项目');
+    const mixed = makeWorkspace(project, 'w-show-mixed', 'running', { title: '混合工作区', lastPromptAt: iso(0) });
+    const allIdle = makeWorkspace(project, 'w-show-idle', 'done', { title: '设备管理', lastPromptAt: iso(40) });
+    const zero = makeWorkspace(project, 'w-show-zero', 'done', { title: '空白工作区', lastPromptAt: iso(50) });
+    const agents = [
+      makeAgent(mixed, 'run-show', { title: '运行中的会话', status: 'running', lastActivityAt: iso(0) }),
+      makeAgent(mixed, 'unread-show', { title: '有新结果的会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(1) }),
+      makeAgent(mixed, 'idle-a', { title: '空闲一', status: 'idle', lastActivityAt: iso(10) }),
+      makeAgent(mixed, 'idle-b', { title: '空闲二', status: 'closed', lastActivityAt: iso(20) }),
+      makeAgent(mixed, 'idle-c', { title: '空闲三', status: 'idle', lastActivityAt: iso(30) }),
+      makeAgent(allIdle, 'device-idle-a', { title: '巡检空闲一', status: 'idle', lastActivityAt: iso(41) }),
+      makeAgent(allIdle, 'device-idle-b', { title: '巡检空闲二', status: 'closed', lastActivityAt: iso(42) }),
+    ];
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height }, { hasTouch: entry.width === 390 });
+    await applyTheme(page, entry.theme);
+    if (entry.width !== 1280) await setFrameWidth(page, entry.width);
+    await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [mixed.ref.key] }), data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [mixed, allIdle, zero], agents } });
+    await sessionRow(page, '有新结果的会话').waitFor({ state: 'visible' });
+    const mixedShowAll = page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true });
+    const idleShowAll = page.getByRole('button', { name: '查看全部 (2 个空闲)', exact: true });
+    const guideAt = async (workspaceTitle) => page.evaluate((title) => {
+      const buttons = [...document.querySelectorAll('[role="button"]')];
+      const r = (n) => { const b = n.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height, centerX: b.left + b.width / 2 }; };
+      const ws = buttons.find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${title}，`));
+      const outer = ws.parentElement;
+      const block = outer.nextElementSibling;
+      if (!block || block.getAttribute('data-testid') !== 'workspace-session-block') return null;
+      const guide = block.querySelector('[data-testid="workspace-session-guide"]');
+      const rows = [...block.querySelectorAll('[role="button"]')].filter((n) => (n.getAttribute('aria-label') ?? '').startsWith('打开会话 '));
+      const menus = [...block.querySelectorAll('[role="button"]')].filter((n) => (n.getAttribute('aria-label') ?? '').startsWith('会话操作 '));
+      const toggle = block.querySelector('[data-testid="workspace-show-idle-toggle"]');
+      const nextTop = Math.min(...buttons.filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 ')).map((node) => node.parentElement.getBoundingClientRect().top).filter((top) => top > block.getBoundingClientRect().bottom - 0.5));
+      return { block: r(block), guide: guide ? r(guide) : null, guideColor: guide ? getComputedStyle(guide).backgroundColor : null, wsIcon: r(ws.firstElementChild), rows: rows.map((n) => ({ title: n.getAttribute('aria-label'), outer: r(n.parentElement), icon: r(n.firstElementChild) })), menus: menus.map((n) => ({ label: n.getAttribute('aria-label'), rect: r(n) })), toggle: toggle ? r(toggle) : null, gap: nextTop - block.getBoundingClientRect().bottom };
+    }, workspaceTitle);
+    assert.deepEqual(await sessionTitlesInOrder(page), ['运行中的会话', '有新结果的会话'], `${tag}: expanded default lists only official non-done rows`);
+    assert.equal(await sessionOpenCount(page), 2);
+    assert.equal(await page.getByTestId('workspace-hidden-idle-notice').count(), 0, `${tag}: old non-interactive static notice is gone`);
+    assert.equal(await page.getByText(/^另有 \d+ 个空闲未列出$/).count(), 0, `${tag}: no static hidden-idle sentence anywhere`);
+    await mixedShowAll.waitFor({ state: 'visible' });
+    const buttonVisual = await mixedShowAll.evaluate((node) => { const s = getComputedStyle(node); const t = getComputedStyle(node.firstElementChild ?? node); const r = node.getBoundingClientRect(); return { fontSize: t.fontSize, fontWeight: t.fontWeight, background: s.backgroundColor, color: t.color, height: r.height, left: r.left, right: r.right }; });
+    assert.ok(parseFloat(buttonVisual.fontSize) >= 10 && parseFloat(buttonVisual.fontSize) <= 14, `${tag}: text button uses restrained small type (${buttonVisual.fontSize})`);
+    assert.equal(buttonVisual.fontWeight, '600');
+    assert.equal(buttonVisual.background, 'rgba(0, 0, 0, 0)', `${tag}: light text button, not a heavy colored block`);
+    assert.notEqual(buttonVisual.color, 'rgba(0, 0, 0, 0)');
+    if (entry.width === 390) assert.ok(buttonVisual.height >= 44, `${tag}: mobile text button keeps 44px touch target (${buttonVisual.height})`);
+    else assert.ok(buttonVisual.height >= 28, `${tag}: desktop text button comfortable hit area (${buttonVisual.height})`);
+    let geo = await guideAt('混合工作区');
+    assert.ok(geo?.guide && geo?.toggle, `${tag}: default expanded mixed workspace has guide and clickable toggle`);
+    assert.equal(geo.rows.length, 2);
+    assert.ok(geo.toggle.top >= geo.guide.top && geo.toggle.bottom <= geo.guide.bottom + 0.75, `${tag}: guide covers the toggle in default state`);
+    assert.ok(Math.abs(geo.guide.bottom - geo.block.bottom) <= 0.75, `${tag}: guide reaches block bottom incl toggle`);
+    assert.ok(geo.gap >= 4 && geo.gap <= 10, `${tag}: expanded block bottom gap remains clear (${geo.gap})`);
+    assert.equal(geo.guideColor, entry.theme === 'dark' ? 'rgb(55, 65, 81)' : 'rgb(212, 212, 216)');
+    await shot(page, `show-all-idle-${tag}-mixed-default.png`);
+
+    // Click reveals all official done rows exactly once using normal interactive SessionRow.
+    await mixedShowAll.click();
+    await sessionRow(page, '空闲三').waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['运行中的会话', '有新结果的会话', '空闲一', '空闲二', '空闲三'], `${tag}: all five rows render in natural official-bucket/time order, no duplicates`);
+    assert.equal(await sessionOpenCount(page), 5);
+    const collapseIdle = page.getByRole('button', { name: '收起空闲', exact: true });
+    assert.equal(await collapseIdle.count(), 1, `${tag}: expanded text changes to 收起空闲`);
+    assert.equal(await page.getByText(/^另有 \d+ 个空闲未列出$/).count(), 0);
+    for (const title of ['空闲一', '空闲二', '空闲三']) {
+      const visual = await readSessionVisual(page, title);
+      assert.ok(visual.icons.includes('Circle'), `${tag}: ${title} uses normal neutral idle Circle icon (${visual.icons})`);
+      assert.ok(visual.aria.includes('，空闲，'), `${tag}: ${title} accessible status stays official idle`);
+    }
+    geo = await guideAt('混合工作区');
+    assert.ok(geo?.guide && geo?.toggle, `${tag}: expanded idle state keeps guide/toggle`);
+    assert.equal(geo.rows.length, 5, `${tag}: guide block contains all five rows incl three newly listed idle rows`);
+    assert.ok(geo.toggle.top >= geo.guide.top && geo.toggle.bottom <= geo.guide.bottom + 0.75, `${tag}: guide covers 收起空闲 footer after rows`);
+    assert.ok(Math.abs(geo.guide.bottom - geo.block.bottom) <= 0.75, `${tag}: guide spans entire expanded block to its bottom`);
+    for (const row of geo.rows) {
+      assert.ok(row.outer.top >= geo.guide.top - 0.75 && row.outer.bottom <= geo.guide.bottom + 0.75, `${tag}: ${row.title} lies inside guide range`);
+      assert.ok(Math.abs(row.icon.centerX - geo.wsIcon.centerX) <= 1, `${tag}: ${row.title} status icon stays in workspace icon column`);
+    }
+    const menuLefts = geo.menus.map((m) => m.rect.left);
+    assert.equal(menuLefts.length, 5);
+    assert.ok(Math.max(...menuLefts) - Math.min(...menuLefts) <= 0.75, `${tag}: session … triggers incl idle rows share one right column: ${JSON.stringify(menuLefts)}`);
+    assert.ok(geo.gap >= 4 && geo.gap <= 10, `${tag}: gap after expanded idle block remains clear (${geo.gap})`);
+    assert.equal(geo.guideColor, entry.theme === 'dark' ? 'rgb(55, 65, 81)' : 'rgb(212, 212, 216)');
+    await shot(page, `show-all-idle-${tag}-mixed-expanded.png`);
+
+    // Idle row opens like any normal session, and its … menu has all normal actions incl rename.
+    await sessionRow(page, '空闲一').click();
+    await page.waitForFunction(() => window.fixture.openedAgents.some((ref) => ref.key === JSON.stringify(['h1', 'idle-a'])));
+    await page.getByRole('button', { name: '会话操作 空闲一', exact: true }).click();
+    await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'visible' });
+    assert.deepEqual(await page.getByRole('menuitem').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('aria-label'))), ['打开', '复制会话 ID', '重命名', '归档会话'], `${tag}: done row menu exposes the normal full set incl rename`);
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+    const renameInput = page.getByRole('textbox', { name: '重命名会话', exact: true });
+    await renameInput.waitFor({ state: 'visible' });
+    assert.equal(await renameInput.inputValue(), '空闲一', `${tag}: rename is usable directly on a revealed done row`);
+    await renameInput.press('Escape');
+    await page.getByRole('menuitem', { name: '打开', exact: true }).waitFor({ state: 'detached' });
+
+    // Collapse idle rows only.
+    await collapseIdle.click();
+    await sessionRow(page, '空闲三').waitFor({ state: 'detached' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['运行中的会话', '有新结果的会话'], `${tag}: 收起空闲 returns to non-idle only without closing workspace`);
+    await mixedShowAll.waitFor({ state: 'visible' });
+    geo = await guideAt('混合工作区');
+    assert.ok(geo?.toggle && geo.guide && geo.toggle.bottom <= geo.guide.bottom + 0.75 && Math.abs(geo.guide.bottom - geo.block.bottom) <= 0.75, `${tag}: collapse idle keeps guide through remaining rows and button`);
+    await shot(page, `show-all-idle-${tag}-mixed-idle-collapsed.png`);
+
+    // Collapsing the workspace resets temporary show-all state.
+    await mixedShowAll.click();
+    await sessionRow(page, '空闲一').waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '折叠会话 混合工作区', exact: true }).click();
+    await sessionRow(page, '运行中的会话').waitFor({ state: 'detached' });
+    assert.equal(await mixedShowAll.count(), 0, `${tag}: temporary toggle disappears with collapsed block`);
+    await page.getByRole('button', { name: '展开会话 混合工作区', exact: true }).click();
+    await sessionRow(page, '运行中的会话').waitFor({ state: 'visible' });
+    await mixedShowAll.waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['运行中的会话', '有新结果的会话'], `${tag}: re-expanding workspace resets temporary show-all to default non-idle only`);
+    assert.equal(await sessionRow(page, '空闲一').count(), 0);
+
+    // Search still auto-lists matched official done rows without click; clearing restores default non-idle list, even after a prior temporary show-all.
+    await mixedShowAll.click();
+    await sessionRow(page, '空闲三').waitFor({ state: 'visible' });
+    const searchBox = page.getByRole('textbox', { name: '搜索主机与工作区' });
+    await searchBox.fill('空闲一');
+    await sessionRow(page, '空闲一').waitFor({ state: 'visible' });
+    assert.equal(await sessionRow(page, '运行中的会话').count(), 0, `${tag}: title-only search lists just matched rows, including done title hit`);
+    assert.equal(await sessionRow(page, '空闲三').count(), 0, `${tag}: unmatched done row is not kept from temporary prior expansion`);
+    assert.equal(await page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true }).count(), 0, `${tag}: title-only search already lists matched done row and offers no redundant idle toggle`);
+    await page.getByRole('button', { name: '清空搜索', exact: true }).click();
+    await sessionRow(page, '运行中的会话').waitFor({ state: 'visible' });
+    await sessionRow(page, '空闲一').waitFor({ state: 'detached' });
+    await mixedShowAll.waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['运行中的会话', '有新结果的会话'], `${tag}: clearing search resets temporary idle view to default non-idle only`);
+
+    // All-idle workspace: arrow expansion still lists no done row until user clicks its own toggle.
+    await page.getByRole('button', { name: '展开会话 设备管理', exact: true }).click();
+    await page.getByRole('button', { name: '折叠会话 设备管理', exact: true }).waitFor({ state: 'visible' });
+    await idleShowAll.waitFor({ state: 'visible' });
+    assert.equal(await sessionRow(page, '巡检空闲一').count(), 0, `${tag}: all-idle expanded default still lists zero done rows`);
+    assert.equal(await sessionRow(page, '巡检空闲二').count(), 0);
+    assert.equal(await sessionOpenCount(page), 2);
+    let deviceGeo = await guideAt('设备管理');
+    assert.ok(deviceGeo?.guide && deviceGeo?.toggle, `${tag}: all-idle block has guide + text button`);
+    assert.equal(deviceGeo.rows.length, 0);
+    assert.ok(deviceGeo.toggle.top >= deviceGeo.guide.top - 0.75 && deviceGeo.toggle.bottom <= deviceGeo.guide.bottom + 0.75, `${tag}: guide runs through the all-idle toggle block`);
+    assert.ok(Math.abs(deviceGeo.guide.bottom - deviceGeo.block.bottom) <= 0.75);
+    await shot(page, `show-all-idle-${tag}-all-idle-default.png`);
+
+    await idleShowAll.click();
+    await sessionRow(page, '巡检空闲二').waitFor({ state: 'visible' });
+    assert.deepEqual(await sessionTitlesInOrder(page), ['运行中的会话', '有新结果的会话', '巡检空闲一', '巡检空闲二'], `${tag}: all-idle click reveals its official done rows beneath the still-default mixed block`);
+    for (const title of ['巡检空闲一', '巡检空闲二']) {
+      const visual = await readSessionVisual(page, title);
+      assert.ok(visual.icons.includes('Circle') && visual.aria.includes('，空闲，'), `${tag}: ${title} rendered as normal idle row`);
+    }
+    assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1, `${tag}: only the expanded all-idle block switches its toggle text`);
+    assert.equal(await page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true }).count(), 1, `${tag}: mixed default toggle unaffected`);
+    deviceGeo = await guideAt('设备管理');
+    assert.ok(deviceGeo?.guide && deviceGeo?.toggle);
+    assert.equal(deviceGeo.rows.length, 2);
+    for (const row of deviceGeo.rows) {
+      assert.ok(row.outer.top >= deviceGeo.guide.top - 0.75 && row.outer.bottom <= deviceGeo.guide.bottom + 0.75, `${tag}: ${row.title} inside all-idle guide range`);
+      assert.ok(deviceGeo.toggle.top >= row.outer.bottom - 0.75 && deviceGeo.toggle.bottom <= deviceGeo.guide.bottom + 0.75, `${tag}: all-idle guide continues past idle rows through 收起空闲`);
+      assert.ok(Math.abs(row.icon.centerX - deviceGeo.wsIcon.centerX) <= 1, `${tag}: ${row.title} icon shares workspace icon column`);
+    }
+    assert.ok(Math.abs(deviceGeo.guide.bottom - deviceGeo.block.bottom) <= 0.75, `${tag}: all-idle guide reaches expanded block bottom`);
+    assert.ok(Math.max(...deviceGeo.menus.map((m) => m.rect.left)) - Math.min(...deviceGeo.menus.map((m) => m.rect.left)) <= 0.75, `${tag}: all-idle … triggers same right column`);
+    assert.ok(deviceGeo.gap >= 4 && deviceGeo.gap <= 10, `${tag}: gap after all-idle expanded block remains clear (${deviceGeo.gap})`);
+    assert.equal(deviceGeo.guideColor, entry.theme === 'dark' ? 'rgb(55, 65, 81)' : 'rgb(212, 212, 216)');
+    await shot(page, `show-all-idle-${tag}-all-idle-expanded.png`);
+    await page.getByRole('button', { name: '收起空闲', exact: true }).click();
+    await sessionRow(page, '巡检空闲二').waitFor({ state: 'detached' });
+    await idleShowAll.waitFor({ state: 'visible' });
+    assert.equal(await sessionRow(page, '巡检空闲一').count(), 0, `${tag}: all-idle 收起空闲 restores default empty-of-rows but button remains reachable`);
+    assert.deepEqual(errors, [], `${tag}: no page errors in full show-all idle flow`);
+    await page.close();
+  }
+});
+
+test('R-ShowAllIdle pagination: 7 completed-unread roots trigger 显示更多; 查看全部 reveals all three exempt idle rows while keeping attention pagination, then 显示更多 reveals remaining two; no duplicate/lost rows and 收起空闲 removes only idle again', { timeout: 60000 }, async () => {
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const project = makeProject('p-pager', '分页项目');
+  const ws = makeWorkspace(project, 'w-show-pager', 'running', { title: '长列表工作区', lastPromptAt: iso(0) });
+  const agents = [makeAgent(ws, 'pager-running', { title: '运行中置顶项', status: 'running', lastActivityAt: iso(0) })];
+  for (let i = 0; i < 7; i += 1) agents.push(makeAgent(ws, `pager-unread-${i}`, { title: `有新结果项${i}`, status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(1 + i) }));
+  for (let i = 0; i < 3; i += 1) agents.push(makeAgent(ws, `pager-done-${i}`, { title: `历史空闲项${i}`, status: 'idle', lastActivityAt: iso(20 + i) }));
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }), data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [ws], agents } });
+  const more = page.getByRole('button', { name: '显示更多', exact: true });
+  const showAll = page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true });
+  await sessionRow(page, '有新结果项4').waitFor({ state: 'visible' });
+  assert.deepEqual(await sessionTitlesInOrder(page), ['运行中置顶项', '有新结果项0', '有新结果项1', '有新结果项2', '有新结果项3', '有新结果项4'], 'default: running + first five attention; idle omitted and two attention behind 显示更多');
+  await more.waitFor({ state: 'visible' });
+  await showAll.waitFor({ state: 'visible' });
+  assert.equal(await sessionRow(page, '有新结果项5').count(), 0);
+  assert.equal(await sessionRow(page, '历史空闲项0').count(), 0);
+
+  await showAll.click();
+  await sessionRow(page, '历史空闲项2').waitFor({ state: 'visible' });
+  assert.deepEqual(await sessionTitlesInOrder(page), ['运行中置顶项', '有新结果项0', '有新结果项1', '有新结果项2', '有新结果项3', '有新结果项4', '历史空闲项0', '历史空闲项1', '历史空闲项2'], '查看全部 adds every exempt done row but keeps the existing attention 显示更多 boundary');
+  assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1);
+  assert.equal(await more.count(), 1, '显示更多 stays available for the two still-hidden attention rows');
+  assert.equal(await sessionRow(page, '有新结果项5').count(), 0);
+  await shot(page, 'show-all-idle-1280-light-pagination-idle-expanded.png');
+
+  await more.click();
+  await sessionRow(page, '有新结果项6').waitFor({ state: 'visible' });
+  const allShown = await sessionTitlesInOrder(page);
+  assert.deepEqual(allShown, ['运行中置顶项', '有新结果项0', '有新结果项1', '有新结果项2', '有新结果项3', '有新结果项4', '有新结果项5', '有新结果项6', '历史空闲项0', '历史空闲项1', '历史空闲项2'], '显示更多 + 查看全部 gives all 11 rows in order exactly once');
+  assert.equal(new Set(allShown).size, 11, 'no duplicate rows');
+  assert.equal(allShown.length, agents.length, 'no lost rows');
+  assert.equal(await more.count(), 0);
+  assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1);
+  await shot(page, 'show-all-idle-1280-light-pagination-all-expanded.png');
+
+  await page.getByRole('button', { name: '收起空闲', exact: true }).click();
+  await sessionRow(page, '历史空闲项2').waitFor({ state: 'detached' });
+  assert.deepEqual(await sessionTitlesInOrder(page), ['运行中置顶项', '有新结果项0', '有新结果项1', '有新结果项2', '有新结果项3', '有新结果项4', '有新结果项5', '有新结果项6'], '收起空闲 removes only done rows and preserves already-expanded non-idle rows');
+  await showAll.waitFor({ state: 'visible' });
+  assert.deepEqual(errors, []);
+  await page.close();
 });
