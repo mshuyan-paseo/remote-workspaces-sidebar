@@ -31,7 +31,7 @@ import { sessionRenameDraftState } from "../shared/session-rename.ts";
 import { formatUiError } from "../shared/ui-error.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
 import { type ProjectListReadiness, createProjectListReadiness } from "./project-list-readiness.ts";
-import { makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
+import { type ScaleSize, makeScaleSize, TextScaleContext, useScaleSize } from "./text-scale.ts";
 import {
   ActivityIndicator,
   type GestureResponderEvent,
@@ -741,6 +741,72 @@ function SessionTreeNodes({
   );
 }
 
+/**
+ * R70: secondary expand/collapse actions ("查看全部 (N 个空闲)", "收起空闲",
+ * "显示更多") are quiet navigation affordances, not status. They stay regular
+ * foregroundMuted text on a transparent background so the eye lands on the
+ * session titles and official status glyphs; hover/press adds only a faint
+ * neutral surface2 wash with foreground text. Geometry is unchanged.
+ */
+function QuietTextButton({
+  label,
+  onPress,
+  theme,
+  fs,
+  compact,
+  coarse,
+  testID,
+  accessibilityState,
+}: {
+  label: string;
+  onPress: () => void;
+  theme: PluginSidebarViewProps["theme"];
+  fs: ScaleSize;
+  compact: boolean;
+  coarse: boolean;
+  testID?: string;
+  accessibilityState?: { expanded?: boolean };
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [pressed, setPressed] = useState(false);
+  const highlighted = hovered || pressed;
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={accessibilityState}
+      onPress={onPress}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPressIn={() => setPressed(true)}
+      onPressOut={() => setPressed(false)}
+      style={{
+        alignSelf: "flex-start",
+        justifyContent: "center",
+        minHeight: rowMinimumHeight(compact, coarse),
+        paddingLeft: sessionContentLeft(fs, compact, coarse),
+        paddingRight: 8,
+        paddingVertical: 4,
+        borderRadius: 6,
+        backgroundColor: highlighted ? theme.colors.surface2 : "transparent",
+      }}
+    >
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: fs(11),
+          lineHeight: fs(14),
+          fontWeight: "400",
+          color: highlighted ? theme.colors.foreground : theme.colors.foregroundMuted,
+        }}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
 function SessionList({
   tree,
   idleTree,
@@ -812,62 +878,26 @@ function SessionList({
         onBlurSession={onBlurSession}
       />
       {allocation.hiddenCount > 0 && (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="显示更多"
+        <QuietTextButton
+          label="显示更多"
           onPress={() => setShowAll(true)}
-          style={{
-            alignSelf: "flex-start",
-            justifyContent: "center",
-            minHeight: rowMinimumHeight(compact, coarse),
-            paddingLeft: sessionContentLeft(fs, compact, coarse),
-            paddingRight: 8,
-            paddingVertical: 4,
-            borderRadius: 6,
-          }}
-        >
-          <Text
-            numberOfLines={1}
-            style={{
-              fontSize: fs(11),
-              lineHeight: fs(14),
-              fontWeight: "600",
-              color: theme.colors.accent,
-            }}
-          >
-            显示更多
-          </Text>
-        </Pressable>
+          theme={theme}
+          fs={fs}
+          compact={compact}
+          coarse={coarse}
+        />
       )}
       {idleAvailable && (
-        <Pressable
+        <QuietTextButton
           testID="workspace-show-idle-toggle"
-          accessibilityRole="button"
-          accessibilityLabel={showingIdle ? "收起空闲" : `查看全部 (${idleCount} 个空闲)`}
+          label={showingIdle ? "收起空闲" : `查看全部 (${idleCount} 个空闲)`}
           accessibilityState={{ expanded: showingIdle }}
           onPress={() => setIdleState({ scope: idleScopeKey, expanded: !showingIdle })}
-          style={{
-            alignSelf: "flex-start",
-            justifyContent: "center",
-            minHeight: rowMinimumHeight(compact, coarse),
-            paddingLeft: sessionContentLeft(fs, compact, coarse),
-            paddingRight: 8,
-            paddingVertical: 4,
-            borderRadius: 6,
-          }}
-        >
-          <Text
-            numberOfLines={1}
-            style={{
-              fontSize: fs(11),
-              lineHeight: fs(14),
-              fontWeight: "600",
-              color: theme.colors.accent,
-            }}
-          >
-            {showingIdle ? "收起空闲" : `查看全部 (${idleCount} 个空闲)`}
-          </Text>
-        </Pressable>
+          theme={theme}
+          fs={fs}
+          compact={compact}
+          coarse={coarse}
+        />
       )}
     </View>
   );
@@ -1127,7 +1157,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: WORKSPACE_TITLE_LEADING_GAP }}>
             {Boolean(workspace.pinnedAt) && (
-              <Icon name="Pin" size={fs(WORKSPACE_PIN_ICON_SIZE)} color={theme.colors.accent} />
+              <Icon name="Pin" size={fs(WORKSPACE_PIN_ICON_SIZE)} color={theme.colors.foregroundMuted} />
             )}
             <Text
               numberOfLines={1}
@@ -1604,7 +1634,7 @@ function PinnedSection({
           size={fs(12)}
           color={theme.colors.foregroundMuted}
         />
-        <Icon name="Pin" size={fs(12)} color={theme.colors.accent} />
+        <Icon name="Pin" size={fs(12)} color={theme.colors.foregroundMuted} />
         <Text
           numberOfLines={1}
           style={{
@@ -3570,7 +3600,10 @@ function ToolbarChip({
         paddingVertical: 3,
         borderRadius: 5,
         borderWidth: 1,
-        borderColor: active ? theme.colors.accent : theme.colors.border,
+        // R70: selection is a calm neutral layer — surface2 fill + soft border
+        // + foreground text for the active chip; inactive chips stay transparent
+        // with muted text. Never use the semantic accent green as a frame here.
+        borderColor: theme.colors.border,
         backgroundColor: active ? theme.colors.surface2 : "transparent",
       }}
     >

@@ -506,7 +506,7 @@ export function Text({ children, style, numberOfLines, accessibilityRole, access
 // R9: RN-web Pressable forwards its ref to a focusable host node (tabIndex 0
 // unless disabled) and exposes focus()/blur(). The keyboard-focus recovery
 // tests need the same contract from this double.
-export const Pressable = forwardRef(function Pressable({ children, style, onPress, onLongPress, onFocus, onBlur, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }, ref) {
+export const Pressable = forwardRef(function Pressable({ children, style, onPress, onLongPress, onPressIn, onPressOut, onHoverIn, onHoverOut, onFocus, onBlur, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }, ref) {
   if (controls.renderLog && typeof accessibilityLabel === 'string') controls.renderLog.push(accessibilityLabel);
   const [pressed, setPressed] = useState(false);
   const isDisabled = Boolean(disabled || accessibilityState?.disabled);
@@ -528,7 +528,8 @@ export const Pressable = forwardRef(function Pressable({ children, style, onPres
       onClick={isDisabled ? undefined : (event) => onPress?.(event)}
       onContextMenu={onLongPress ? (event) => { event.preventDefault(); if (!isDisabled) onLongPress(event); } : undefined}
       onFocus={onFocus} onBlur={onBlur}
-      onPointerDown={() => setPressed(true)} onPointerUp={() => setPressed(false)} onPointerLeave={() => setPressed(false)}
+      onPointerDown={(event) => { setPressed(true); onPressIn?.(event); }} onPointerUp={(event) => { setPressed(false); onPressOut?.(event); }} onPointerLeave={(event) => { setPressed(false); onPressOut?.(event); }}
+      onMouseEnter={onHoverIn ? () => onHoverIn() : undefined} onMouseLeave={onHoverOut ? () => onHoverOut() : undefined}
       style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, pointerEvents: 'auto', cursor: isDisabled ? 'default' : 'pointer', outline: 'none', ...rnStyle(resolved) }}>
       {children}
     </div>

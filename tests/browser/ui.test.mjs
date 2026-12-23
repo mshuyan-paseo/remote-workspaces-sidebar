@@ -3913,7 +3913,8 @@ test('R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”
     await mixedShowAll.waitFor({ state: 'visible' });
     const buttonVisual = await mixedShowAll.evaluate((node) => { const s = getComputedStyle(node); const t = getComputedStyle(node.firstElementChild ?? node); const r = node.getBoundingClientRect(); return { fontSize: t.fontSize, fontWeight: t.fontWeight, background: s.backgroundColor, color: t.color, height: r.height, left: r.left, right: r.right }; });
     assert.ok(parseFloat(buttonVisual.fontSize) >= 10 && parseFloat(buttonVisual.fontSize) <= 14, `${tag}: text button uses restrained small type (${buttonVisual.fontSize})`);
-    assert.equal(buttonVisual.fontWeight, '600');
+    assert.equal(buttonVisual.fontWeight, '400', `${tag}: R70 quiet text button uses regular weight instead of the old bold accent style`);
+    assert.equal(buttonVisual.color, entry.theme === 'dark' ? 'rgb(156, 163, 175)' : 'rgb(113, 113, 122)', `${tag}: R70 quiet text button uses neutral foregroundMuted, not accent green`);
     assert.equal(buttonVisual.background, 'rgba(0, 0, 0, 0)', `${tag}: light text button, not a heavy colored block`);
     assert.notEqual(buttonVisual.color, 'rgba(0, 0, 0, 0)');
     if (entry.width === 390) assert.ok(buttonVisual.height >= 44, `${tag}: mobile text button keeps 44px touch target (${buttonVisual.height})`);
@@ -4094,4 +4095,412 @@ test('R-ShowAllIdle pagination: 7 completed-unread roots trigger 显示更多; �
   await showAll.waitFor({ state: 'visible' });
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+// ---------------------------------------------------------------------------
+// R70 / v0.12.4 — palette refinement (dispatch 172).
+// Real computed colours + hover/press feedback in headless Chromium for the
+// light/dark host themes and both 1280 desktop and 390 mobile widths.
+// ---------------------------------------------------------------------------
+const R70_PALETTES = {
+  light: {
+    muted: 'rgb(113, 113, 122)', foreground: 'rgb(9, 9, 11)',
+    surface2: 'rgb(228, 228, 231)', border: 'rgb(212, 212, 216)',
+    accent: 'rgb(22, 163, 74)', accentForeground: 'rgb(255, 255, 255)',
+    danger: 'rgb(220, 38, 38)', warning: 'rgb(217, 119, 6)',
+    running: 'rgb(37, 99, 235)', waiting: 'rgb(14, 116, 144)',
+    transparent: 'rgba(0, 0, 0, 0)',
+  },
+  dark: {
+    muted: 'rgb(156, 163, 175)', foreground: 'rgb(249, 250, 251)',
+    surface2: 'rgb(55, 65, 81)', border: 'rgb(55, 65, 81)',
+    accent: 'rgb(74, 222, 128)', accentForeground: 'rgb(5, 46, 22)',
+    danger: 'rgb(248, 113, 113)', warning: 'rgb(245, 158, 11)',
+    running: 'rgb(96, 165, 250)', waiting: 'rgb(34, 211, 238)',
+    transparent: 'rgba(0, 0, 0, 0)',
+  },
+};
+
+const readQuietButton = (page, label) => page.evaluate((label) => {
+  const node = [...document.querySelectorAll('[role="button"]')].find((candidate) => candidate.getAttribute('aria-label') === label);
+  if (!node) return null;
+  const text = node.querySelector('span');
+  if (!text) return null;
+  const style = getComputedStyle(node);
+  const textStyle = getComputedStyle(text);
+  const rect = node.getBoundingClientRect();
+  return {
+    text: text.textContent,
+    color: textStyle.color,
+    fontWeight: textStyle.fontWeight,
+    fontSize: Number.parseFloat(textStyle.fontSize),
+    background: style.backgroundColor,
+    borderColor: style.borderTopColor,
+    borderWidth: style.borderTopWidth,
+    height: rect.height,
+    width: rect.width,
+    left: rect.left,
+    right: rect.right,
+  };
+}, label);
+
+const readQuietBlockGeometry = (page, label) => page.evaluate((label) => {
+  const node = [...document.querySelectorAll('[role="button"]')].find((candidate) => candidate.getAttribute('aria-label') === label);
+  if (!node) return null;
+  const block = node.closest('[data-testid="workspace-session-block"]');
+  if (!block) return null;
+  const guide = block.querySelector('[data-testid="workspace-session-guide"]');
+  const box = (element) => {
+    const rect = element.getBoundingClientRect();
+    return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height };
+  };
+  const blockRect = box(block);
+  const nextTop = Math.min(...[...document.querySelectorAll('[role="button"]')]
+    .filter((candidate) => (candidate.getAttribute('aria-label') ?? '').startsWith('打开工作区 '))
+    .map((candidate) => candidate.parentElement.getBoundingClientRect().top)
+    .filter((top) => top > blockRect.bottom - 0.5));
+  return {
+    block: blockRect,
+    button: box(node),
+    guide: guide ? box(guide) : null,
+    guideColor: guide ? getComputedStyle(guide).backgroundColor : null,
+    gap: nextTop - blockRect.bottom,
+  };
+}, label);
+
+test('R70 palette: 次级文字按钮去绿——查看全部(N 个空闲)/收起空闲/显示更多 改用 foregroundMuted 常规400字重与轻量透明底，悬停/按下仅微弱中性反馈，热区/引导线/块后间距不变（1280/390×浅/深）', { timeout: 300000 }, async () => {
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light' },
+    { width: 1280, height: 900, theme: 'dark' },
+    { width: 390, height: 844, theme: 'light' },
+    { width: 390, height: 844, theme: 'dark' },
+  ]) {
+    const tag = `${entry.width}-${entry.theme}`;
+    const palette = R70_PALETTES[entry.theme];
+    const now = Date.now();
+    const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+    const project = makeProject('p-r70-quiet', '调色项目');
+    const ws = makeWorkspace(project, 'w-r70-quiet', 'running', { title: '长列表工作区', lastPromptAt: iso(0) });
+    const tail = makeWorkspace(project, 'w-r70-quiet-tail', 'done', { title: '后续工作区', lastPromptAt: iso(30) });
+    const agents = [makeAgent(ws, 'r70-running', { title: '运行中置顶项', status: 'running', lastActivityAt: iso(0) })];
+    for (let i = 0; i < 7; i += 1) agents.push(makeAgent(ws, `r70-unread-${i}`, { title: `有新结果项${i}`, status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(1 + i) }));
+    for (let i = 0; i < 3; i += 1) agents.push(makeAgent(ws, `r70-idle-${i}`, { title: `历史空闲项${i}`, status: 'idle', lastActivityAt: iso(20 + i) }));
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height }, { hasTouch: entry.width === 390 });
+    await applyTheme(page, entry.theme);
+    if (entry.width !== 1280) await setFrameWidth(page, entry.width);
+    await seedAndMount(page, {
+      prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+      data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [ws, tail], agents },
+    });
+    await sessionRow(page, '有新结果项4').waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: /^打开工作区 后续工作区，/ }).waitFor({ state: 'visible' });
+    const more = page.getByRole('button', { name: '显示更多', exact: true });
+    const showAll = page.getByRole('button', { name: '查看全部 (3 个空闲)', exact: true });
+    await more.waitFor({ state: 'visible' });
+    await showAll.waitFor({ state: 'visible' });
+
+    const assertQuiet = (info, label, phase) => {
+      assert.ok(info, `${tag} ${phase}: ${label} exists and paints text`);
+      assert.equal(info.text, label, `${tag} ${phase}: label text unchanged`);
+      assert.equal(info.color, palette.muted, `${tag} ${phase}: ${label} uses neutral foregroundMuted, not accent green`);
+      assert.notEqual(info.color, palette.accent, `${tag} ${phase}: ${label} never borrows accent green`);
+      assert.equal(info.fontWeight, '400', `${tag} ${phase}: ${label} is regular 400, never bold 600`);
+      assert.equal(info.background, palette.transparent, `${tag} ${phase}: ${label} keeps a light transparent background at rest`);
+      assert.equal(info.borderWidth, '0px', `${tag} ${phase}: ${label} has no accent frame`);
+      assert.ok(info.fontSize >= 10 && info.fontSize <= 14, `${tag} ${phase}: ${label} keeps its restrained small type (${info.fontSize}px)`);
+      if (entry.width === 390) assert.ok(info.height >= 44, `${tag} ${phase}: ${label} keeps the 44px coarse-pointer touch target (${info.height})`);
+      else assert.ok(info.height >= 28, `${tag} ${phase}: ${label} keeps the desktop hit area (${info.height})`);
+    };
+
+    // Resting state: both the attention pagination and idle toggle are quiet.
+    let moreRest = await readQuietButton(page, '显示更多');
+    let showAllRest = await readQuietButton(page, '查看全部 (3 个空闲)');
+    assertQuiet(moreRest, '显示更多', 'rest');
+    assertQuiet(showAllRest, '查看全部 (3 个空闲)', 'rest');
+    const moreGeoRest = await readQuietBlockGeometry(page, '显示更多');
+    assert.ok(moreGeoRest?.guide && moreGeoRest.guide.width === 1, `${tag}: 1px guide stays behind 显示更多`);
+    assert.ok(moreGeoRest.button.top >= moreGeoRest.guide.top && moreGeoRest.button.bottom <= moreGeoRest.guide.bottom + 0.75, `${tag}: guide spans 显示更多`);
+    assert.ok(Math.abs(moreGeoRest.guide.bottom - moreGeoRest.block.bottom) <= 0.75, `${tag}: guide reaches the expanded block bottom`);
+    assert.ok(moreGeoRest.gap >= 4 && moreGeoRest.gap <= 10, `${tag}: 6px block gap preserved (${moreGeoRest.gap})`);
+
+    // Hover: a faint neutral surface2 wash + foreground text; never accent.
+    await more.hover();
+    await settleFrames(page);
+    const moreHover = await readQuietButton(page, '显示更多');
+    assert.equal(moreHover.background, palette.surface2, `${tag}: hovering 显示更多 gives a faint neutral surface2 wash`);
+    assert.equal(moreHover.color, palette.foreground, `${tag}: hovering lifts 显示更多 text to foreground`);
+    assert.equal(moreHover.fontWeight, '400', `${tag}: hover never bolds 显示更多`);
+    assert.equal(moreHover.left, moreRest.left, `${tag}: hover feedback does not move or resize the hit area`);
+    assert.equal(moreHover.height, moreRest.height);
+    await page.mouse.move(1, 1);
+    await settleFrames(page);
+    let restored = await readQuietButton(page, '显示更多');
+    assert.equal(restored.background, palette.transparent, `${tag}: leaving 显示更多 returns to transparent`);
+    assert.equal(restored.color, palette.muted);
+
+    // Press feedback on the idle toggle, then release to expand through the real click.
+    await showAll.hover();
+    await page.mouse.down();
+    await settleFrames(page);
+    const pressed = await readQuietButton(page, '查看全部 (3 个空闲)');
+    assert.equal(pressed.background, palette.surface2, `${tag}: pressing 查看全部 gives the same faint neutral feedback`);
+    assert.equal(pressed.color, palette.foreground, `${tag}: pressed 查看全部 text gently lifts to foreground`);
+    assert.equal(pressed.fontWeight, '400', `${tag}: pressed text stays regular 400`);
+    assert.equal(pressed.left, showAllRest.left, `${tag}: pressed feedback keeps the hit area fixed`);
+    assert.equal(pressed.height, showAllRest.height);
+    await page.mouse.up();
+    await sessionRow(page, '历史空闲项2').waitFor({ state: 'visible' });
+    await page.mouse.move(1, 1);
+    await settleFrames(page);
+
+    // Expanded idle list: 收起空闲 is the same quiet text style; 显示更多 still paginates attention.
+    const collapse = page.getByRole('button', { name: '收起空闲', exact: true });
+    await collapse.waitFor({ state: 'visible' });
+    assertQuiet(await readQuietButton(page, '收起空闲'), '收起空闲', 'expanded');
+    assertQuiet(await readQuietButton(page, '显示更多'), '显示更多', 'expanded');
+    const collapseGeo = await readQuietBlockGeometry(page, '收起空闲');
+    assert.ok(collapseGeo?.guide && collapseGeo.guide.width === 1, `${tag}: 1px guide stays behind 收起空闲`);
+    assert.ok(collapseGeo.button.top >= collapseGeo.guide.top && collapseGeo.button.bottom <= collapseGeo.guide.bottom + 0.75, `${tag}: guide spans the expanded idle rows and 收起空闲 footer`);
+    assert.ok(Math.abs(collapseGeo.guide.bottom - collapseGeo.block.bottom) <= 0.75, `${tag}: expanded guide still reaches block bottom`);
+    assert.ok(collapseGeo.gap >= 4 && collapseGeo.gap <= 10, `${tag}: expanded block gap preserved (${collapseGeo.gap})`);
+    assert.equal(collapseGeo.guideColor, palette.border, `${tag}: guide keeps the neutral border token`);
+
+    await collapse.hover();
+    await settleFrames(page);
+    const collapseHover = await readQuietButton(page, '收起空闲');
+    assert.equal(collapseHover.background, palette.surface2, `${tag}: hovering 收起空闲 uses only the subtle neutral wash`);
+    assert.equal(collapseHover.color, palette.foreground);
+    assert.equal(collapseHover.fontWeight, '400');
+    await page.mouse.move(1, 1);
+    await settleFrames(page);
+    restored = await readQuietButton(page, '收起空闲');
+    assert.equal(restored.background, palette.transparent);
+    assert.equal(restored.color, palette.muted);
+    assert.equal(restored.fontWeight, '400');
+
+    // The restyled buttons still perform their original actions.
+    assert.equal(await page.getByRole('button', { name: '收起空闲', exact: true }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: '显示更多', exact: true }).count(), 1);
+    await more.click();
+    await sessionRow(page, '有新结果项6').waitFor({ state: 'visible' });
+    assert.equal(await page.getByRole('button', { name: '显示更多', exact: true }).count(), 0, `${tag}: clicking 显示更多 still reveals the remaining attention rows`);
+    assert.deepEqual(errors, [], `${tag}: no page errors in palette hover/press flow`);
+    await page.close();
+  }
+});
+
+const readToolbarChip = (page, label) => page.evaluate((label) => {
+  const node = [...document.querySelectorAll('[role="button"]')].find((candidate) => candidate.getAttribute('aria-label') === label);
+  if (!node) return null;
+  const text = node.querySelector('span');
+  if (!text) return null;
+  const style = getComputedStyle(node);
+  const textStyle = getComputedStyle(text);
+  const rect = node.getBoundingClientRect();
+  return {
+    label,
+    background: style.backgroundColor,
+    borderColor: style.borderTopColor,
+    borderWidth: style.borderTopWidth,
+    borderStyle: style.borderTopStyle,
+    color: textStyle.color,
+    fontWeight: textStyle.fontWeight,
+    width: rect.width,
+    height: rect.height,
+    left: rect.left,
+    top: rect.top,
+  };
+}, label);
+
+test('R70 palette: 顶部筛选/排序胶囊去绿框——选中态 surface2+中性 border+foreground，未选中透明+border+foregroundMuted；置顶 Pin 改 foregroundMuted（1280/390×浅/深）', { timeout: 300000 }, async () => {
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light' },
+    { width: 1280, height: 900, theme: 'dark' },
+    { width: 390, height: 844, theme: 'light' },
+    { width: 390, height: 844, theme: 'dark' },
+  ]) {
+    const tag = `${entry.width}-${entry.theme}`;
+    const palette = R70_PALETTES[entry.theme];
+    const now = Date.now();
+    const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+    const project = makeProject('p-r70-chips', '胶囊项目');
+    const pinnedWs = makeWorkspace(project, 'w-r70-pinned', 'running', { title: '置顶工作区', pinnedAt: iso(5), lastPromptAt: iso(5) });
+    const normalWs = makeWorkspace(project, 'w-r70-normal', 'running', { title: '普通工作区', lastPromptAt: iso(1) });
+    const agents = [
+      makeAgent(pinnedWs, 'r70-pin-run', { title: '置顶运行会话', status: 'running', lastActivityAt: iso(1) }),
+      makeAgent(normalWs, 'r70-normal-run', { title: '普通运行会话', status: 'running', lastActivityAt: iso(1) }),
+    ];
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height }, { hasTouch: entry.width === 390 });
+    await applyTheme(page, entry.theme);
+    if (entry.width !== 1280) await setFrameWidth(page, entry.width);
+    await seedAndMount(page, {
+      prefs: defaultPrefs({ viewMode: 'host', sort: 'recent', direction: 'desc', runningFirst: true }),
+      data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [pinnedWs, normalWs], agents },
+    });
+    await page.getByRole('button', { name: /^打开工作区 普通工作区，/ }).waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="sidebar-view-frame"] [data-icon="Pin"]').length >= 3);
+
+    const assertChip = (info, label, active, phase) => {
+      assert.ok(info, `${tag} ${phase}: chip ${label} exists`);
+      assert.equal(info.borderWidth, '1px', `${tag} ${phase}: ${label} keeps its soft 1px border`);
+      assert.equal(info.borderStyle, 'solid');
+      assert.equal(info.borderColor, palette.border, `${tag} ${phase}: ${label} border uses the neutral theme border token, never accent green`);
+      assert.notEqual(info.borderColor, palette.accent, `${tag} ${phase}: ${label} drops the glaring green frame`);
+      assert.ok(info.width > 0 && info.height > 0, `${tag} ${phase}: ${label} keeps its geometry`);
+      if (active) {
+        assert.equal(info.background, palette.surface2, `${tag} ${phase}: active ${label} uses the restrained surface2 layer`);
+        assert.equal(info.color, palette.foreground, `${tag} ${phase}: active ${label} uses neutral foreground text`);
+        assert.ok(info.fontWeight === '500' || info.fontWeight === '600', `${tag} ${phase}: active ${label} keeps a clear medium/semibold weight (${info.fontWeight})`);
+        assert.notEqual(info.background, palette.accent, `${tag} ${phase}: active ${label} is never filled with accent`);
+      } else {
+        assert.equal(info.background, palette.transparent, `${tag} ${phase}: inactive ${label} stays transparent`);
+        assert.equal(info.color, palette.muted, `${tag} ${phase}: inactive ${label} recedes to foregroundMuted`);
+        assert.equal(info.fontWeight, '400', `${tag} ${phase}: inactive ${label} stays regular weight`);
+      }
+      return info;
+    };
+    const chip = async (label, active, phase) => assertChip(await readToolbarChip(page, label), label, active, phase);
+
+    // Default preferences: host + recent desc + running-first are selected; status + name are not.
+    const hostActive = await chip('按主机', true, 'initial');
+    const statusIdle = await chip('按状态', false, 'initial');
+    const recentActive = await chip('最近 ↓', true, 'initial');
+    const nameIdle = await chip('名称', false, 'initial');
+    const runningActive = await chip('运行优先', true, 'initial');
+    assert.notEqual(hostActive.background, statusIdle.background, `${tag}: selected vs unselected differs by fill layer`);
+    assert.notEqual(hostActive.color, statusIdle.color, `${tag}: selected vs unselected differs by text tone`);
+    assert.notEqual(hostActive.fontWeight, statusIdle.fontWeight, `${tag}: selected vs unselected differs by weight`);
+    assert.equal(recentActive.height, nameIdle.height, `${tag}: sort chips keep identical row geometry`);
+    assert.equal(hostActive.height, runningActive.height, `${tag}: all toolbar chips keep one height`);
+
+    // Pin icon: section header + both pinned workspace copies (pinned section and
+    // its project group) are neutral now, so they never compete with status dots.
+    const pins = await page.evaluate(() => [...document.querySelectorAll('[data-testid="sidebar-view-frame"] [data-icon="Pin"]')].map((node) => ({ color: getComputedStyle(node).color })));
+    assert.equal(pins.length, 3, `${tag}: pinned section header and both pinned workspace copies still render their Pin icons (${pins.length})`);
+    for (const pin of pins) {
+      assert.equal(pin.color, palette.muted, `${tag}: pin icon recedes to neutral foregroundMuted instead of accent green`);
+      assert.notEqual(pin.color, palette.accent, `${tag}: pin icon never competes with semantic status colours`);
+    }
+
+    // Real clicks switch selection: every chip is verified in both active and inactive states.
+    await page.getByRole('button', { name: '按状态', exact: true }).click();
+    await page.waitForFunction(() => {
+      const node = [...document.querySelectorAll('[role="button"]')].find((candidate) => candidate.getAttribute('aria-label') === '按状态');
+      return Boolean(node) && getComputedStyle(node).backgroundColor !== 'rgba(0, 0, 0, 0)';
+    });
+    await chip('按状态', true, 'after view switch');
+    await chip('按主机', false, 'after view switch');
+    assert.equal(await page.getByRole('button', { name: '按状态', exact: true }).getAttribute('aria-selected'), null, `${tag}: toolbar semantics stay plain buttons`);
+
+    await page.getByRole('button', { name: '名称', exact: true }).click();
+    await page.getByRole('button', { name: '名称 ↑', exact: true }).waitFor({ state: 'visible' });
+    await chip('名称 ↑', true, 'name sort');
+    await chip('最近', false, 'name sort');
+
+    await page.getByRole('button', { name: '运行优先', exact: true }).click();
+    await page.waitForFunction(() => {
+      const node = [...document.querySelectorAll('[role="button"]')].find((candidate) => candidate.getAttribute('aria-label') === '运行优先');
+      return Boolean(node) && getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)';
+    });
+    await chip('运行优先', false, 'after toggling off');
+    assert.deepEqual(errors, [], `${tag}: no page errors in toolbar/pin palette flow`);
+    await page.close();
+  }
+});
+
+test('R70 palette: 语义色保留——官方状态图标与计数分子（运行蓝/等待青/待确认橙/出错红/有新结果绿点）、重命名保存主按钮与危险归档红钮不随收敛去色（1280×浅/深）', { timeout: 180000 }, async () => {
+  for (const entry of [
+    { width: 1280, height: 900, theme: 'light' },
+    { width: 1280, height: 900, theme: 'dark' },
+  ]) {
+    const tag = `1280-${entry.theme}`;
+    const palette = R70_PALETTES[entry.theme];
+    const now = Date.now();
+    const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+    const project = makeProject('p-r70-semantics', '语义项目');
+    const needsWs = makeWorkspace(project, 'w-r70-needs', 'needs_input', { title: '需处理工作区', lastPromptAt: iso(4) });
+    const errorWs = makeWorkspace(project, 'w-r70-error', 'failed', { title: '出错工作区', lastPromptAt: iso(3) });
+    const runWs = makeWorkspace(project, 'w-r70-run', 'running', { title: '运行工作区', lastPromptAt: iso(1) });
+    const agents = [
+      makeAgent(needsWs, 'r70-needs', { title: '待确认会话', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: iso(4) }),
+      makeAgent(errorWs, 'r70-failed', { title: '出错会话', status: 'error', requiresAttention: true, attentionReason: 'error', lastActivityAt: iso(3) }),
+      makeAgent(runWs, 'r70-running', { title: '运行中会话', status: 'running', lastActivityAt: iso(1) }),
+      makeAgent(runWs, 'r70-waiting', { title: '等待中会话', status: 'idle', backgroundWork: { count: 1 }, lastActivityAt: iso(2) }),
+      makeAgent(runWs, 'r70-unread', { title: '有新结果会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(3) }),
+    ];
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height });
+    await applyTheme(page, entry.theme);
+    await seedAndMount(page, {
+      prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [runWs.ref.key] }),
+      data: { hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }], projects: [project], workspaces: [needsWs, errorWs, runWs], agents },
+    });
+    await sessionRow(page, '有新结果会话').waitFor({ state: 'visible' });
+
+    // Official workspace glyphs and count numerators keep their semantic hues.
+    assert.equal((await workspaceRowCount(page, '需处理工作区'))?.spans[0].color, palette.warning, `${tag}: needs-input count numerator stays warning orange`);
+    assert.equal((await workspaceRowCount(page, '出错工作区'))?.spans[0].color, palette.danger, `${tag}: failed count numerator stays danger red`);
+    assert.equal((await workspaceRowCount(page, '运行工作区'))?.spans[0].color, palette.running, `${tag}: running count numerator stays running blue`);
+    const workspaceGlyphs = await page.evaluate(() => {
+      const read = (title) => {
+        const button = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${title}，`));
+        if (!button) return null;
+        const alert = button.querySelector('[data-icon="AlertCircle"]');
+        const x = button.querySelector('[data-icon="X"]');
+        const spinner = button.querySelector('[data-activity-indicator="true"]');
+        return {
+          alertColor: alert ? getComputedStyle(alert).color : null,
+          errorBackground: x?.parentElement ? getComputedStyle(x.parentElement).backgroundColor : null,
+          spinnerColor: spinner ? getComputedStyle(spinner).borderTopColor : null,
+        };
+      };
+      return { needs: read('需处理工作区'), error: read('出错工作区'), running: read('运行工作区') };
+    });
+    assert.equal(workspaceGlyphs.needs?.alertColor, palette.warning, `${tag}: official needs-input workspace glyph stays warning orange`);
+    assert.equal(workspaceGlyphs.error?.errorBackground, palette.danger, `${tag}: official failed workspace glyph stays danger red`);
+    assert.equal(workspaceGlyphs.running?.spinnerColor, palette.running, `${tag}: official running workspace spinner stays running blue`);
+
+    // Official session glyphs: running blue spinner, waiting cyan Clock, new-result green dot.
+    const runningRow = await sessionRow(page, '运行中会话').evaluate((row) => {
+      const spinner = row.querySelector('[data-activity-indicator="true"]');
+      return { spinner: row.querySelectorAll('[data-activity-indicator="true"]').length, color: spinner ? getComputedStyle(spinner).borderTopColor : null };
+    });
+    assert.equal(runningRow.spinner, 1);
+    assert.equal(runningRow.color, palette.running, `${tag}: running session spinner stays running blue`);
+    const waitingVisual = await readSessionVisual(page, '等待中会话');
+    assert.ok(waitingVisual.icons.includes('Clock'));
+    assert.equal(waitingVisual.clockColor, palette.waiting, `${tag}: waiting session Clock stays calm cyan`);
+    const unreadRow = await sessionRow(page, '有新结果会话').evaluate((row) => {
+      const dot = row.querySelector('[data-testid="session-new-result-dot"]');
+      return { dots: row.querySelectorAll('[data-testid="session-new-result-dot"]').length, background: dot ? getComputedStyle(dot).backgroundColor : null };
+    });
+    assert.equal(unreadRow.dots, 1);
+    assert.equal(unreadRow.background, palette.accent, `${tag}: new-result green dot keeps its accent colour`);
+
+    // Rename primary "保存" stays accent-filled.
+    await page.getByRole('button', { name: '会话操作 运行中会话', exact: true }).click();
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+    const renameInput = page.getByRole('textbox', { name: '重命名会话', exact: true });
+    await renameInput.waitFor({ state: 'visible' });
+    await renameInput.fill('运行中会话（已改名）');
+    const save = page.getByRole('button', { name: '保存', exact: true });
+    await save.waitFor({ state: 'visible' });
+    const saveStyle = await save.evaluate((node) => { const s = getComputedStyle(node); const t = node.querySelector('span'); return { background: s.backgroundColor, borderColor: s.borderTopColor, color: getComputedStyle(t).color }; });
+    assert.equal(saveStyle.background, palette.accent, `${tag}: rename 保存 primary button keeps its accent fill`);
+    assert.equal(saveStyle.borderColor, palette.accent);
+    assert.equal(saveStyle.color, palette.accentForeground, `${tag}: rename 保存 keeps accentForeground label`);
+    await renameInput.press('Escape');
+    await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
+
+    // Archive danger button stays red.
+    await page.getByRole('button', { name: '工作区操作 运行工作区', exact: true }).click();
+    await page.getByRole('menuitem', { name: '归档工作区', exact: true }).click();
+    const archive = page.getByRole('button', { name: '归档', exact: true });
+    await archive.waitFor({ state: 'visible' });
+    const archiveStyle = await archive.evaluate((node) => { const s = getComputedStyle(node); const t = node.querySelector('span'); return { background: s.backgroundColor, borderColor: s.borderTopColor, color: getComputedStyle(t).color }; });
+    assert.equal(archiveStyle.background, palette.danger, `${tag}: archive danger button keeps statusDanger red fill`);
+    assert.equal(archiveStyle.borderColor, palette.danger);
+    assert.equal(archiveStyle.color, palette.accentForeground, `${tag}: archive danger button keeps its contrasting label`);
+    assert.deepEqual(errors, [], `${tag}: no page errors in semantic colour flow`);
+    await page.close();
+  }
 });

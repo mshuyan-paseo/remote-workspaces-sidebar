@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-23`（派单 152-A：SDK `@getpaseo/plugin`/`client`/`protocol` 精确对齐 `0.22.3`，运行底线保持 `>=0.22.2`；派单 153 / R47 工作区下一级会话、REQ-07，r6 紧凑确认框按授权发布 v0.11.0；派单 160 R8 只推功能分支 `feat/session-status-rollup`；本批 R160 追加一至四合并定稿：保留左移对齐／官方非空闲列表／置顶/主机/项目/状态标题改为会话求和，最终以官方 `deriveAgentStateBucket` + 每台在线主机公开完整会话订阅作为唯一状态源，删除自写映射/父子推导/有效状态合成。仅推功能分支 `feat/session-status-rollup`，不合 dev、不发版、不升级主机、不删文件；主控 r9-fix 复核另起提交：目录类内自动退避重连（1/2/5/10/30秒，成功后清零，离线卸载取消）、连接失效时按精简 updatedAt 新鲜度改由官方函数重算、翻页不覆盖建立后实时更新、完整翻页后才清消失快照、snapshot 缺 entries 不回落首屏；工作区标题一律600，会话仍400。）
+- 最后更新：`2026-12-23`（派单 172 / R70：基于 `v0.12.3` `ffd4de7` 收敛侧边栏整体配色并发布 `v0.12.4`；新增 REQ-10，同步修订 REQ-09 视觉口径。次级展开/收起文字按钮与置顶图钉改为中性 `foregroundMuted`，筛选/排序胶囊选中态改为 `surface2` 填充＋中性 `border`＋`foreground`；官方状态图标/计数分子、有新结果绿点、重命名保存主按钮与危险归档红钮全部保留。此前往期记录：派单 152-A：SDK `@getpaseo/plugin`/`client`/`protocol` 精确对齐 `0.22.3`，运行底线保持 `>=0.22.2`；派单 153 / R47 工作区下一级会话、REQ-07，r6 紧凑确认框按授权发布 v0.11.0；派单 160 R8 只推功能分支 `feat/session-status-rollup`；本批 R160 追加一至四合并定稿：保留左移对齐／官方非空闲列表／置顶/主机/项目/状态标题改为会话求和，最终以官方 `deriveAgentStateBucket` + 每台在线主机公开完整会话订阅作为唯一状态源，删除自写映射/父子推导/有效状态合成。仅推功能分支 `feat/session-status-rollup`，不合 dev、不发版、不升级主机、不删文件；主控 r9-fix 复核另起提交：目录类内自动退避重连（1/2/5/10/30秒，成功后清零，离线卸载取消）、连接失效时按精简 updatedAt 新鲜度改由官方函数重算、翻页不覆盖建立后实时更新、完整翻页后才清消失快照、snapshot 缺 entries 不回落首屏；工作区标题一律600，会话仍400。）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -264,7 +264,7 @@
   1. **默认态不变**：展开工作区默认只显示官方非done行；全部空闲工作区展开后不自动列done行，只显示可点击的 `查看全部 (N 个空闲)`。N为当前默认树中隐藏的空闲总数（官方`done`，含idle/closed/initializing/已读error等，沿用`sessionStateBucket`）。只有会话总数>0才有箭头；零会话无箭头/无按钮，既有不变量不改。旧不可点击静态文本与`workspace-hidden-idle-notice`节点彻底移除；工作区行ARIA计数仍报告隐藏空闲总数。
   2. **点击展开**：`workspace-show-idle-toggle` 是真实`button`，正常态文字与aria均`查看全部 (N 个空闲)`，点击后切换为`收起空闲`；只列当前工作区所有可见空闲会话（后台偏好已生效后的可见集），用正常`SessionRow`：官方灰色`Circle`空闲图标/可读“空闲”aria、点击打开会话、右侧“…”菜单全部可用（打开/复制ID/重命名/归档，重命名对done行打开预填且Esc可用）。再点`收起空闲`只移除done行，恢复默认非空闲展示且按钮回到查看全部，不折叠工作区。点击按钮不修改展开偏好、不修改任何会话状态/标题，不乐观制造宿主数据。
   3. **模型加法而非替换**：`WorkspaceSessionsView.withIdleTree`是完整可见集（非done+done）的增量树，默认`listedTree`保持只非done；无done时与listedTree同一引用。排序复用`buildSessionTree`官方桶/时间/ID及真实父子关系：默认被提升的running child在显示空闲后回到done父节点下正常缩进；每个可见会话恰好出现一次，无重复无丢失；计数仍取`summaryAll`。搜索`matchedTree`/`searchListedTree`保持不变：标题命中done仍自动列出无需点击；工作区自身命中但部分done标题不命中时若N>0，按钮可显式查看全部（展开用withIdleTree）。临时展开状态绑定当前搜索词scope，查询改变或清空搜索即重置为默认；在原展开空闲状态下直接折叠工作区，`SessionList`卸载重置；再次展开仍默认只列非空闲。状态不写偏好。
-  4. **视觉/触控/引导线**：按钮复用“显示更多”克制文字风格（accent色、小号加粗11px级、透明背景非大色块、左对齐会话文本列），`minHeight`走`rowMinimumHeight(compact,coarse)`：粗指针/真机触控≥44px、常规桌面≥28px；浅/深主题accent可读。展开块继续由同一`workspace-session-block`包住全部行与底部按钮，1px `theme.colors.border`引导线绝对`top:0/bottom:0`自动贯穿默认按钮、展开后的全部空闲行+收起按钮；块后仍固定6px间距。空闲行状态图标与工作区图标同列（中心差≤1px），会话右侧“…”包括空闲行同列（左缘差≤0.75px），既有工作区…固定计数列/标题字重/行高/点击热区不回归。
+  4. **视觉/触控/引导线**：按钮复用“显示更多”克制文字风格，R70/v0.12.4 起统一为 `foregroundMuted` 中性色、常规 `400` 字重、11px 级小号、透明背景非大色块、左对齐会话文本列（旧 v0.12.3 的 accent 绿与加粗已按 REQ-10 收敛；悬停/按下仅以微弱中性 `surface2` 底与 `foreground` 文字反馈）。`minHeight`走`rowMinimumHeight(compact,coarse)`：粗指针/真机触控≥44px、常规桌面≥28px；浅/深主题 `foregroundMuted` 均可读。展开块继续由同一`workspace-session-block`包住全部行与底部按钮，1px `theme.colors.border`引导线绝对`top:0/bottom:0`自动贯穿默认按钮、展开后的全部空闲行+收起按钮；块后仍固定6px间距。空闲行状态图标与工作区图标同列（中心差≤1px），会话右侧“…”包括空闲行同列（左缘差≤0.75px），既有工作区…固定计数列/标题字重/行高/点击热区不回归。
   5. **与“显示更多”分页衔接**：显示更多仍只限制官方attention顶层根>5；所有done根免限额，因此查看全部总是列出全部空闲根，不绕过/重置现有关注分页；纯模型与真实Chromium均覆盖7条attention+3条done：默认运行中+前5attention；点查看全部→同上+全部3done，仍余2attention可显示更多，无重复；再点显示更多→全部11行一次且仅一次；收起空闲→保留已展开的全部8非空闲行，只移除done。父子树/状态动态变化时根据实际可用性重置临时state，避免无空闲后残留偷偷自动展开。
 - 验证级别：`auto`
 - 自动化验证：
@@ -274,6 +274,23 @@
   - `tests/browser/ui.test.mjs` :: `R-ShowAllIdle: 展开工作区用可点击“查看全部 (N 个空闲)”取代静态提示；默认仅非空闲，点击列出官方done行（灰空闲图标/可打开/菜单含重命名），再点收起；引导线与块后间距贯穿按钮及空闲行，图标与…同列；折叠重置；全空闲同样适用；1280/390×浅深`
   - `tests/browser/ui.test.mjs` :: `R-ShowAllIdle pagination: 7 completed-unread roots trigger 显示更多; 查看全部 reveals all three exempt idle rows while keeping attention pagination, then 显示更多 reveals remaining two; no duplicate/lost rows and 收起空闲 removes only idle again`
 - 严格红基线：旧v0.12.2导出树运行新测试，纯模型3/3失败（`withIdleTree`不存在），真实Chromium2/2失败（旧静态`workspace-hidden-idle-notice`仍存在/无查看全部按钮）；日志 `fix-153/show-all-idle-red-baseline.log`。新码绿并四组合截图至 `fix-153/evidence-show-all-idle/`；真机iPhone物理屏/触感为device-only，390使用`hasTouch:true`粗指针真实Chromium44px热区模拟。
+### REQ-10：侧边栏整体配色收敛调优（R70 / 派单 172，v0.12.4，基于 v0.12.3 `ffd4de7`）
+- 状态：`active`
+- 来源：用户 iPhone 真机查看 `v0.12.3` 后反馈：“我觉得‘查看全部’、‘几个空闲’、‘收起空闲’这些字用绿色有点过于扎眼，我不希望它吸引太多的目光。我觉得整体风格的配色你应该调一下。”
+- 原始需求：侧边栏只收敛过多亮色噪音，把视觉焦点还给会话标题与真正的状态图标/计数，所有次级操作与导航筛选退居克制的有机中性灰层级，贴合 Paseo 原生极简质感；保留全部功能、布局、热区与对齐，不误删语义彩色。
+- 验收场景与真实宿主契约：
+  1. **次级折叠/展开文字按钮去绿**：`client/host-tree-view.tsx` 的 `查看全部 (N 个空闲)`、`收起空闲`、`显示更多` 不再使用 `theme.colors.accent` 与 `fontWeight:"600"`；静止态为 `foregroundMuted` 常规 `400` 字重、小号 11px 级、透明背景、无边框；悬停或按下仅轻提亮为 `foreground` 文字与微弱中性 `surface2` 底，释放/移出恢复。真实 Chromium 计算样式在 1280/390 × 浅/深四组合验证静止、悬停、按下、恢复，深色不再出现亮绿 `rgb(74,222,128)`、浅色不再出现 `rgb(22,163,74)`；触控热区粗指针 ≥44px、桌面 ≥28px，1px `border` 引导线贯穿按钮/空闲行、块后 6px 间距、左对齐会话文本列与原有真实点击展开/收起/分页行为全部不变。
+  2. **顶部筛选/排序胶囊去绿框、改中性分层**：`ToolbarChip` 的 `按主机`、`按状态`、`最近/最近↓/最近↑`、`名称/名称↓/名称↑`、`运行优先` 不再出现 accent 描边。选中态使用 `backgroundColor: theme.colors.surface2` + `borderColor: theme.colors.border` + `color: theme.colors.foreground` + 半粗 `fontWeight:"600"`；未选中态透明底 + 同一柔和中性 `border` + `foregroundMuted` + `400`。浅色下选中为浅灰面深色字、未选中透明白底灰字；深色下选中为 `#374151` 中性面亮字、未选中透明明底灰字，选中/未选中在填充层、文字色与字重上均可一眼区分且不刺眼。真实点击切换视图/排序方向/运行优先后每个胶囊的选中与未选中态都被计算样式断言，几何未改。
+  3. **置顶图钉中性化**：置顶分区标题与每个置顶工作区副本的 `<Icon name="Pin" .../>` 由 `accent` 改为 `foregroundMuted`，三处图钉在浅/深主题均为中性灰，不与会话状态圆点/官方状态色争色。
+  4. **明确保留的语义彩色**：会话与工作区官方状态图标及分组/工作区计数分子色继续使用官方映射（运行中蓝、等待中青、待确认橙、出错红），有新结果的 7px 绿点继续使用 `theme.colors.accent`；重命名对话框“保存”主按钮继续 accent 填充 + `accentForeground` 标签；工作区/会话归档与项目移除等危险确认按钮继续 `statusDanger` 红底 + `accentForeground` 标签。`CountBadge` 官方映射与既有 `indicatorColor`/`indicatorVisual`/`sessionCountColor` 不改。
+  5. **布局/层级不变量**：所有行高、工作区标题一律 600、会话标题 400、官方灰色空闲 `Circle`、引导线 1px 与 6px 块后间距、右侧“…”同列、图标同列、触控热区、菜单与对话框布局全部保持；只替换视觉令牌，不删功能、不改偏好结构、不改宿主 SDK/依赖/最低版本。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/browser/ui.test.mjs` :: `R70 palette: 次级文字按钮去绿`
+  - `tests/browser/ui.test.mjs` :: `R70 palette: 顶部筛选/排序胶囊去绿框`
+  - `tests/browser/ui.test.mjs` :: `R70 palette: 语义色保留`
+  - `tests/browser/ui.test.mjs` :: `R-ShowAllIdle: 展开工作区用可点击`
+- 先红后绿证据：在旧 `v0.12.3` `ffd4de7` 生产代码上运行新增三条 R70 真实 Chromium 用例，2 条新约束失败（`显示更多` 仍为 `rgb(22,163,74)`/`600`，`按主机` 仍为 accent 绿框 `rgb(22,163,74)`），语义色保留守卫 1 条通过；红基线日志 `artifacts/self-check-133/fix-172/red-r70.log`。实现后三条 R70 与两条 REQ-09 真实浏览器用例全绿；改前/改后 1280 与 390 × 浅/深截图与其余证据在 `artifacts/self-check-133/fix-172/`（不入 Git）。
 ## 非目标与显式取舍
 
 - 只使用公开插件 API，不依赖 Paseo 内部状态、React Fiber 或 DOM 结构（客户端跨 RN/Web）。
@@ -306,3 +323,4 @@
 - `2026-12-23`（派单160 / R47 R9-fix，主控看过 r9 截图与 `7ed0e49` 后指出两处必修，另起提交；仅推功能分支 `feat/session-status-rollup`，不合 dev/main、不发版、不升级主机、不删文件、不改其他仓库）：**①订阅失败自动恢复（阻塞）**。`OfficialAgentStateDirectory` 将期望在线集合 `desiredHostIds` 与实际连接 `hosts` 分开；首次 list、后续页或订阅 error 时仅失效当前连接，主机仍期望在线则由目录类自动重建：每主机至多一个待执行计时器，退避 1,000→2,000→5,000→10,000→30,000ms，此后每30,000ms；完整成功（订阅建立且全部 cursor 页翻完）才清零；离线/卸载取消计时，旧连接 generation/stopped 隔离迟到 snapshot/update/error；不轮询、不逐会话 refresh。连接有效期间完整快照始终权威不闪空闲；失效期间最后已知完整快照仅在不旧于精简 updatedAt 时沿用，精简严格更新则用同一官方 `deriveAgentStateBucket` 按精简字段重算；wire v1 保留 updatedAt。翻页不覆盖建连后实时更新（同 updatedAt 不同 waitingOn 或 remove）；完整翻完才清掉不存在旧快照，中途失败不清理；snapshot entries 缺失忽略，不拿旧首屏回落。**②工作区标题加粗**。派单“保持现有加粗”前提有误：源码实为选中600/未选中活动500/其余400；本批统一工作区标题一律600，会话标题仍400，选中继续 surface2背景、未选中保留原生 rowTint/透明，前景色不变，桌面/移动一致。测试先红后绿：`tests/r9-reconnect.test.mjs` 7条旧码7红、新码7绿；真实 Chromium 计算样式旧码2红、新码全绿；同步 REQ-07 绑定140条；完整门禁与重拍列表/对齐/分组三类390与桌面浅深截图见 `report-153-r3.md` r9-fix 节。
 - `2026-12-23`（R9-ui-fix / v0.12.1 用户新报界面缺陷，先于会话重命名单独提交）：有可见会话总数>0即始终显示箭头含全空闲，展开显示可见“另有 N 个空闲未列出”提示；展开块在箭头列用现有 border 令牌画1px引导线贯穿至块末并留6px块后间距；工作区右侧计数槽固定宽右对齐且零会话保留空槽，1、3/5、10/25等各行…左缘同列；不改图标同列、标题字重、行高热区。先红 `red-r9-fix-ui-hierarchy.log` 后绿，真实Chromium390/1280浅深截图四张见报告。
 - `2026-12-23`（R-ShowAllIdle / v0.12.3，用户iPhone真机体验反馈，基于已发布v0.12.2独立分支 feat/show-all-idle）：移除底部不可点击静态“另有 N 个空闲未列出”；默认展开仍只列非空闲，底部改真实accent文字按钮“查看全部 (N 个空闲)”/“收起空闲”，点击用正常SessionRow显示/收起全部官方done会话，全空闲工作区同样点按钮才列。模型新增withIdleTree完整唯一父子树；折叠/搜索词变化重置临时态，搜索命中done自动展示不变；与attention显示更多分页正交，不重不漏；引导线贯穿按钮+空闲行，图标与…同列，390粗指针≥44px。先红后绿，1280/390浅深截图见报告。
+- `2026-12-23`（派单 172 / R70，基于 `v0.12.3` `ffd4de7` 新建 `feat/palette-refinement`，发布 `v0.12.4`）：**侧边栏整体配色收敛**。用户 iPhone 真机反馈“查看全部/几个空闲/收起空闲”绿色过扎眼；新增 REQ-10 并修订 REQ-09 视觉口径。`client/host-tree-view.tsx` 新增共享 `QuietTextButton`：`查看全部 (N 个空闲)`/`收起空闲`/`显示更多` 静止态 `foregroundMuted`+`400` 字重+透明底，悬停或按下 `surface2`/`foreground` 轻微反馈；`ToolbarChip` 去 `accent` 描边，选中 `surface2`+中性 `border`+`foreground`+`600`，未选中透明+中性 `border`+`foregroundMuted`+`400`；置顶分区标题与工作区行 `Pin` 图标改 `foregroundMuted`。官方状态图标/计数分子、有新结果绿点、重命名保存主按钮与危险归档/移除红钮全部保留，布局/热区/引导线/6px 间距/字重/对齐不变。测试替身 `tests/browser/host.jsx` 的 `Pressable` 补齐 `onPressIn/onPressOut/onHoverIn/onHoverOut` 转发以真实验证按压/悬停；旧测试仅把 `R-ShowAllIdle` 中硬编码旧视觉 `fontWeight === '600'` 同步为 `400` 并增补 `foregroundMuted` 断言，未削弱任何功能/布局断言。先红：旧 `ffd4de7` 上新三条 R70 真实 Chromium 用例 2 红 1 绿（语义色保留守卫本就为真），红基线 `fix-172/red-r70.log`；实现后 R70 三条 + REQ-09 两条全绿。改前/改后 1280 与 390 × 浅/深截图在 `fix-172/screenshots/before|after/`（不入 Git）。

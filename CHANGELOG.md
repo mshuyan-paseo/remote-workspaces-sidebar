@@ -2,6 +2,17 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased
+
+### R70 / 派单 172：侧边栏整体配色收敛调优（基于 v0.12.3 `ffd4de7`）
+
+- **用户反馈与目标**：iPhone 真机查看 v0.12.3 后指出“查看全部”“几个空闲”“收起空闲”等绿色文字过于扎眼、不希望吸引太多目光，要求调整整体风格配色。核心原则：让视觉焦点回到会话标题与真正的状态图标/计数，所有次级操作与导航筛选退居克制的有机中性灰，贴合 Paseo 原生极简质感；只收敛过多亮色噪音，保留全部功能、布局、热区与对齐。
+- **次级展开/收起文字按钮去绿**：`client/host-tree-view.tsx` 新增共享 `QuietTextButton`，`查看全部 (N 个空闲)`、`收起空闲`、`显示更多` 去掉 `theme.colors.accent` 与 `fontWeight:"600"`；静止态改为 `foregroundMuted` + 常规 `400` 字重 + 小号 11px 级透明底无边框，仍左对齐会话文本列；悬停或按下仅轻提亮到 `foreground` 文字与微弱 `surface2` 底色，移出/释放恢复，绝不抢会话行目光。粗指针触控热区 ≥44px、桌面 ≥28px、1px `border` 引导线贯穿按钮与空闲行、块后 6px 间距、展开/收起/分页全部逻辑不变。
+- **筛选/排序胶囊去绿框改中性分层**：`ToolbarChip`（按主机 / 按状态 / 最近 / 名称 / 运行优先）不再使用 accent 描边。选中态为 `backgroundColor: surface2` + 柔和中性 `borderColor: border` + 中性 `foreground` + `fontWeight:"600"`；未选中态透明底 + 同一柔和 `border` + `foregroundMuted` + `400`。浅色主题选中为浅灰面深色半粗字、深色主题选中为 `#374151` 中性面亮字，两种主题下选中/未选中都一眼可辨且不刺眼不花哨。
+- **置顶图钉中性化**：置顶分区标题与置顶工作区行的 `<Icon name="Pin" .../>` 由 `accent` 改为 `foregroundMuted`，不再与官方状态圆点争色。
+- **明确保留的语义彩色**：官方会话/工作区状态图标及计数分子（运行中蓝、等待中青、待确认橙、出错红）、有新结果 7px 绿点、重命名对话框“保存”主按钮（accent 填充 + accentForeground）、危险归档/移除按钮（statusDanger 红底 + accentForeground）全部保留未动；`CountBadge`/`indicatorColor`/`indicatorVisual`/`sessionCountColor` 映射不改。所有行高、工作区标题 600 / 会话标题 400、灰色空闲 Circle、图标与右侧“…”同列、菜单与对话框布局均不变。
+- **测试与文档同步**：新增三条 R70 真实 Chromium 计算样式用例（1280/390 × 浅/深，覆盖静止/悬停/按下/恢复与真实点击切换、Pin 中性、语义色保留）；测试替身 `tests/browser/host.jsx` 的 `Pressable` 补齐 `onPressIn/onPressOut/onHoverIn/onHoverOut` 转发。旧 `R-ShowAllIdle` 用例中唯一硬编码旧视觉的 `fontWeight === '600'` 断言同步为 `400` 并新增 `foregroundMuted` 断言，未削弱任何功能/布局断言。同步 `REQUIREMENTS.md`（新增 REQ-10、修订 REQ-09 第 4 条视觉口径）与 `OVERVIEW.md` 配色层级。严格先红后绿：旧 v0.12.3 `ffd4de7` 上新用例 2 红 1 绿（红基线日志 `artifacts/self-check-133/fix-172/red-r70.log`，语义色守卫本就为真），实现后三条 R70 + 两条 REQ-09 全绿；改前/改后桌面 1280 与手机 390 × 浅深两套主题截图保存 `artifacts/self-check-133/fix-172/screenshots/before|after/`（均不入 Git）。本次为补丁版本 v0.12.4，不升级主机插件、不重启正式 Paseo、不改依赖/宿主底线。
+
 ## v0.12.3（2026-12-23）
 
 ### R-ShowAllIdle：展开工作区后按需查看全部空闲会话
