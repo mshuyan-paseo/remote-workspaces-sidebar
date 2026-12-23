@@ -85,6 +85,7 @@ function runSidebarQuery({
   prefs,
   activeWorkspaceKeys,
   queryText,
+  sessionSummaries,
 }) {
   const terms = parseSearchTerms(queryText);
   const hostLabelMap = new Map(hosts.map((h) => [h.serverId, h.label]));
@@ -125,6 +126,7 @@ function runSidebarQuery({
     workspaceGroups,
     projectIndicatorGroups,
     searchTerms: terms,
+    workspaceSessionSummaries: sessionSummaries,
   });
 }
 
@@ -153,7 +155,7 @@ test("groups projects and workspaces by host, keeping empty and offline hosts", 
 
   assert.equal(tree.length, 3);
   assert.equal(tree[0].host.label, "Linux VM");
-  assert.equal(tree[0].workspaceCount, 1);
+  assert.equal(tree[0].projects.reduce((count, project) => count + project.workspaceRefs.length, 0), 1);
   assert.equal(tree[1].host.label, "公司-pc");
   assert.equal(tree[1].projects.length, 2);
   assert.deepEqual(
@@ -181,7 +183,7 @@ test("filters out background and archiving workspaces", () => {
     queryText: "",
   });
 
-  assert.equal(tree[0].workspaceCount, 1);
+  assert.equal(tree[0].projects.reduce((count, project) => count + project.workspaceRefs.length, 0), 1);
   assert.deepEqual(
     tree[0].projects[0].workspaceRefs.map((r) => r.id),
     ["ws-visible"],
@@ -438,7 +440,7 @@ test("builds cross-host top pinned refs and non-pinned status sections in fixed 
   );
 });
 
-test("aggregates active counts and highest severity per project, host, and pinned section", () => {
+test("R160 addendum 3: sums member SessionSummary objects per project/host and keeps native severity only for glyphs", () => {
   const hosts = [
     { serverId: "h1", label: "公司-pc", status: "online" },
     { serverId: "h2", label: "家-pc", status: "offline" },
@@ -446,68 +448,87 @@ test("aggregates active counts and highest severity per project, host, and pinne
   const p1 = makeProject("h1", "p1", "alpha");
   const p2 = makeProject("h1", "p2", "beta");
   const p3 = makeProject("h2", "p3", "empty");
-
-  const workspaces = [
-    makeWorkspace("h1", p1, "ws1", { indicator: "running", pinnedAt: "2026-12-01T00:00:00Z" }),
-    makeWorkspace("h1", p1, "ws2", { indicator: "needs_input" }),
-    makeWorkspace("h1", p1, "ws3", { indicator: "done" }),
-    makeWorkspace("h1", p1, "ws-bg-active", { indicator: "running", background: true }),
-    makeWorkspace("h1", p2, "ws4", { indicator: "done", pinnedAt: "2026-12-02T00:00:00Z" }),
-    makeWorkspace("h1", p2, "ws5", { indicator: "attention" }),
-  ];
-
+  const ws1 = makeWorkspace("h1", p1, "ws1", { indicator: "running", pinnedAt: "2026-12-01T00:00:00Z" });
+  const ws2 = makeWorkspace("h1", p1, "ws2", { indicator: "needs_input" });
+  const ws3 = makeWorkspace("h1", p1, "ws3", { indicator: "done" });
+  const hiddenBg = makeWorkspace("h1", p1, "ws-bg-active", { indicator: "running", background: true });
+  const ws4 = makeWorkspace("h1", p2, "ws4", { indicator: "done", pinnedAt: "2026-12-02T00:00:00Z" });
+  const ws5 = makeWorkspace("h1", p2, "ws5", { indicator: "attention" });
+  const workspaces = [ws1, ws2, ws3, hiddenBg, ws4, ws5];
+  const summary = (total, active, running, leadKind, idle) => ({ total, active, running, leadKind, idle });
+  const summaries = new Map([
+    [ws1.ref.key, summary(3, 2, 1, "running", 1)],
+    [ws2.ref.key, summary(2, 1, 0, "needs_input", 1)],
+    [ws3.ref.key, summary(4, 0, 0, null, 4)],
+    [hiddenBg.ref.key, summary(99, 98, 98, "needs_input", 0)],
+    [ws4.ref.key, summary(1, 0, 0, null, 1)],
+    [ws5.ref.key, summary(2, 0, 0, null, 0)],
+  ]);
   const fullTree = runSidebarQuery({
     hosts,
     projects: [p1, p2, p3],
     workspaces,
     prefs: defaultHostTreePreferences(),
     queryText: "",
+    sessionSummaries: summaries,
   });
 
   const h1 = fullTree[0];
-  assert.equal(h1.workspaceCount, 5);
-  assert.equal(h1.activeCount, 3);
-  assert.equal(h1.indicator, "needs_input");
-
+  assert.deepEqual(h1.sessionSummary, summary(12, 3, 1, "needs_input", 7), "host = sum of its member workspaces' displayed summaries");
+  assert.equal("workspaceCount" in h1, false);
+  assert.equal("activeCount" in h1, false);
+  assert.equal("indicator" in h1, false, "workspace-glyph severity aggregation is not a header number anymore");
   const projAlpha = h1.projects.find((p) => p.projectRef.id === "p1");
   const projBeta = h1.projects.find((p) => p.projectRef.id === "p2");
-  assert.equal(projAlpha.workspaceRefs.length, 3);
-  assert.equal(projAlpha.activeCount, 2);
-  assert.equal(projAlpha.indicator, "needs_input");
-  assert.equal(projBeta.workspaceRefs.length, 2);
-  assert.equal(projBeta.activeCount, 1);
+  assert.deepEqual(projAlpha.sessionSummary, summary(9, 3, 1, "needs_input", 6), "alpha = ws1+ws2+ws3 only; hidden background workspace is excluded by existing membership rules");
+  assert.equal(projAlpha.indicator, "needs_input", "project glyph still follows the native workspace status metadata");
+  assert.deepEqual(projBeta.sessionSummary, summary(3, 0, 0, null, 1));
   assert.equal(projBeta.indicator, "attention");
+  for (const project of h1.projects) {
+    const rows = project.workspaceRefs.map((ref) => summaries.get(ref.key) ?? summary(0, 0, 0, null, 0));
+    const summed = rows.reduce((acc, row) => ({
+      total: acc.total + row.total,
+      active: acc.active + row.active,
+      running: acc.running + row.running,
+      idle: acc.idle + row.idle,
+    }), { total: 0, active: 0, running: 0, idle: 0 });
+    assert.equal(project.sessionSummary.total, summed.total, "header total equals the sum of its member workspace rows");
+    assert.equal(project.sessionSummary.active, summed.active, "header numerator equals the sum of its member workspace rows");
+  }
 
   const h2 = fullTree[1];
-  assert.equal(h2.workspaceCount, 0);
-  assert.equal(h2.activeCount, 0);
-  assert.equal(h2.indicator, "done");
-  assert.equal(h2.projects[0].activeCount, 0);
+  assert.deepEqual(h2.sessionSummary, summary(0, 0, 0, null, 0), "empty host has zero sessions, not a workspace number");
+  assert.deepEqual(h2.projects[0].sessionSummary, summary(0, 0, 0, null, 0), "empty trailing project contributes zero sessions");
+  assert.equal("activeCount" in h2.projects[0], false);
 
-  // Search narrows both workspaceCount and activeCount consistently.
+  // Search narrows membership first; header sums follow exactly the remaining member rows.
   const filteredTree = runSidebarQuery({
     hosts,
     projects: [p1, p2, p3],
     workspaces,
     prefs: defaultHostTreePreferences(),
     queryText: "beta",
+    sessionSummaries: summaries,
   });
   assert.equal(filteredTree.length, 1);
-  assert.equal(filteredTree[0].workspaceCount, 2);
-  assert.equal(filteredTree[0].activeCount, 1);
-  assert.equal(filteredTree[0].indicator, "attention");
+  assert.deepEqual(filteredTree[0].sessionSummary, summary(3, 0, 0, null, 1), "beta only: ws4 0/1 + ws5 attention-only 0/2");
+  assert.equal(filteredTree[0].projects[0].workspaceRefs.length, 2);
 
-  // Pinned active group counts only active pinned workspaces.
-  const activePinnedQuery = createCollectionQuery();
-  const activePinnedGroups = activePinnedQuery(workspaces, {
-    where: (ws) => isVisibleWorkspace(ws, defaultHostTreePreferences()) && Boolean(ws.pinnedAt) && isActiveWorkspace(ws),
-    orderBy: (a, b) => compareIndicatorSeverity(a.indicator, b.indicator),
-    groupBy: (ws) => ({ key: "pinned", title: ws.indicator }),
+  // Pinned and status groups are plain member subsets of the same projection: their sums reuse the same SessionSummary objects.
+  const merged = createCollectionQuery()(workspaces, {
+    where: (ws) => isVisibleWorkspace(ws, defaultHostTreePreferences()),
+    orderBy: (a, b) => compareWorkspaceSnapshots(a, b, defaultHostTreePreferences()),
+    groupBy: (ws) => workspaceGroupKeys(ws),
   });
-  assert.equal(activePinnedGroups[0]?.items.length ?? 0, 1);
-  assert.equal(activePinnedGroups[0]?.title, "running");
+  const views = partitionWorkspaceGroups(merged);
+  assert.equal("activePinnedCount" in views, false);
+  assert.equal("pinnedIndicator" in views, false);
+  const pinnedMemberSummaries = views.pinnedRefs.map((ref) => summaries.get(ref.key));
+  const pinnedTotal = pinnedMemberSummaries.reduce((acc, row) => ({ total: acc.total + row.total, active: acc.active + row.active }), { total: 0, active: 0 });
+  assert.deepEqual(pinnedMemberSummaries.map((row) => row.total), [3, 1], "pinned = ws1 running 2/3 + ws4 done 0/1 → 2/4");
+  assert.deepEqual(pinnedTotal, { total: 4, active: 2 });
+  assert.equal(compareIndicatorSeverity(views.projectIndicatorGroups.find((g) => g.key === p1.ref.key).title, "needs_input"), 0);
 });
-
 test("text size preference defaults to auto, survives legacy or invalid documents, and scales from a 13px design base", () => {
   assert.equal(defaultHostTreePreferences().textSize, "auto");
   assert.equal(hostTreePreferencesSchema.parse({ viewMode: "status" }).textSize, "auto");
@@ -787,14 +808,14 @@ test("background workspace remains visible when showBackgroundWorkspaces is off 
     queryText: "",
   });
 
-  assert.equal(tree[0].workspaceCount, 2);
+  assert.equal(tree[0].projects[0].workspaceRefs.length, 2);
   assert.deepEqual(
     tree[0].projects[0].workspaceRefs.map((r) => r.id),
     ["ws-bg", "ws-normal"],
   );
 });
 
-test("native waiting drives runningFirst sorting, severity and project/host aggregation", () => {
+test("native waiting drives runningFirst sorting and project indicator aggregation", () => {
   const hosts = [
     { serverId: "h1", label: "Host1", status: "online" },
     { serverId: "h2", label: "Host2", status: "online" },
@@ -820,12 +841,12 @@ test("native waiting drives runningFirst sorting, severity and project/host aggr
   const h1 = tree.find((section) => section.host.serverId === "h1");
   const h2 = tree.find((section) => section.host.serverId === "h2");
   assert.ok(h1 && h2);
-  // The project keeps its native waiting indicator; the host takes the most severe child.
+  // The project keeps its native waiting indicator; there is no per-host indicator/count field anymore.
   assert.equal(h1.projects.find((p) => p.projectRef.id === "p1").indicator, "waiting");
   assert.equal(h1.projects.find((p) => p.projectRef.id === "p2").indicator, "running");
-  assert.equal(h1.indicator, "running");
   assert.equal(h2.projects[0].indicator, "waiting");
-  assert.equal(h2.indicator, "waiting");
+  assert.equal("indicator" in h1, false);
+  assert.deepEqual(h1.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
 
   // runningFirst ranks running above waiting; a project's projects stay grouped.
   const alpha = h1.projects.find((p) => p.projectRef.id === "p1");
@@ -859,8 +880,7 @@ test("assembleHostTree aggregates native waiting from project group metadata wit
 
   assert.equal(tree.length, 1);
   assert.equal(tree[0].projects[0].indicator, "waiting");
-  assert.equal(tree[0].indicator, "waiting");
-  assert.equal(tree[0].activeCount, 0, "active counts stay owned by projectIndicatorGroups");
+  assert.deepEqual(tree[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 }, "no workspace count fallback: without session summaries the header has zero sessions");
 });
 
 test("encodeProjectGroupMeta always carries the workspace's native indicator", () => {
@@ -956,7 +976,6 @@ test("workspaceProjectRef and workspaceGroupKeys never dereference a null projec
     { key: "project:__projectless__:h2", title: encodeProjectGroupMeta(pinnedActive) },
     { key: "pinned", title: "needs_input" },
     { key: "active-project:__projectless__:h2:needs_input", title: "needs_input" },
-    { key: "active-pinned:needs_input", title: "needs_input" },
   ]);
 
   // Regular workspaces keep the exact pre-0.21.4 keys.
@@ -1012,23 +1031,21 @@ test("assembleHostTree groups projectless workspaces per host under the fixed �
   assert.equal(free.projectRef.key, "__projectless__:h1");
   assert.equal(free.projectRef.hostId, "h1");
   assert.deepEqual(free.workspaceRefs.map((ref) => ref.id).sort(), ["ws-f1", "ws-f2"]);
-  assert.equal(free.activeCount, 1);
+  assert.deepEqual(free.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
   assert.equal(free.indicator, "running");
   // Projectless workspaces never mix into the unassigned syncing placeholder.
   assert.equal(h1.projects.some((section) => section.kind === "unassigned"), false);
   const real = h1.projects.find((section) => section.kind === "project");
   assert.equal(real.projectRef.id, "p1");
-  assert.equal(h1.workspaceCount, 3);
-  assert.equal(h1.activeCount, 1);
-  assert.equal(h1.indicator, "running");
+  assert.equal(h1.projects.reduce((count, section) => count + section.workspaceRefs.length, 0), 3);
+  assert.deepEqual(h1.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
 
   const h2 = tree.find((section) => section.host.serverId === "h2");
   assert.equal(h2.projects.length, 1);
   assert.equal(h2.projects[0].kind, "projectless");
   assert.equal(h2.projects[0].projectRef.key, "__projectless__:h2");
-  assert.equal(h2.projects[0].activeCount, 1);
   assert.equal(h2.projects[0].indicator, "needs_input");
-  assert.equal(h2.indicator, "needs_input");
+  assert.deepEqual(h2.projects[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
 });
 
 test("projectless groups fall back to group metadata when no indicator groups are supplied", () => {
@@ -1045,11 +1062,11 @@ test("projectless groups fall back to group metadata when no indicator groups ar
   });
   assert.equal(tree[0].projects[0].kind, "projectless");
   assert.equal(tree[0].projects[0].indicator, "waiting");
-  assert.equal(tree[0].projects[0].activeCount, 0, "active counts stay owned by projectIndicatorGroups");
-  assert.equal(tree[0].indicator, "waiting");
+  assert.deepEqual(tree[0].projects[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
+  assert.equal("indicator" in tree[0], false);
 });
 
-test("unassigned placeholder groups keep live active counts from the ORIGINAL project key", () => {
+test("unassigned placeholder groups keep native severity from the ORIGINAL project key and session sums from member rows", () => {
   const hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
   const p1 = makeProject("h1", "p1", "repo");
   const running = makeWorkspace("h1", p1, "ws-run", { indicator: "running" });
@@ -1074,8 +1091,7 @@ test("unassigned placeholder groups keep live active counts from the ORIGINAL pr
   assert.equal(placeholder.kind, "unassigned");
   assert.equal(placeholder.projectRef.id, "__unassigned__");
   assert.equal(placeholder.fallbackDisplayName, "未分组工作区（同步中）");
-  assert.equal(placeholder.activeCount, 1, "the rewritten placeholder key must not zero the active count");
+  assert.deepEqual(placeholder.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
   assert.equal(placeholder.indicator, "running");
-  assert.equal(tree[0].activeCount, 1);
-  assert.equal(tree[0].indicator, "running");
+  assert.deepEqual(tree[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
 });

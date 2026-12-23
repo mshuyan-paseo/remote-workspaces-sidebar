@@ -298,7 +298,7 @@ test("ui-structure: empty directory renders the empty state without crashing", a
   await unmountStructure(renderer);
 });
 
-test("ui-structure: a cross-host running child never overrides the parent's native waiting indicator", async () => {
+test("ui-structure: native workspace waiting stays authoritative; an official-done parent is hidden while the remote running child stays listed", async () => {
   resetHarness();
   const parentProject = makeProject("p1", "演示项目");
   const childProject = makeProject("p2", "远端项目", "h2");
@@ -337,9 +337,9 @@ test("ui-structure: a cross-host running child never overrides the parent's nati
 
   assert.equal(textNodes(renderer, "等待中").length, 0, "R160: the parent keeps its native waiting indicator and Clock, without the removed default text badge");
   assert.equal(
-    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 父工作区，等待中，0 个活跃，共 1 个会话").length,
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 父工作区，等待中，0 个活跃，共 1 个会话，另有 1 个空闲未列出").length,
     1,
-    "the parent row reads its native waiting state plus the visible session count",
+    "native waiting glyph stays; official-done parent is counted in the denominator and announced as hidden idle, never promoted to an active row",
   );
   for (const legacyLabel of ["跨主机运行中", "跨主机待确认"]) {
     assert.equal(
@@ -477,14 +477,17 @@ test("ui-structure: projectless workspaces render the fixed 独立工作区 grou
   harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
   harness.clientState.projects = [project];
   harness.clientState.workspaces = [normal, free];
+  harness.clientState.agents = [
+    makeAgent(free, "free-running", { title: "独立运行会话", status: "running", lastActivityAt: new Date().toISOString() }),
+  ];
 
   const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
   assertCleanStructure(renderer.toJSON());
   assert.ok(textNodes(renderer, "独立工作区一").length >= 1, "the projectless workspace row renders");
   assert.equal(
-    renderer.root.findAllByProps({ accessibilityLabel: "切换分组 独立工作区，1 活跃，共 1 个" }).length,
+    renderer.root.findAllByProps({ accessibilityLabel: "切换分组 独立工作区，1 个活跃，共 1 个会话" }).length,
     1,
-    "the projectless group header renders with its live active count",
+    "the projectless group header sums official session states (1 running / 1 total), not workspace counts",
   );
   // Only the real project keeps the icon, the + button and the ··· menu.
   assert.equal(renderer.root.findAllByType("ProjectIcon" as any).length, 1);
@@ -756,7 +759,7 @@ test("ui-structure: a host without archive warnings archives on the first confir
   await unmountStructure(renderer);
 });
 
-test("ui-structure: REQ-07 workspace arrow toggles only sessions and session rows render tokens with closed as idle", async () => {
+test("ui-structure: REQ-07 official non-done rows only — running listed with spinner, closed/idle done rows omitted, totals and hidden-idle notice kept", async () => {
   resetHarness();
   const project = makeProject("p1", "演示项目");
   const workspace = makeWorkspace(project, "运行工作区", "running");
@@ -799,9 +802,9 @@ test("ui-structure: REQ-07 workspace arrow toggles only sessions and session row
   assertCleanStructure(renderer.toJSON());
   assert.equal(textNodes(renderer, "个会话 ·").length, 0, "R160: the old second-line summary text is gone");
   assert.equal(
-    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 运行工作区，运行中，1 个活跃，共 3 个会话").length,
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 运行工作区，运行中，1 个活跃，共 3 个会话，另有 2 个空闲未列出").length,
     1,
-    "R160: visible sessions are counted as active/total on the workspace row (running 1 of 3 visible; hidden background helper excluded)",
+    "R160 addendum 2/4: visible official running counts as active, closed and idle are official done hidden from the list but kept in total with the idle notice; hidden background helper excluded",
   );
   assert.ok(!textNodes(renderer, "后台会话").length, "background sessions are hidden by default");
   assert.equal(
@@ -821,28 +824,22 @@ test("ui-structure: REQ-07 workspace arrow toggles only sessions and session row
         typeof node.props.accessibilityLabel === "string" &&
         node.props.accessibilityLabel.startsWith("打开会话 "),
     );
-  assert.equal(sessionPressables().length, 3, "expanding renders exactly the three visible sessions");
-  assert.ok(textNodes(renderer, "未命名会话").length >= 1, "blank titles fall back to 未命名会话");
-  assert.ok(textNodes(renderer, "刚刚").length >= 3, "relative time is shown on every visible row");
+  assert.equal(sessionPressables().length, 1, "expanding renders only the official non-done running row; closed/idle done rows are omitted");
+  assert.equal(sessionPressables()[0]!.props.accessibilityLabel, "打开会话 运行会话，运行中，刚刚");
+  assert.equal(textNodes(renderer, "休眠会话").length, 0, "closed done row is not rendered");
+  assert.equal(textNodes(renderer, "未命名会话").length, 0, "idle blank-title row is omitted, not rendered as an idle placeholder");
   assert.ok(saves.length >= 1);
   assert.deepEqual(saves[0]!.values.expandedWorkspaceSessions, [workspace.ref.key]);
   assert.equal(saves[0]!.values.showBackgroundSessions, false);
-  assert.equal(saves[0]!.values.showBackgroundWorkspaces, false);
 
-  const runRow = renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开会话 运行会话，运行中，刚刚")[0]!;
-  assert.ok(runRow.findAllByType("ActivityIndicator" as any).length >= 1, "running sessions use the live spinner");
-  const closedRow = renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开会话 休眠会话，空闲，刚刚")[0]!;
-  const closedIcons = closedRow.findAll((node) => String(node.type) === "Icon").map((node) => node.props.name);
-  assert.ok(closedIcons.includes("Circle"), "closed sessions use the neutral idle circle");
-  for (const finished of ["X", "Check", "AlertCircle"]) {
-    assert.ok(!closedIcons.includes(finished), `closed must not render ${finished}`);
-  }
-  assert.equal(closedRow.findAllByType("ActivityIndicator" as any).length, 0);
+  const runRow = sessionPressables()[0]!;
+  assert.ok(runRow.findAllByType("ActivityIndicator" as any).length >= 1, "running session uses the live spinner");
+  assert.equal(runRow.findAll((node: any) => String(node.type) === "Icon" && node.props.name === "Circle").length, 0, "no done row reuses the neutral idle circle here");
   await act(async () => {
-    closedRow.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+    runRow.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
   });
   assert.equal(openedAgents.length, 1);
-  assert.equal(openedAgents[0].id, "agent-closed");
+  assert.equal(openedAgents[0].id, "agent-run");
 
   const workspaceMain = renderer.root.findAll(
     (node) => String(node.type) === "Pressable" && typeof node.props.accessibilityLabel === "string" && node.props.accessibilityLabel.startsWith("打开工作区 运行工作区"),

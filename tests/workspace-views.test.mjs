@@ -107,11 +107,6 @@ function legacyViews(workspaces, prefs, terms) {
       orderBy: severity,
       groupBy: (ws) => ({ key: ws.project.key, title: ws.indicator }),
     }),
-    activePinnedGroups: query()(workspaces, {
-      where: (ws) => visible(ws) && Boolean(ws.pinnedAt) && ws.indicator !== "done",
-      orderBy: severity,
-      groupBy: (ws) => ({ key: "pinned", title: ws.indicator }),
-    }),
   };
 }
 
@@ -142,10 +137,10 @@ test("the merged single projection yields the same five views as the former five
     indicatorSummary(views.projectIndicatorGroups),
     indicatorSummary(legacy.projectIndicatorGroups),
   );
-  const legacyActivePinned = legacy.activePinnedGroups[0];
-  assert.equal(views.activePinnedCount, legacyActivePinned?.items.length ?? 0);
-  assert.equal(views.pinnedIndicator, legacyActivePinned?.title ?? "done");
-  assert.equal(views.pinnedIndicator, "failed", "the most severe active pinned indicator (running vs failed) wins");
+  assert.equal("activePinnedCount" in views, false, "old workspace-count fields are deleted; headers sum sessions instead");
+  assert.equal("pinnedIndicator" in views, false);
+  assert.equal(indicatorSummary(views.projectIndicatorGroups).get("srv_a:project:a1").title, "needs_input");
+  assert.equal(indicatorSummary(views.projectIndicatorGroups).get("srv_a:project:a2").title, "failed", "pinned active workspaces still feed native project severity");
 });
 
 test("the merged projection keeps its results when the search changes", () => {
@@ -169,7 +164,7 @@ test("the merged projection keeps its results when the search changes", () => {
   }
 });
 
-test("an active pinned workspace feeds the merged projection with its native indicator", () => {
+test("an active pinned workspace feeds project indicator metadata but no workspace-count view", () => {
   const prefs = defaultHostTreePreferences();
   const active = makeWorkspace("srv_a", projectA1, "w9", { indicator: "running", pinnedAt: "2026-12-01T00:00:00Z" });
   const merged = createCollectionQuery()([active], {
@@ -178,8 +173,9 @@ test("an active pinned workspace feeds the merged projection with its native ind
     groupBy: (ws) => workspaceGroupKeys(ws),
   });
   const views = partitionWorkspaceGroups(merged);
-  assert.equal(views.activePinnedCount, 1);
-  assert.equal(views.pinnedIndicator, "running");
+  assert.deepEqual(views.pinnedRefs, [active.ref]);
+  assert.equal("activePinnedCount" in views, false);
+  assert.equal("pinnedIndicator" in views, false);
   assert.deepEqual(views.projectIndicatorGroups, [
     { key: active.project.key, title: "running", color: null, items: [active.ref] },
   ]);
@@ -275,7 +271,7 @@ test("projectless group keys survive the merged partition even though they conta
   ]);
   assert.deepEqual(views.statusGroups.map((group) => group.key), ["running"]);
   assert.deepEqual(views.pinnedRefs, []);
-  assert.equal(views.activePinnedCount, 0);
+  assert.equal("activePinnedCount" in views, false);
 });
 
 test("projectless and project workspaces share one projection without cross-contamination", () => {

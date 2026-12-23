@@ -1,21 +1,29 @@
 /**
  * R47 (dispatch 153) — pure model for sessions listed under each workspace.
  *
- * `useAgents({ groupBy })` is the only session subscription the tree may hold,
- * and the public projection returns `Group<AgentRef>` (refs only). The public
+ * `useAgents({ groupBy })` is the light row/title projection, and its public
  * `Group.title` channel carries a compact JSON selection of the immutable
- * `PluginAgentSnapshot` exactly like `encodeProjectGroupMeta` already does for
- * workspace groups, so every row can render status, title, relative time and
- * parent links without per-row `useAgent` subscriptions.
+ * `PluginAgentSnapshot` (refs only on the group). R160 addendum 4 joins that
+ * projection with the official complete-snapshot directory in
+ * `official-agent-state.ts`; status is only `deriveAgentStateBucket`'s result.
  *
  * No DOM, React Native or Paseo runtime import: this module is safe in the
  * client bundle, React Native and plain `node --test`.
  */
 import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import type { AgentRef, WorkspaceRef } from "@getpaseo/plugin/client";
+import { getWorkspaceStateBucketPriority } from "@getpaseo/protocol/agent-state-bucket";
+import {
+  agentStateKey,
+  deriveOfficialAgentBucket,
+  deriveReducedSessionBucket,
+  type OfficialAgentSnapshot,
+  type OfficialAgentStateBucket,
+} from "./official-agent-state.ts";
 
 export const UNTITLED_SESSION_LABEL = "未命名会话";
-export const SESSION_IDLE_LIMIT = 5;
+/** R160 addendum 2: "显示更多" exists only for completed-unread rows beyond five. */
+export const SESSION_UNREAD_LIMIT = 5;
 export const MAX_SESSION_INDENT_DEPTH = 2;
 export const SESSION_ARCHIVE_UNKNOWN_MESSAGE = "归档结果未知，未自动重发，请刷新核对会话状态。";
 
@@ -40,13 +48,12 @@ export interface SessionRowSnapshot {
   readonly requiresAttention: boolean;
   readonly attentionReason: SessionAttentionReason | null;
   /**
-   * R160: effective status computed once by `rollupSessionStatuses` over the
-   * full host-qualified parent/child forest. Present only when a passive base
-   * kind is overridden to `waiting` because a descendant is still in progress;
-   * absent means the base mapping already is the effective kind. Every
-   * consumer goes through `sessionStatusKind`.
+   * R160 addendum 4: the official `WorkspaceStateBucket` for this row, attached
+   * by `decorateSessionStates` from `deriveAgentStateBucket` (complete snapshot
+   * when known, otherwise reduced fields). Every consumer goes through
+   * `sessionStateBucket`.
    */
-  readonly rollupKind?: SessionStatusKind;
+  readonly stateBucket?: SessionStatusKind;
 }
 
 export interface SessionGroupDescriptor {
@@ -206,251 +213,80 @@ export function sessionDisplayTitle(session: Pick<SessionRowSnapshot, "title">):
   return trimmed ? trimmed : UNTITLED_SESSION_LABEL;
 }
 
-export type SessionStatusKind = "needs_attention" | "error" | "running" | "waiting" | "initializing" | "new_result" | "idle";
+/**
+ * R160 addendum 4: the six official Paseo state buckets. There is no plugin
+ * lifecycle mapping, no parent/child rollup and no seventh/legacy kind.
+ */
+export type SessionStatusKind = OfficialAgentStateBucket;
+export type SessionStateMap = ReadonlyMap<string, OfficialAgentSnapshot>;
 
-type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason" | "backgroundWork"> & {
-  readonly rollupKind?: SessionStatusKind;
-};
+type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason" | "backgroundWork" | "stateBucket">;
+
+const decoratedRowCache = new WeakMap<SessionRowSnapshot, { readonly bucket: SessionStatusKind; readonly row: SessionRowSnapshot }>();
 
 /**
- * Single status mapping for icons, labels, ordering, row budget and summary.
- *
- * Lifecycle (`idle`/`closed`) only says whether the agent is loaded. Attention
- * semantics are independent of that:
- * - permission-class reasons (and unknown future reasons) are warning-level
- *   `needs_attention`; legacy `requiresAttention` without a reason is also kept
- *   visible as `needs_attention`;
- * - lifecycle `error` or an `error` reason is `error`;
- * - plain `running` / `initializing` keep their existing kinds (a still-running
- *   turn outranks a finished notification that has not been read yet);
- * - counted public `backgroundWork.count > 0` is active waiting: it follows
- *   running and precedes generic finished attention/initializing, exactly as
- *   the host's `isWaitingOnAnything` check precedes `requiresAttention`.
- *   `PluginAgentSnapshot` has no public `waitingOn` field, so only the public
- *   `backgroundWork.count` (already projected by the host through
- *   `countedBackgroundWork`) is read here; no internal/raw daemon state is read;
- * - `finished` + `requiresAttention` is the quiet `new_result` unread marker;
- * - remaining idle/closed rows are neutral `idle`, never error or done.
- *
- * Real 0.22.3 host values are `finished | error | permission | null`. Native
- * `deriveAgentStateBucket` makes permission/pending approval `needs_input`,
- * unread error `failed`, and other attention (`finished`) the generic
- * `attention` bucket rendered as "Ready to review" — not a failure/warning.
+ * The single sidebar status: official bucket attached from the complete
+ * snapshot, or the same official function over reduced fields when complete
+ * data has not arrived for this host+agent yet. No parent/child derivation.
  */
-function baseSessionStatusKind(session: SessionStatusSource): SessionStatusKind {
-  const reason: string | null = typeof session.attentionReason === "string" ? session.attentionReason : null;
-  // Permission/input requests are warning-level. Unknown reasons are never
-  // swallowed: they fall here as needs-attention as well.
-  if (reason !== null && reason !== "finished" && reason !== "error") return "needs_attention";
-  if (reason === "error" || session.status === "error") return "error";
-  const backgroundCount = Number(session.backgroundWork?.count ?? 0);
-  const waitingOnPublicBackground = Number.isFinite(backgroundCount) && backgroundCount > 0;
-  if (session.status === "running") {
-    // Keep the legacy no-reason attention warning; real host running+finished
-    // (or any known reason) stays running even when background work remains.
-    return session.requiresAttention && reason === null ? "needs_attention" : "running";
-  }
-  // Legacy/generic signal with no reason is the plugin's warning stand-in for
-  // generic attention. Host waiting precedes that generic attention bucket.
-  if (session.requiresAttention && reason === null) return waitingOnPublicBackground ? "waiting" : "needs_attention";
-  // Host deriveAgentStateBucket order after running: waitingOn/backgroundWork
-  // → waiting, before generic requiresAttention (finished unread). Because the
-  // public snapshot exposes no waitingOn, backgroundWork.count is the only
-  // public waiting signal available here.
-  if (waitingOnPublicBackground) return "waiting";
-  if (session.status === "initializing") return "initializing";
-  if (reason === "finished") return session.requiresAttention ? "new_result" : "idle";
-  if (session.requiresAttention) return "needs_attention";
-  return "idle";
+export function sessionStateBucket(session: SessionStatusSource): SessionStatusKind {
+  return session.stateBucket ?? deriveReducedSessionBucket(session);
 }
 
 /**
- * R160 single status result for every consumer (icon, label, ordering, budget,
- * summary, count). A row decorated by `rollupSessionStatuses` exposes its
- * effective kind; every other input is mapped from its own public fields.
+ * Attaches the official bucket to each row exactly once per (row, bucket):
+ * - complete snapshot known → `deriveAgentStateBucket` over its full fields;
+ * - otherwise → the same function over the public reduced fields.
+ * While a light projection is newer than its last known complete snapshot the
+ * stale complete snapshot is kept as "last known" (never flashes reduced idle
+ * before a waitingOn/pending-permission update arrives). Unchanged bucket keeps
+ * the cached decorated row identity so only the affected workspace re-renders.
  */
-export function sessionStatusKind(session: SessionStatusSource): SessionStatusKind {
-  return session.rollupKind ?? baseSessionStatusKind(session);
-}
-
-/** Effective kinds that mean live work is still going on (R160). Error is not in progress. */
-const IN_PROGRESS_KINDS: ReadonlySet<SessionStatusKind> = new Set<SessionStatusKind>([
-  "needs_attention",
-  "running",
-  "waiting",
-  "initializing",
-]);
-
-export interface SessionStatusRollup {
-  /** Effective kind per host-qualified `sessionKey(hostId, id)` for every input row. */
-  readonly kindByKey: ReadonlyMap<string, SessionStatusKind>;
-  /** Same rows in the same order; only rows whose effective kind differs from their base are decorated copies. */
-  readonly rows: readonly SessionRowSnapshot[];
-}
-
-interface DecoratedRowCacheEntry {
-  readonly base: SessionStatusKind;
-  readonly effective: SessionStatusKind;
-  readonly row: SessionRowSnapshot;
-}
-
-const decoratedRowCache = new WeakMap<SessionRowSnapshot, DecoratedRowCacheEntry>();
-
-function decorateSessionRow(
-  row: SessionRowSnapshot,
-  base: SessionStatusKind,
-  effective: SessionStatusKind,
-): SessionRowSnapshot {
-  const previous = decoratedRowCache.get(row);
-  if (previous && previous.base === base && previous.effective === effective) return previous.row;
-  let result: SessionRowSnapshot;
-  if (effective === base) {
-    if (row.rollupKind === undefined) {
-      result = row;
-    } else {
-      const { rollupKind: _dropped, ...plain } = row;
-      result = Object.freeze(plain as SessionRowSnapshot);
-    }
-  } else if (row.rollupKind === effective) {
-    result = row;
-  } else {
-    result = Object.freeze({ ...row, rollupKind: effective });
-  }
-  decoratedRowCache.set(row, { base, effective, row: result });
-  return result;
-}
-
-/**
- * R160: derives every session's effective status in one linear, iterative pass
- * over the complete host-qualified parent/child graph.
- *
- * - The index covers all rows given here: every host, every workspace, and
- *   hidden background rows. Callers pass the full `useAgents` projection, never
- *   one workspace's visible subset.
- * - A session keeps `needs_attention`, `error` or `running` even when it has
- *   live descendants. Any other base kind (idle, new_result, initializing, or
- *   already waiting on public background work) becomes `waiting` when any
- *   descendant is still in progress: effective `running`, `initializing`,
- *   `waiting` or `needs_attention`. Descendants that are error, new_result,
- *   idle/closed or archived do not count.
- * - Parent pointers may form cycles (including a self-parent). Leaf peeling
- *   finalizes every acyclic subtree bottom-up; each remaining directed cycle is
- *   then resolved as one unit, so no traversal can loop and no recursion grows
- *   with depth.
- * - The returned decorated rows are cached per input row object: unchanged
- *   rows keep their identity and memoized components do not re-render.
- */
-export function rollupSessionStatuses(rows: readonly SessionRowSnapshot[]): SessionStatusRollup {
-  const count = rows.length;
-  const kindByKey = new Map<string, SessionStatusKind>();
-  if (count === 0) return { kindByKey, rows: Object.freeze([]) };
-
-  const keys = new Array<string>(count);
-  const indexByKey = new Map<string, number>();
-  const base = new Array<SessionStatusKind>(count);
-  for (let index = 0; index < count; index += 1) {
-    const row = rows[index]!;
-    keys[index] = sessionKey(row.hostId, row.id);
-    indexByKey.set(keys[index]!, index);
-    base[index] = baseSessionStatusKind(row);
-  }
-
-  // Every row has at most one parent edge; parent addresses are host-qualified.
-  const parentIndex = new Int32Array(count).fill(-1);
-  const pendingChildren = new Int32Array(count);
-  for (let index = 0; index < count; index += 1) {
-    const parent = rows[index]!.parentAgent;
-    if (!parent) continue;
-    const parentAt = indexByKey.get(sessionKey(parent.hostId, parent.id));
-    if (parentAt === undefined) continue;
-    parentIndex[index] = parentAt;
-    pendingChildren[parentAt] += 1;
-  }
-
-  const effective = new Array<SessionStatusKind>(count);
-  const subtreeActive = new Uint8Array(count);
-  // OR of finalized children's subtreeActive, accumulated before a parent resolves.
-  const childActive = new Uint8Array(count);
-  const finalize = (index: number, hasActiveDescendant: boolean): void => {
-    const own = base[index]!;
-    const override =
-      hasActiveDescendant && (own === "idle" || own === "new_result" || own === "initializing");
-    const kind: SessionStatusKind = override ? "waiting" : own;
-    effective[index] = kind;
-    subtreeActive[index] = IN_PROGRESS_KINDS.has(kind) || hasActiveDescendant ? 1 : 0;
-  };
-
-  // Kahn leaf peeling from children up to parents. Rows left with pending
-  // children afterwards are exactly the members of directed parent cycles.
-  const queue: number[] = [];
-  for (let index = 0; index < count; index += 1) {
-    if (pendingChildren[index] === 0) queue.push(index);
-  }
-  let head = 0;
-  while (head < queue.length) {
-    const index = queue[head++]!;
-    finalize(index, childActive[index] === 1);
-    const parentAt = parentIndex[index]!;
-    if (parentAt === -1) continue;
-    if (subtreeActive[index] === 1) childActive[parentAt] = 1;
-    pendingChildren[parentAt] -= 1;
-    if (pendingChildren[parentAt] === 0) queue.push(parentAt);
-  }
-
-  const cycleSeen = new Uint8Array(count);
-  for (let start = 0; start < count; start += 1) {
-    if (pendingChildren[start] === 0 || cycleSeen[start] === 1) continue;
-    const members: number[] = [];
-    let current = start;
-    while (current !== -1 && cycleSeen[current] === 0) {
-      cycleSeen[current] = 1;
-      members.push(current);
-      current = parentIndex[current]!;
-    }
-    // Either an external active subtree feeds the cycle, or one member is
-    // itself in progress. In both cases every member has a live descendant
-    // (possibly through another member); otherwise none of them does.
-    let cycleActive = false;
-    for (const member of members) {
-      if (childActive[member] === 1 || IN_PROGRESS_KINDS.has(base[member]!)) {
-        cycleActive = true;
-        break;
-      }
-    }
-    for (const member of members) finalize(member, cycleActive);
-  }
-
-  const decorated = new Array<SessionRowSnapshot>(count);
-  for (let index = 0; index < count; index += 1) {
-    const kind = effective[index]!;
-    kindByKey.set(keys[index]!, kind);
-    decorated[index] = decorateSessionRow(rows[index]!, base[index]!, kind);
-  }
-  return { kindByKey, rows: Object.freeze(decorated) };
+export function decorateSessionStates(
+  rows: readonly SessionRowSnapshot[],
+  fullStates?: SessionStateMap | null,
+): readonly SessionRowSnapshot[] {
+  if (rows.length === 0) return rows;
+  return rows.map((row) => {
+    const complete = fullStates?.get(agentStateKey(row.hostId, row.id));
+    const bucket = complete ? deriveOfficialAgentBucket(complete) : deriveReducedSessionBucket(row);
+    const previous = decoratedRowCache.get(row);
+    if (previous && previous.bucket === bucket) return previous.row;
+    const decorated = Object.freeze({ ...row, stateBucket: bucket });
+    decoratedRowCache.set(row, { bucket, row: decorated });
+    return decorated;
+  });
 }
 
 const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {
-  needs_attention: "需处理",
-  error: "出错",
+  needs_input: "需处理",
+  failed: "出错",
   running: "运行中",
   waiting: "等待中",
-  initializing: "启动中",
-  new_result: "有新结果",
-  idle: "空闲",
+  attention: "有新结果",
+  done: "空闲",
 };
 
 export function sessionStatusLabel(session: SessionStatusSource): string {
-  return SESSION_STATUS_LABELS[sessionStatusKind(session)];
+  return SESSION_STATUS_LABELS[sessionStateBucket(session)];
 }
 
 /**
- * Plain idle/closed rows and quiet new-result rows count against the recent-five
- * budget. Active waiting (like running/initializing/attention/error) is exempt:
- * it is still live work, so it neither occupies nor hides behind idle slots.
+ * R160 addendum 2: an expanded workspace lists every official bucket except
+ * `done` (idle; includes closed, initializing and already-read error rows as
+ * official does). The decision reads only the one official bucket.
  */
-export function sessionIsIdleLimited(session: SessionStatusSource): boolean {
-  const kind = sessionStatusKind(session);
-  return kind === "idle" || kind === "new_result";
+export function sessionIsListed(session: SessionStatusSource): boolean {
+  return sessionStateBucket(session) !== "done";
+}
+
+/**
+ * Only official `attention` (有新结果, completed unread) roots consume one of
+ * the five default slots. Every active bucket and search-matched idle rows are
+ * exempt; idle rows otherwise never reach a sorted list at all.
+ */
+export function sessionIsUnreadLimited(session: SessionStatusSource): boolean {
+  return sessionStateBucket(session) === "attention";
 }
 
 function parseActivityMs(value: string | null | undefined): number {
@@ -484,15 +320,14 @@ export function formatRelativeTime(
   return `${Math.floor(days / 365)} 年前`;
 }
 
-/** Kinds that fill the active numerator of a workspace's active/total count. */
-export type SessionActiveKind = "needs_attention" | "error" | "running" | "waiting" | "initializing";
+/** Official busy/blocked buckets that fill the active numerator: needs_input+failed+running+waiting. */
+export type SessionActiveKind = "needs_input" | "failed" | "running" | "waiting";
 
 const SESSION_ACTIVE_KINDS: ReadonlySet<SessionStatusKind> = new Set<SessionStatusKind>([
-  "needs_attention",
-  "error",
+  "needs_input",
+  "failed",
   "running",
   "waiting",
-  "initializing",
 ]);
 
 export function sessionIsActiveKind(kind: SessionStatusKind): kind is SessionActiveKind {
@@ -501,52 +336,81 @@ export function sessionIsActiveKind(kind: SessionStatusKind): kind is SessionAct
 
 export interface SessionSummary {
   readonly total: number;
-  /** Effective kind === "running" only (a waiting parent is never counted as running). */
+  /** Official bucket === "running" only. */
   readonly running: number;
-  /** needs_attention + error + running + waiting + initializing; new_result and idle never count. */
+  /** needs_input + failed + running + waiting; attention (有新结果) and done never count. */
   readonly active: number;
-  /** Most urgent active kind present (same priority as ordering), or null when active === 0. */
+  /** Most urgent active bucket present (official priority), or null when active === 0. */
   readonly leadKind: SessionActiveKind | null;
+  /** Visible official `done` rows: kept in total, normally omitted from the list. */
+  readonly idle: number;
 }
+
+export const EMPTY_SESSION_SUMMARY: SessionSummary = Object.freeze({
+  total: 0,
+  running: 0,
+  active: 0,
+  leadKind: null,
+  idle: 0,
+});
 
 type SessionActivitySource = SessionStatusSource;
 
 /**
- * R160 summary behind the workspace right-side CountBadge. It consumes the
- * same effective kinds as icons, labels, ordering and the idle budget.
+ * R160 summary behind the workspace row CountBadge and (addendum 3) summed for
+ * every group header from the very same objects. It consumes only the official
+ * state bucket attached to each row.
  */
 export function summarizeSessions(rows: readonly SessionActivitySource[]): SessionSummary {
   let running = 0;
   let active = 0;
+  let idle = 0;
   let leadKind: SessionActiveKind | null = null;
   for (const row of rows) {
-    const kind = sessionStatusKind(row);
+    const kind = sessionStateBucket(row);
     if (kind === "running") running += 1;
+    if (kind === "done") idle += 1;
     if (!sessionIsActiveKind(kind)) continue;
     active += 1;
-    if (leadKind === null || SESSION_KIND_PRIORITY[kind] < SESSION_KIND_PRIORITY[leadKind]) leadKind = kind;
+    if (leadKind === null || getWorkspaceStateBucketPriority(kind) < getWorkspaceStateBucketPriority(leadKind)) {
+      leadKind = kind;
+    }
   }
-  return { total: rows.length, running, active, leadKind };
+  return { total: rows.length, running, active, leadKind, idle };
 }
 
-/** Total display order derived only from the one status mapping. */
-const SESSION_KIND_PRIORITY: Record<SessionStatusKind, number> = {
-  needs_attention: 0,
-  error: 1,
-  running: 2,
-  waiting: 3,
-  initializing: 4,
-  new_result: 5,
-  idle: 6,
-};
+/**
+ * R160 addendum 3: group headers sum the member workspaces' SessionSummary
+ * objects; no second counting rule. total/running/active/idle add up and the
+ * leadKind is the most urgent active bucket across the whole group.
+ */
+export function mergeSessionSummaries(summaries: Iterable<SessionSummary>): SessionSummary {
+  let total = 0;
+  let running = 0;
+  let active = 0;
+  let idle = 0;
+  let leadKind: SessionActiveKind | null = null;
+  for (const summary of summaries) {
+    total += summary.total;
+    running += summary.running;
+    active += summary.active;
+    idle += summary.idle;
+    if (summary.leadKind !== null) {
+      if (leadKind === null || getWorkspaceStateBucketPriority(summary.leadKind) < getWorkspaceStateBucketPriority(leadKind)) {
+        leadKind = summary.leadKind;
+      }
+    }
+  }
+  return { total, running, active, leadKind, idle };
+}
 
 /**
- * Ordering: needs-attention, error, running, waiting, initializing, unread new
- * results, then plain idle/closed; rows in the same kind use most recent
- * activity, with the host-qualified stable session key as the tie-breaker.
+ * Ordering uses the official bucket priority: needs_input, failed, running,
+ * waiting, attention, done; rows in the same bucket use most recent activity,
+ * with the host-qualified stable session key as the tie-breaker.
  */
 function priorityBucket(session: SessionStatusSource): number {
-  return SESSION_KIND_PRIORITY[sessionStatusKind(session)];
+  return getWorkspaceStateBucketPriority(sessionStateBucket(session));
 }
 
 /**
@@ -556,7 +420,7 @@ function priorityBucket(session: SessionStatusSource): number {
  * the same id after cloning/restoring daemon data.
  */
 export function sessionKey(hostId: string, id: string): string {
-  return `${hostId}\u0000${id}`;
+  return agentStateKey(hostId, id);
 }
 
 /**
@@ -601,7 +465,7 @@ export interface SessionNode {
   /** Visual indentation depth, already capped at MAX_SESSION_INDENT_DEPTH. */
   readonly depth: number;
   readonly children: readonly SessionNode[];
-  /** True when this row or any descendant is exempt from the idle budget. */
+  /** R160 addendum 2: true when this row or any descendant is exempt from the completed-unread budget. */
   readonly exempt: boolean;
 }
 
@@ -634,7 +498,7 @@ function reusableNode(
     row,
     depth,
     children: Object.freeze([...children]),
-    exempt: !sessionIsIdleLimited(row) || children.some((child) => child.exempt),
+    exempt: !sessionIsUnreadLimited(row) || children.some((child) => child.exempt),
   });
   byDepth.set(depth, node);
   return node;
@@ -757,31 +621,30 @@ export function buildSessionTree(rows: readonly SessionRowSnapshot[]): SessionTr
 
 export interface VisibleRootAllocation {
   readonly roots: readonly SessionNode[];
-  /** Number of idle top-level rows hidden behind "显示更多". */
+  /** Number of completed-unread top-level rows hidden behind "显示更多". */
   readonly hiddenCount: number;
 }
 
 /**
- * Applies the recent-five budget to top-level rows only. Exempt roots (self or
- * any descendant needs attention / error / running / initializing) are always
- * kept (including active background `waiting`, which is still live work).
- * Plain idle/closed rows AND quiet new-result rows share the five slots, so
- * finished-unread notifications cannot flood the default list; descendants
- * never consume budget slots of their own.
+ * R160 addendum 2: the old idle quota is gone. "显示更多" exists only when
+ * completed-unread (official `attention`) top-level rows exceed five. Every active
+ * kind and any search-matched idle row is exempt; idle rows otherwise never
+ * exist in the workspace list tree at all. Descendants never consume budget
+ * slots of their own.
  */
 export function allocateVisibleRoots(tree: SessionTree, showAll: boolean): VisibleRootAllocation {
   if (showAll) return { roots: tree.roots, hiddenCount: 0 };
   const visible: SessionNode[] = [];
-  let idleShown = 0;
+  let unreadShown = 0;
   let hiddenCount = 0;
   for (const root of tree.roots) {
     if (root.exempt) {
       visible.push(root);
       continue;
     }
-    if (idleShown < SESSION_IDLE_LIMIT) {
+    if (unreadShown < SESSION_UNREAD_LIMIT) {
       visible.push(root);
-      idleShown += 1;
+      unreadShown += 1;
     } else {
       hiddenCount += 1;
     }
@@ -817,21 +680,33 @@ export interface SessionIndexOptions {
   readonly showBackgroundSessions: boolean;
   /** Normalized lower-case search terms (empty when not searching). */
   readonly searchTerms?: readonly string[];
+  /** R160 addendum 4: last known complete PaseoAgent snapshots keyed hostId+agentId. */
+  readonly fullAgentStates?: SessionStateMap | null;
 }
 
 export interface WorkspaceSessionsView {
   readonly workspaceKey: string;
   readonly optionsKey: string;
-  /** Sessions visible after the background-session preference (row order). */
+  /** Every session visible after the background-session preference, idle included (row order). */
   readonly visibleRows: readonly SessionRowSnapshot[];
   /** Visible rows whose display title matches every search term. */
   readonly titleMatches: readonly SessionRowSnapshot[];
   /** True only while searching and at least one visible title matches. */
   readonly titleHit: boolean;
-  readonly allTree: SessionTree;
+  /** R160 addendum 2: normal expanded list — visible non-idle rows only. */
+  readonly listedTree: SessionTree;
+  /** Title-only search result: exactly the title matches, including matched idle rows (search exception). */
   readonly matchedTree: SessionTree;
+  /** Workspace-own search result: every visible non-idle row plus idle rows whose title matches. */
+  readonly searchListedTree: SessionTree;
+  /** Counts over every visible session (denominator includes idle rows that are not listed). */
   readonly summaryAll: SessionSummary;
+  /** Counts over titleMatches for the title-only search口径. */
   readonly summaryMatched: SessionSummary;
+  /** Visible idle sessions omitted by the normal expanded list. */
+  readonly unlistedIdle: number;
+  /** Visible idle sessions still omitted when the workspace itself matches the search. */
+  readonly unlistedIdleInOwnSearch: number;
 }
 
 export interface SessionIndexCache {
@@ -863,12 +738,12 @@ export function buildSessionIndex(
   const optionsKey = `${options.showBackgroundSessions ? "1" : "0"}\u0000${terms.join("\u0000")}`;
   const previousViews = previous && previous.optionsKey === optionsKey ? previous.views : null;
 
-  // R160: one global rollup over every host's complete session snapshot before
-  // any per-workspace grouping. Hidden background rows, other workspaces and
-  // other hosts therefore all contribute to an ancestor's waiting state.
-  const rolledRows = rollupSessionStatuses(rows).rows;
+  // R160 addendum 4: attach the official bucket from complete snapshots (or
+  // the same official function over reduced fields) before any grouping.
+  // There is deliberately no parent/child state propagation here.
+  const decoratedRows = decorateSessionStates(rows, options.fullAgentStates);
   const grouped = new Map<string, SessionRowSnapshot[]>();
-  for (const row of rolledRows) {
+  for (const row of decoratedRows) {
     if (row.background && !options.showBackgroundSessions) continue;
     const key = row.workspace.key;
     const bucket = grouped.get(key);
@@ -887,9 +762,21 @@ export function buildSessionIndex(
     const titleMatches = searching
       ? visibleRows.filter((row) => sessionMatchesTitle(row, terms))
       : visibleRows;
-    const allTree = buildSessionTree(visibleRows);
-    const matchedTree =
-      searching && !sameRows(titleMatches, visibleRows) ? buildSessionTree(titleMatches) : allTree;
+    // R160 addendum 2: only official non-done rows belong in the normal
+    // expanded list. Counts keep summarising every visible row, so hidden done
+    // sessions remain in the denominator and are announced separately.
+    const listedRows = visibleRows.filter(sessionIsListed);
+    const listedTree = buildSessionTree(listedRows);
+    const matchedTree = searching ? buildSessionTree(titleMatches) : listedTree;
+    const searchListedTree = searching
+      ? buildSessionTree(visibleRows.filter((row) => sessionIsListed(row) || sessionMatchesTitle(row, terms)))
+      : listedTree;
+    const summaryAll = summarizeSessions(visibleRows);
+    const summaryMatched =
+      searching && !sameRows(titleMatches, visibleRows) ? summarizeSessions(titleMatches) : summaryAll;
+    const unlistedIdleInOwnSearch = searching
+      ? visibleRows.filter((row) => sessionStateBucket(row) === "done" && !sessionMatchesTitle(row, terms)).length
+      : summaryAll.idle;
     views.set(
       workspaceKey,
       Object.freeze({
@@ -898,10 +785,13 @@ export function buildSessionIndex(
         visibleRows: Object.freeze(visibleRows),
         titleMatches: Object.freeze(titleMatches),
         titleHit: searching && titleMatches.length > 0,
-        allTree,
+        listedTree,
         matchedTree,
-        summaryAll: allTree.summary,
-        summaryMatched: matchedTree.summary,
+        searchListedTree,
+        summaryAll,
+        summaryMatched,
+        unlistedIdle: summaryAll.idle,
+        unlistedIdleInOwnSearch,
       }),
     );
   }

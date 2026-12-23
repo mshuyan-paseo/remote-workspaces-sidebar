@@ -59,8 +59,31 @@ export const controls = window.fixture = {
   registrations: [],
   revision: 0,
   listeners: new Set(),
+  // R160 addendum 4: public getPaseoClient(serverId).agents.list(subscribe)
+  // double. null = synthesize complete snapshots from controls.agents; an
+  // explicit array lets tests withhold/advance complete data independently.
+  fullAgents: null,
+  agentApi: { calls: [], subscriptions: [], released: 0 },
 };
-const bump = () => { controls.revision++; controls.listeners.forEach((listener) => listener()); };
+const fullAgentSubscriptions = new Set();
+function notifyFullAgentSubscriptions() {
+  for (const record of [...fullAgentSubscriptions]) {
+    if (record.released || !record.observer) continue;
+    const next = new Map(fullAgentsForHost(record.serverId, record.includeBackground).map((agent) => [agent.id, agent]));
+    for (const [id, previous] of record.sent) {
+      if (!next.has(id)) record.observer.update({ type: 'agent_update', payload: { kind: 'remove', agentId: id, subscriptionId: record.subscriptionId } });
+      void previous;
+    }
+    for (const [id, agent] of next) {
+      const before = record.sent.get(id);
+      if (!before || JSON.stringify(before) !== JSON.stringify(agent)) {
+        record.observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent, subscriptionId: record.subscriptionId } });
+      }
+    }
+    record.sent = next;
+  }
+}
+const bump = () => { controls.revision++; notifyFullAgentSubscriptions(); controls.listeners.forEach((listener) => listener()); };
 const useFixtureRevision = () => useSyncExternalStore(
   (listener) => { controls.listeners.add(listener); return () => controls.listeners.delete(listener); },
   () => controls.revision,
@@ -70,6 +93,7 @@ controls.seed = (data) => {
   if (data.projects) controls.projects = data.projects;
   if (data.workspaces) controls.workspaces = data.workspaces;
   if (data.agents) controls.agents = data.agents;
+  if ('fullAgents' in data) controls.fullAgents = data.fullAgents;
   if (data.settingsValues) controls.settings = { ...controls.settings, status: 'ready', values: data.settingsValues };
   bump();
 };
@@ -85,6 +109,9 @@ controls.archiveImpl = async (ref, options) => {
 };
 controls.agentArchiveImpl = async (ref) => {
   controls.agents = controls.agents.filter((agent) => agent.ref?.key !== ref.key);
+  if (Array.isArray(controls.fullAgents)) {
+    controls.fullAgents = controls.fullAgents.filter((agent) => !(agent.id === ref.id && (agent.hostId ?? agent.ref?.hostId ?? controls.selfServerId) === ref.hostId));
+  }
   bump();
   return { archivedAt: new Date().toISOString() };
 };
@@ -257,7 +284,91 @@ export function getPaseoClient(serverId) {
     projects: {
       list: async () => ({ projects: controls.projects.filter((p) => p.hostId === serverId).map((p) => p.ref) }),
     },
+    agents: {
+      list: async (options = {}) => {
+        controls.agentApi.calls.push({ serverId, options: JSON.parse(JSON.stringify(options)) });
+        const host = controls.hosts.find((candidate) => candidate.serverId === serverId);
+        if (!host || host.status !== 'online') throw new Error(`Paseo host is disconnected: ${serverId}`);
+        const includeBackground = Boolean(options.includeBackground || options.filter?.includeBackground);
+        const includeArchived = options.filter?.includeArchived === true;
+        const all = fullAgentsForHost(serverId, includeBackground).filter((agent) => includeArchived || !agent.archivedAt);
+        const limit = options.page?.limit ?? 200;
+        const offset = Number(options.page?.cursor ?? 0) || 0;
+        const slice = all.slice(offset, offset + limit);
+        const nextOffset = offset + slice.length;
+        const pageInfo = {
+          hasMore: nextOffset < all.length,
+          nextCursor: nextOffset < all.length ? String(nextOffset) : null,
+          prevCursor: offset > 0 ? String(offset) : null,
+          totalCount: all.length,
+        };
+        const entries = slice.map((agent) => ({ agent, project: null }));
+        const requestId = `full-agents-${controls.agentApi.calls.length}`;
+        if (!options.subscribe) return { requestId, entries, pageInfo };
+        const subscriptionId = `full-section-${serverId}-${controls.agentApi.subscriptions.length + 1}`;
+        const record = {
+          serverId, subscriptionId, includeBackground, released: false, observer: null,
+          sent: new Map(entries.map((entry) => [entry.agent.id, entry.agent])),
+        };
+        const subscription = {
+          subscriptionId,
+          subscribe(observer) {
+            record.observer = observer;
+            observer.snapshot({ requestId, subscriptionId, entries, pageInfo });
+            return () => { if (record.observer === observer) record.observer = null; };
+          },
+          release: async () => {
+            if (record.released) return;
+            record.released = true;
+            record.observer = null;
+            fullAgentSubscriptions.delete(record);
+            controls.agentApi.released += 1;
+          },
+        };
+        record.subscription = subscription;
+        fullAgentSubscriptions.add(record);
+        controls.agentApi.subscriptions.push(record);
+        return { requestId, subscriptionId, entries, pageInfo, subscription };
+      },
+    },
   };
+}
+
+/**
+ * Complete PaseoAgent-shaped snapshots for the public agents.list double.
+ * Production reads only complete payload fields; light controls.agents extras
+ * (waitingOn/pendingPermissions/backgroundWork.runningCount) are projected as-is
+ * so browser tests can feed realistic data through the real official function.
+ */
+function fullAgentsForHost(serverId, includeBackground) {
+  const explicit = Array.isArray(controls.fullAgents);
+  const source = explicit ? controls.fullAgents : controls.agents;
+  return source
+    .filter((agent) => (agent.hostId ?? agent.ref?.hostId ?? controls.selfServerId) === serverId)
+    .map((agent) => {
+      const backgroundWork = agent.backgroundWork && typeof agent.backgroundWork.count === 'number'
+        ? {
+            count: agent.backgroundWork.count,
+            ...(typeof agent.backgroundWork.runningCount === 'number' ? { runningCount: agent.backgroundWork.runningCount } : {}),
+            ...(typeof agent.backgroundWork.heartbeatCount === 'number' ? { heartbeatCount: agent.backgroundWork.heartbeatCount } : {}),
+          }
+        : { count: 0 };
+      return {
+        id: agent.id,
+        status: agent.status,
+        updatedAt: agent.updatedAt ?? '2026-12-01T00:00:00.000Z',
+        waitingOn: agent.waitingOn ?? null,
+        ...(typeof agent.pendingPermissionCount === 'number' ? { pendingPermissionCount: agent.pendingPermissionCount } : {}),
+        pendingPermissions: Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions : [],
+        backgroundWork,
+        requiresAttention: agent.requiresAttention === true,
+        attentionReason: agent.attentionReason ?? null,
+        background: agent.background === true,
+        archivedAt: agent.archivedAt ?? null,
+        title: agent.title ?? null,
+      };
+    })
+    .filter((agent) => includeBackground || !agent.background);
 }
 export function useRpc(contract) {
   return useCallback(async (input) => {
@@ -383,21 +494,37 @@ export function Text({ children, style, numberOfLines, accessibilityRole, access
   return <span role={accessibilityRole} aria-label={accessibilityLabel} style={{ whiteSpace: 'pre-wrap', ...resolved, ...clamp }}>{children}</span>;
 }
 
-export function Pressable({ children, style, onPress, onLongPress, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }) {
+// R9: RN-web Pressable forwards its ref to a focusable host node (tabIndex 0
+// unless disabled) and exposes focus()/blur(). The keyboard-focus recovery
+// tests need the same contract from this double.
+export const Pressable = forwardRef(function Pressable({ children, style, onPress, onLongPress, onFocus, onBlur, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }, ref) {
   if (controls.renderLog && typeof accessibilityLabel === 'string') controls.renderLog.push(accessibilityLabel);
   const [pressed, setPressed] = useState(false);
   const isDisabled = Boolean(disabled || accessibilityState?.disabled);
   const resolved = typeof style === 'function' ? style({ pressed, hovered: false }) : style;
+  const nodeRef = useRef(null);
+  useImperativeHandle(ref, () => ({
+    focus() { nodeRef.current?.focus(); },
+    blur() { nodeRef.current?.blur(); },
+    measureInWindow(callback) {
+      const node = nodeRef.current;
+      if (!node) return callback(0, 0, 0, 0);
+      const rect = node.getBoundingClientRect();
+      callback(rect.left, rect.top, rect.width, rect.height);
+    },
+  }), []);
   return (
-    <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={isDisabled || undefined} data-testid={testID}
+    <div ref={nodeRef} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={isDisabled || undefined} data-testid={testID}
+      tabIndex={isDisabled ? undefined : 0}
       onClick={isDisabled ? undefined : (event) => onPress?.(event)}
       onContextMenu={onLongPress ? (event) => { event.preventDefault(); if (!isDisabled) onLongPress(event); } : undefined}
+      onFocus={onFocus} onBlur={onBlur}
       onPointerDown={() => setPressed(true)} onPointerUp={() => setPressed(false)} onPointerLeave={() => setPressed(false)}
-      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, pointerEvents: 'auto', cursor: isDisabled ? 'default' : 'pointer', ...rnStyle(resolved) }}>
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'stretch', flexShrink: 0, pointerEvents: 'auto', cursor: isDisabled ? 'default' : 'pointer', outline: 'none', ...rnStyle(resolved) }}>
       {children}
     </div>
   );
-}
+});
 
 export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout }, ref) {
   const nodeRef = useRef(null);

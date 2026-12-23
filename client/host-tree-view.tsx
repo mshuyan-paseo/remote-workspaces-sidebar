@@ -24,7 +24,7 @@ import {
   useWorkspaces,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { formatUiError } from "../shared/ui-error.ts";
 import { type PreferenceSync, createPreferenceSync } from "./preference-sync.ts";
@@ -41,6 +41,8 @@ import {
 } from "react-native";
 import { removeProjectRpc } from "../shared/contracts.ts";
 import {
+  EMPTY_SESSION_SUMMARY,
+  type SessionSummary,
   type SessionIndexCache,
   type SessionNode,
   type SessionRowSnapshot,
@@ -60,9 +62,14 @@ import {
   sessionDisplayTitle,
   sessionKey,
   sessionOriginHostId,
-  sessionStatusKind,
+  sessionStateBucket,
   sessionStatusLabel,
+  mergeSessionSummaries,
 } from "./session-model.ts";
+import {
+  OfficialAgentStateDirectory,
+  type OfficialAgentsClient,
+} from "./official-agent-state.ts";
 import {
   type AnchorRect,
   AnchorCompactButton,
@@ -103,7 +110,6 @@ import {
   matchesWorkspaceQuery,
   parseSearchTerms,
   partitionWorkspaceGroups,
-  resolveWorkspaceEffectiveIndicator,
   resolveWorkspaceStatusDisplay,
   sessionCountColor,
   summarizeActiveAgents,
@@ -111,6 +117,11 @@ import {
   workspaceGroupKeys,
   workspaceProjectRef,
 } from "./tree-model.ts";
+
+/** Minimal focus contract shared by RN-web Pressable refs and the browser host double. */
+interface FocusableHandle {
+  focus?: () => void;
+}
 
 type MenuAction =
   | {
@@ -333,16 +344,21 @@ function selectWorkspaceRow(workspace: PluginWorkspaceSnapshot): WorkspaceRowSel
     background: workspace.background,
     hostId: workspace.hostId,
     projectDisplayName: (workspace.projectDisplayName as string | null) ?? null,
-    searchHaystack: [
-      workspace.projectDisplayName ?? "",
-      workspace.projectRootPath ?? "",
-      workspace.directory,
-      workspace.title ?? "",
-      workspace.name,
-      workspace.branch ?? "",
-      workspace.labels.join(" "),
-    ].join(" "),
+    searchHaystack: workspaceSearchHaystack(workspace),
   };
+}
+
+/** Same searchable workspace fields as matchesWorkspaceQuery, shared by row and group aggregation. */
+function workspaceSearchHaystack(workspace: PluginWorkspaceSnapshot): string {
+  return [
+    workspace.projectDisplayName ?? "",
+    workspace.projectRootPath ?? "",
+    workspace.directory,
+    workspace.title ?? "",
+    workspace.name,
+    workspace.branch ?? "",
+    workspace.labels.join(" "),
+  ].join(" ");
 }
 
 /** Shallow equality over a plain selection object (the SDK exports no public comparator). */
@@ -412,14 +428,28 @@ function sessionTreeLevelIndent(fs: (size: number) => number): number {
   return fs(WORKSPACE_PIN_ICON_SIZE) + WORKSPACE_TITLE_LEADING_GAP + SESSION_TREE_LEVEL_MARGIN;
 }
 
-/** Top-level sessions sit one shared step right of the workspace glyph/title origin; children add one step per level. */
+/**
+ * R160 addendum 1: a top-level session's status glyph shares the workspace
+ * status glyph column (the arrow column stays empty as the hierarchy cue);
+ * each nested level adds one existing step, capped at MAX_SESSION_INDENT_DEPTH.
+ */
 function sessionTreePaddingLeft(fs: (size: number) => number, compact: boolean, depth: number, coarse = false): number {
   const visualDepth = Math.min(depth, MAX_SESSION_INDENT_DEPTH);
-  return workspaceRowContentStart(compact, coarse) + sessionTreeLevelIndent(fs) * (1 + visualDepth);
+  return workspaceRowContentStart(compact, coarse) + sessionTreeLevelIndent(fs) * visualDepth;
 }
 
 function sessionTopLevelPaddingLeft(fs: (size: number) => number, compact: boolean, coarse = false): number {
   return sessionTreePaddingLeft(fs, compact, 0, coarse);
+}
+
+/**
+ * Left edge of top-level session text: the same x as the workspace title and
+ * its second-line text (glyph box + shared row gap after the arrow slot).
+ * "显示更多", the empty state and cross-host "来自 …" sub-lines follow this
+ * one text boundary.
+ */
+function sessionContentLeft(fs: (size: number) => number, compact: boolean, coarse = false): number {
+  return sessionTopLevelPaddingLeft(fs, compact, coarse) + rowGlyphBoxSize(fs) + WORKSPACE_ROW_GAP;
 }
 
 function SessionStatusIcon({
@@ -430,13 +460,13 @@ function SessionStatusIcon({
   theme: PluginSidebarViewProps["theme"];
 }) {
   const fs = useScaleSize();
-  if (kind === "running") return <StatusGlyph indicator="running" theme={theme} size="row" />;
-  if (kind === "waiting") return <StatusGlyph indicator="waiting" theme={theme} size="row" />;
-  if (kind === "needs_attention") return <StatusGlyph indicator="needs_input" theme={theme} size="row" />;
-  if (kind === "error") return <StatusGlyph indicator="failed" theme={theme} size="row" />;
+  // Four active official buckets reuse the host-native workspace/tab glyphs 1:1.
+  if (kind === "needs_input" || kind === "failed" || kind === "running" || kind === "waiting") {
+    return <StatusGlyph indicator={kind} theme={theme} size="row" />;
+  }
   const boxSize = rowGlyphBoxSize(fs);
-  if (kind === "new_result") {
-    // Quiet unread marker: a small solid brand-accent dot, never warning/danger.
+  if (kind === "attention") {
+    // Official attention bucket ("有新结果"/ready to review): quiet unread dot.
     return (
       <View style={{ width: boxSize, height: boxSize, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
         <View
@@ -446,20 +476,8 @@ function SessionStatusIcon({
       </View>
     );
   }
-  if (kind === "initializing") {
-    const scale = Math.min(0.85, Math.max(0.64, fs(14) / 20));
-    return (
-      <View style={{ width: boxSize, height: boxSize, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-        <ActivityIndicator
-          size="small"
-          color={theme.colors.foregroundMuted}
-          style={{ transform: [{ scale }] }}
-        />
-      </View>
-    );
-  }
-  // Idle and closed share one calm neutral glyph: closed means "not loaded in
-  // memory", never an error cross and never the finished/done check.
+  // Official `done` ("空闲"): calm neutral Circle. Read errors and initializing
+  // sessions also land here because that is exactly what the official rule says.
   return (
     <View style={{ width: boxSize, height: boxSize, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
       <Icon name="Circle" size={Math.max(11, fs(12))} color={theme.colors.foregroundMuted} />
@@ -476,6 +494,16 @@ interface SessionRowProps {
   hostLabels: ReadonlyMap<string, string>;
   nowMs: number;
   onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
+  /** R160 addendum 2: keyboard focus recovery when the focused row leaves the list. */
+  workspaceFocusRef?: { readonly current: View | null };
+  registerSessionFocusTarget?: (key: string, target: FocusableHandle | null) => void;
+  onFocusSession?: (
+    key: string,
+    workspaceKey: string,
+    rowTarget: FocusableHandle | null,
+    workspaceTarget: FocusableHandle | null,
+  ) => void;
+  onBlurSession?: (key: string) => void;
 }
 
 const SessionRow = memo(function SessionRow({
@@ -487,12 +515,22 @@ const SessionRow = memo(function SessionRow({
   hostLabels,
   nowMs,
   onOpenMenu,
+  workspaceFocusRef,
+  registerSessionFocusTarget,
+  onFocusSession,
+  onBlurSession,
 }: SessionRowProps) {
   const fs = useScaleSize();
   const coarse = isCoarsePointer();
   const menuTriggerRef = useRef<View>(null);
+  const rowFocusRef = useRef<View>(null);
+  const rowKey = sessionKey(session.hostId, session.id);
+  useLayoutEffect(() => {
+    registerSessionFocusTarget?.(rowKey, (rowFocusRef.current as unknown as FocusableHandle | null) ?? null);
+    return () => registerSessionFocusTarget?.(rowKey, null);
+  }, [rowKey, registerSessionFocusTarget]);
   const title = sessionDisplayTitle(session);
-  const kind = sessionStatusKind(session);
+  const kind = sessionStateBucket(session);
   const statusLabel = sessionStatusLabel(session);
   const originHostId = sessionOriginHostId(session);
   const originLabel = originHostId ? (hostLabels.get(originHostId) ?? originHostId) : null;
@@ -519,9 +557,19 @@ const SessionRow = memo(function SessionRow({
       }}
     >
       <Pressable
+        ref={rowFocusRef}
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel}
         onPress={() => onOpenSession(session.ref)}
+        onFocus={() =>
+          onFocusSession?.(
+            rowKey,
+            session.workspace.key,
+            (rowFocusRef.current as unknown as FocusableHandle | null) ?? null,
+            (workspaceFocusRef?.current as unknown as FocusableHandle | null) ?? null,
+          )
+        }
+        onBlur={() => onBlurSession?.(rowKey)}
         style={{
           flex: 1,
           flexDirection: "row",
@@ -542,7 +590,7 @@ const SessionRow = memo(function SessionRow({
                 minWidth: 0,
                 fontSize: fs(12),
                 lineHeight: fs(16),
-                fontWeight: kind === "needs_attention" || kind === "running" || kind === "error" ? "500" : "400",
+                fontWeight: "400",
                 color: theme.colors.foreground,
               }}
             >
@@ -630,6 +678,10 @@ function SessionTreeNodes({
   hostLabels,
   nowMs,
   onOpenMenu,
+  workspaceFocusRef,
+  registerSessionFocusTarget,
+  onFocusSession,
+  onBlurSession,
 }: {
   nodes: readonly SessionNode[];
   theme: PluginSidebarViewProps["theme"];
@@ -638,6 +690,15 @@ function SessionTreeNodes({
   hostLabels: ReadonlyMap<string, string>;
   nowMs: number;
   onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
+  workspaceFocusRef?: { readonly current: View | null };
+  registerSessionFocusTarget?: (key: string, target: FocusableHandle | null) => void;
+  onFocusSession?: (
+    key: string,
+    workspaceKey: string,
+    rowTarget: FocusableHandle | null,
+    workspaceTarget: FocusableHandle | null,
+  ) => void;
+  onBlurSession?: (key: string) => void;
 }) {
   // Flatten pre-order with an explicit stack. Node.depth is already capped at
   // two visual levels, and an arbitrarily deep logical chain stays a flat list
@@ -665,6 +726,10 @@ function SessionTreeNodes({
               hostLabels={hostLabels}
               nowMs={nowMs}
               onOpenMenu={onOpenMenu}
+              workspaceFocusRef={workspaceFocusRef}
+              registerSessionFocusTarget={registerSessionFocusTarget}
+              onFocusSession={onFocusSession}
+              onBlurSession={onBlurSession}
             />
           </View>
         );
@@ -682,6 +747,10 @@ function SessionList({
   nowMs,
   autoExpanded,
   onOpenMenu,
+  workspaceFocusRef,
+  registerSessionFocusTarget,
+  onFocusSession,
+  onBlurSession,
 }: {
   tree: SessionTree;
   theme: PluginSidebarViewProps["theme"];
@@ -691,6 +760,15 @@ function SessionList({
   nowMs: number;
   autoExpanded: boolean;
   onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
+  workspaceFocusRef?: { readonly current: View | null };
+  registerSessionFocusTarget?: (key: string, target: FocusableHandle | null) => void;
+  onFocusSession?: (
+    key: string,
+    workspaceKey: string,
+    rowTarget: FocusableHandle | null,
+    workspaceTarget: FocusableHandle | null,
+  ) => void;
+  onBlurSession?: (key: string) => void;
 }) {
   const fs = useScaleSize();
   const coarse = isCoarsePointer();
@@ -706,6 +784,10 @@ function SessionList({
         hostLabels={hostLabels}
         nowMs={nowMs}
         onOpenMenu={onOpenMenu}
+        workspaceFocusRef={workspaceFocusRef}
+        registerSessionFocusTarget={registerSessionFocusTarget}
+        onFocusSession={onFocusSession}
+        onBlurSession={onBlurSession}
       />
       {allocation.hiddenCount > 0 && (
         <Pressable
@@ -716,7 +798,7 @@ function SessionList({
             alignSelf: "flex-start",
             justifyContent: "center",
             minHeight: rowMinimumHeight(compact, coarse),
-            paddingLeft: sessionTopLevelPaddingLeft(fs, compact, coarse),
+            paddingLeft: sessionContentLeft(fs, compact, coarse),
             paddingRight: 8,
             paddingVertical: 4,
             borderRadius: 6,
@@ -742,6 +824,79 @@ function SessionList({
 const NO_SESSION_HOST_LABELS: ReadonlyMap<string, string> = new Map();
 const NOOP_OPEN_SESSION_MENU = (_ref: AgentRef, _anchor: AnchorRect) => {};
 const NO_SEARCH_TERMS: readonly string[] = Object.freeze([]);
+
+interface WorkspaceSessionSearchMeta {
+  readonly hostId: string;
+  readonly searchHaystack: string;
+}
+
+/** Carries only the fields needed to decide workspace-own search hits to group aggregation. */
+function encodeWorkspaceSessionSearchMeta(workspace: PluginWorkspaceSnapshot): string {
+  const meta: WorkspaceSessionSearchMeta = {
+    hostId: workspace.hostId,
+    searchHaystack: workspaceSearchHaystack(workspace),
+  };
+  return JSON.stringify(meta);
+}
+
+function decodeWorkspaceSessionSearchMeta(title: string | null | undefined): WorkspaceSessionSearchMeta | null {
+  if (!title) return null;
+  try {
+    const parsed = JSON.parse(title) as Partial<WorkspaceSessionSearchMeta> | null;
+    if (parsed && typeof parsed.hostId === "string" && typeof parsed.searchHaystack === "string") {
+      return { hostId: parsed.hostId, searchHaystack: parsed.searchHaystack };
+    }
+  } catch {
+    // Foreign title shape: treated as missing metadata.
+  }
+  return null;
+}
+
+function workspaceOwnMatchesSearch(
+  hostLabels: ReadonlyMap<string, string>,
+  meta: WorkspaceSessionSearchMeta | undefined,
+  terms: readonly string[],
+): boolean {
+  if (terms.length === 0) return true;
+  if (!meta) return true;
+  const hostLabel = hostLabels.get(meta.hostId) ?? meta.hostId;
+  return matchesTerms(`${hostLabel} ${meta.searchHaystack}`, terms);
+}
+
+/**
+ * R160 addenda 2/3: one selection of displayed tree/summary/hidden-idle for a
+ * workspace row. Group headers sum the very same SessionSummary object chosen
+ * here for each member workspace, so every number equals its rows' sum.
+ */
+function selectDisplayedWorkspaceSessions(
+  view: WorkspaceSessionsView | undefined,
+  searching: boolean,
+  workspaceOwnMatch: boolean,
+): {
+  readonly activeSessionTree: SessionTree | null;
+  readonly sessionSummary: SessionSummary | null;
+  readonly hiddenIdleCount: number;
+} {
+  if (!view) return { activeSessionTree: null, sessionSummary: null, hiddenIdleCount: 0 };
+  const titleOnlySearch = searching && view.titleHit && !workspaceOwnMatch;
+  const activeSessionTree = titleOnlySearch
+    ? view.matchedTree
+    : searching
+      ? view.searchListedTree
+      : view.listedTree;
+  const sessionSummary = titleOnlySearch ? view.summaryMatched : view.summaryAll;
+  const hiddenIdleCount = titleOnlySearch
+    ? 0
+    : searching
+      ? view.unlistedIdleInOwnSearch
+      : view.unlistedIdle;
+  return { activeSessionTree, sessionSummary, hiddenIdleCount };
+}
+
+/** R160 addendum 3: headers announce session counts, never workspace counts. */
+function sessionSummaryAccessibility(summary: SessionSummary): string {
+  return summary.total > 0 ? `，${summary.active} 个活跃，共 ${summary.total} 个会话` : "";
+}
 const NO_TEMPORARY_SEARCH_COLLAPSES: ReadonlySet<string> = new Set();
 
 const WorkspaceRow = memo(function WorkspaceRow({
@@ -761,7 +916,9 @@ const WorkspaceRow = memo(function WorkspaceRow({
   onToggleSessions,
   onOpenSessionMenu = NOOP_OPEN_SESSION_MENU,
   onOpenSession,
-  hasDerivedWaiting = false,
+  registerSessionFocusTarget,
+  onFocusSession,
+  onBlurSession,
 }: {
   reference: WorkspaceRef;
   active: boolean;
@@ -779,21 +936,25 @@ const WorkspaceRow = memo(function WorkspaceRow({
   onToggleSessions?: (workspaceKey: string) => void;
   onOpenSessionMenu?: (ref: AgentRef, anchor: AnchorRect) => void;
   onOpenSession: (ref: AgentRef) => void;
-  /** Root-computed: this workspace has a visible session whose effective kind is waiting. */
-  hasDerivedWaiting?: boolean;
+  registerSessionFocusTarget?: (key: string, target: FocusableHandle | null) => void;
+  onFocusSession?: (
+    key: string,
+    workspaceKey: string,
+    rowTarget: FocusableHandle | null,
+    workspaceTarget: FocusableHandle | null,
+  ) => void;
+  onBlurSession?: (key: string) => void;
 }) {
   const fs = useScaleSize();
   const coarse = isCoarsePointer();
   const menuTriggerRef = useRef<View>(null);
+  const workspaceFocusRef = useRef<View>(null);
   const workspace = useWorkspace(reference, selectWorkspaceRow, shallowEqualSelection);
   if (!workspace) return null;
 
   const title = workspace.title;
-  // R160: one effective status for the glyph, row tint, title weight and the
-  // custom-label badge. Only native done/attention with a derived waiting
-  // session becomes waiting; every other native indicator passes through.
-  const effectiveIndicator = resolveWorkspaceEffectiveIndicator(workspace.indicator, hasDerivedWaiting);
-  const visual = indicatorVisual(effectiveIndicator, theme.colors);
+  // R160 addendum 4: workspace glyph/tint/grouping use only the host-native indicator.
+  const visual = indicatorVisual(workspace.indicator, theme.colors);
   const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
     indicator: workspace.indicator,
     indicatorLabel: workspace.indicatorLabel,
@@ -813,29 +974,27 @@ const WorkspaceRow = memo(function WorkspaceRow({
   const hostIdLabel = hostLabels.get(workspace.hostId) ?? workspace.hostId;
   const workspaceOwnMatch =
     !searching || matchesTerms(`${hostIdLabel} ${workspace.searchHaystack}`, searchTerms);
-  const hasVisibleSessions = Boolean(sessionView && sessionView.visibleRows.length > 0);
-  const titleOnlySearch =
-    searching && Boolean(sessionView?.titleHit) && !workspaceOwnMatch;
-  const activeSessionTree = sessionView
-    ? titleOnlySearch
-      ? sessionView.matchedTree
-      : sessionView.allTree
-    : null;
-  const sessionSummary = sessionView
-    ? titleOnlySearch
-      ? sessionView.summaryMatched
-      : sessionView.summaryAll
-    : null;
+  // R160 addendum 2: normal expanded lists show only official non-done rows.
+  // Title-only search shows exactly the matched rows (idle matches included so
+  // they stay searchable); a workspace-own match shows every active/unread row
+  // plus only the done rows whose titles match.
+  const { activeSessionTree, sessionSummary, hiddenIdleCount } = selectDisplayedWorkspaceSessions(
+    sessionView,
+    searching,
+    workspaceOwnMatch,
+  );
+  const hasListableSessions = Boolean(activeSessionTree && activeSessionTree.roots.length > 0);
+  const idleNotice = hiddenIdleCount > 0 ? `，另有 ${hiddenIdleCount} 个空闲未列出` : "";
   const statusText = badgeLabel ?? metaStatusLabel ?? visual.label;
   const accessibilityLabel =
     sessionSummary && sessionSummary.total > 0
-      ? `打开工作区 ${title}，${statusText}，${sessionSummary.active} 个活跃，共 ${sessionSummary.total} 个会话`
+      ? `打开工作区 ${title}，${statusText}，${sessionSummary.active} 个活跃，共 ${sessionSummary.total} 个会话${idleNotice}`
       : `打开工作区 ${title}，${statusText}`;
   const autoExpandSessions = searching && Boolean(sessionView?.titleHit);
   // While search is force-expanding a title hit, the arrow only toggles a
   // session-local temporary collapse; the saved preference is neither read as
   // an override nor written. Clearing/changing the search restores saved state.
-  const sessionsOpen = hasVisibleSessions
+  const sessionsOpen = hasListableSessions
     && (autoExpandSessions ? !temporarilyCollapsedBySearch : savedSessionsExpanded);
   // R160: the session summary text is gone from the second line. Only context
   // (host/project, branch, diff) and a host-provided custom done label remain;
@@ -859,7 +1018,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
         backgroundColor: active ? theme.colors.surface2 : visual.rowTint,
       }}
     >
-      {hasVisibleSessions && (
+      {hasListableSessions && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${sessionsOpen ? "折叠" : "展开"}会话 ${title}`}
@@ -883,6 +1042,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
         </Pressable>
       )}
       <Pressable
+        ref={workspaceFocusRef}
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel}
         onPress={() => navigation.openWorkspace(reference)}
@@ -898,13 +1058,13 @@ const WorkspaceRow = memo(function WorkspaceRow({
           gap: WORKSPACE_ROW_GAP,
           // Without an arrow the reserved slot stays inside this Pressable, so
           // its blank area still opens the workspace and titles stay aligned.
-          paddingLeft: hasVisibleSessions ? 0 : workspaceArrowSlotWidth(compact, coarse),
+          paddingLeft: hasListableSessions ? 0 : workspaceArrowSlotWidth(compact, coarse),
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
           minHeight: rowMinimumHeight(compact, coarse),
         }}
       >
-        <StatusGlyph indicator={effectiveIndicator} theme={theme} size="row" />
+        <StatusGlyph indicator={workspace.indicator} theme={theme} size="row" />
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: WORKSPACE_TITLE_LEADING_GAP }}>
             {Boolean(workspace.pinnedAt) && (
@@ -993,7 +1153,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
           <CountBadge
             activeCount={sessionSummary.active}
             totalCount={sessionSummary.total}
-            indicator={effectiveIndicator}
+            indicator={workspace.indicator}
             activeColor={sessionCountColorValue}
             testID="workspace-session-count"
             theme={theme}
@@ -1009,8 +1169,12 @@ const WorkspaceRow = memo(function WorkspaceRow({
         onOpenSession={onOpenSession}
         hostLabels={hostLabels}
         nowMs={nowMs}
-              autoExpanded={autoExpandSessions && !temporarilyCollapsedBySearch}
+        autoExpanded={autoExpandSessions && !temporarilyCollapsedBySearch}
         onOpenMenu={onOpenSessionMenu}
+        workspaceFocusRef={workspaceFocusRef}
+        registerSessionFocusTarget={registerSessionFocusTarget}
+        onFocusSession={onFocusSession}
+        onBlurSession={onBlurSession}
       />
     )}
     </>
@@ -1034,6 +1198,7 @@ function CountBadge({
   testID?: string;
 }) {
   const fs = useScaleSize();
+  if (totalCount <= 0) return null;
   if (activeCount <= 0) {
     return (
       <View testID={testID} style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
@@ -1058,8 +1223,6 @@ function CountBadge({
 
 interface WorkspaceSessionBindings {
   sessionViews: ReadonlyMap<string, WorkspaceSessionsView>;
-  /** Workspaces whose full visible session set contains an effective waiting row (R160). */
-  derivedWaitingWorkspaceSet: ReadonlySet<string>;
   expandedWorkspaceSet: ReadonlySet<string>;
   /** Search-scoped, non-persisted temporary collapses for auto-expanded title hits. */
   searchCollapsedWorkspaceSet: ReadonlySet<string>;
@@ -1069,6 +1232,15 @@ interface WorkspaceSessionBindings {
   onToggleSessions: (workspaceKey: string) => void;
   onOpenSessionMenu: (ref: AgentRef, anchor: AnchorRect) => void;
   onOpenSession: (ref: AgentRef) => void;
+  /** R160 addendum 2: keyboard focus recovery for rows that leave the list. */
+  registerSessionFocusTarget: (key: string, target: FocusableHandle | null) => void;
+  onFocusSession: (
+    key: string,
+    workspaceKey: string,
+    rowTarget: FocusableHandle | null,
+    workspaceTarget: FocusableHandle | null,
+  ) => void;
+  onBlurSession: (key: string) => void;
 }
 
 interface ProjectSectionProps extends WorkspaceSessionBindings {
@@ -1101,7 +1273,6 @@ function ProjectSectionFrame({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
-  derivedWaitingWorkspaceSet,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -1110,6 +1281,9 @@ function ProjectSectionFrame({
   onToggleSessions,
   onOpenSessionMenu,
   onOpenSession,
+  registerSessionFocusTarget,
+  onFocusSession,
+  onBlurSession,
   displayName,
   noun,
   leadingIcon,
@@ -1136,7 +1310,7 @@ function ProjectSectionFrame({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`切换${noun} ${displayName}${section.activeCount > 0 ? `，${section.activeCount} 活跃，共 ${section.workspaceRefs.length} 个` : `，共 ${section.workspaceRefs.length} 个`}`}
+          accessibilityLabel={`切换${noun} ${displayName}${sessionSummaryAccessibility(section.sessionSummary)}`}
           onPress={() => onToggle(section.projectRef.key)}
           style={{
             flex: 1,
@@ -1167,9 +1341,10 @@ function ProjectSectionFrame({
             {displayName}
           </Text>
           <CountBadge
-            activeCount={section.activeCount}
-            totalCount={section.workspaceRefs.length}
+            activeCount={section.sessionSummary.active}
+            totalCount={section.sessionSummary.total}
             indicator={section.indicator}
+            activeColor={sessionCountColor(section.sessionSummary.leadKind, theme.colors)}
             testID="project-count"
             theme={theme}
           />
@@ -1198,7 +1373,9 @@ function ProjectSectionFrame({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
-              hasDerivedWaiting={derivedWaitingWorkspaceSet.has(wsRef.key)}
+              registerSessionFocusTarget={registerSessionFocusTarget}
+              onFocusSession={onFocusSession}
+              onBlurSession={onBlurSession}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
               temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
@@ -1282,8 +1459,7 @@ function ProjectSection(props: ProjectSectionProps) {
 
 function PinnedSection({
   pinnedRefs,
-  activeCount,
-  indicator,
+  sessionSummary,
   collapsed,
   searching,
   hostLabelMap,
@@ -1294,7 +1470,6 @@ function PinnedSection({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
-  derivedWaitingWorkspaceSet,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -1303,10 +1478,12 @@ function PinnedSection({
   onToggleSessions,
   onOpenSessionMenu,
   onOpenSession,
+  registerSessionFocusTarget,
+  onFocusSession,
+  onBlurSession,
 }: WorkspaceSessionBindings & {
   pinnedRefs: readonly WorkspaceRef[];
-  activeCount: number;
-  indicator: WorkspaceIndicator;
+  sessionSummary: SessionSummary;
   collapsed: boolean;
   searching: boolean;
   hostLabelMap: ReadonlyMap<string, string>;
@@ -1324,7 +1501,7 @@ function PinnedSection({
     <View style={{ marginBottom: 4 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`切换置顶分组${activeCount > 0 ? `，${activeCount} 活跃，共 ${pinnedRefs.length} 个` : `，共 ${pinnedRefs.length} 个`}`}
+        accessibilityLabel={`切换置顶分组${sessionSummaryAccessibility(sessionSummary)}`}
         onPress={onToggle}
         style={{
           flexDirection: "row",
@@ -1353,9 +1530,10 @@ function PinnedSection({
           置顶
         </Text>
         <CountBadge
-          activeCount={activeCount}
-          totalCount={pinnedRefs.length}
-          indicator={indicator}
+          activeCount={sessionSummary.active}
+          totalCount={sessionSummary.total}
+          indicator="done"
+          activeColor={sessionCountColor(sessionSummary.leadKind, theme.colors)}
           testID="pinned-count"
           theme={theme}
         />
@@ -1382,7 +1560,9 @@ function PinnedSection({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
-              hasDerivedWaiting={derivedWaitingWorkspaceSet.has(wsRef.key)}
+              registerSessionFocusTarget={registerSessionFocusTarget}
+              onFocusSession={onFocusSession}
+              onBlurSession={onBlurSession}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
               temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
@@ -1409,7 +1589,6 @@ function StatusSection({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
-  derivedWaitingWorkspaceSet,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -1418,6 +1597,9 @@ function StatusSection({
   onToggleSessions,
   onOpenSessionMenu,
   onOpenSession,
+  registerSessionFocusTarget,
+  onFocusSession,
+  onBlurSession,
 }: WorkspaceSessionBindings & {
   section: StatusSectionModel;
   collapsed: boolean;
@@ -1432,13 +1614,11 @@ function StatusSection({
 }) {
   const fs = useScaleSize();
   const expanded = searching || !collapsed;
-  const dotColor = indicatorColor(section.indicator, theme.colors);
-  const activeStatus = section.indicator !== "done";
   return (
     <View style={{ marginBottom: 4 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`切换状态 ${section.label}`}
+        accessibilityLabel={`切换状态 ${section.label}${sessionSummaryAccessibility(section.sessionSummary)}`}
         onPress={() => onToggle(section.groupKey)}
         style={{
           flexDirection: "row",
@@ -1466,15 +1646,14 @@ function StatusSection({
         >
           {section.label}
         </Text>
-        <Text
-          style={{
-            fontSize: fs(11),
-            fontWeight: activeStatus ? "600" : "400",
-            color: activeStatus ? dotColor : theme.colors.foregroundMuted,
-          }}
-        >
-          {section.workspaceRefs.length}
-        </Text>
+        <CountBadge
+          activeCount={section.sessionSummary.active}
+          totalCount={section.sessionSummary.total}
+          indicator={section.indicator}
+          activeColor={sessionCountColor(section.sessionSummary.leadKind, theme.colors)}
+          testID="status-count"
+          theme={theme}
+        />
       </Pressable>
       {expanded && (
         <View
@@ -1498,7 +1677,9 @@ function StatusSection({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
-              hasDerivedWaiting={derivedWaitingWorkspaceSet.has(wsRef.key)}
+              registerSessionFocusTarget={registerSessionFocusTarget}
+              onFocusSession={onFocusSession}
+              onBlurSession={onBlurSession}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
               temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
@@ -1515,18 +1696,14 @@ function StatusSection({
 
 function HostHeader({
   host,
-  workspaceCount,
-  activeCount,
-  indicator,
+  sessionSummary,
   expanded,
   compact,
   theme,
   onToggle,
 }: {
   host: HostSummaryLike;
-  workspaceCount: number;
-  activeCount: number;
-  indicator: WorkspaceIndicator;
+  sessionSummary: SessionSummary;
   expanded: boolean;
   compact: boolean;
   theme: PluginSidebarViewProps["theme"];
@@ -1538,7 +1715,7 @@ function HostHeader({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`主机 ${host.label}${activeCount > 0 ? `，${activeCount} 活跃，共 ${workspaceCount} 个` : `，共 ${workspaceCount} 个`}`}
+      accessibilityLabel={`主机 ${host.label}${sessionSummaryAccessibility(sessionSummary)}`}
       onPress={onToggle}
       style={{
         flexDirection: "row",
@@ -1576,9 +1753,10 @@ function HostHeader({
         </Text>
       )}
       <CountBadge
-        activeCount={activeCount}
-        totalCount={workspaceCount}
-        indicator={indicator}
+        activeCount={sessionSummary.active}
+        totalCount={sessionSummary.total}
+        indicator="done"
+        activeColor={sessionCountColor(sessionSummary.leadKind, theme.colors)}
         testID="host-count"
         theme={theme}
       />
@@ -2466,6 +2644,50 @@ export function HostTreeSidebarView({
   }, []);
   const sessionDecodeCacheRef = useRef(new Map<string, { title: string; row: SessionRowSnapshot }>());
   const sessionIndexCacheRef = useRef<SessionIndexCache | null>(null);
+  // R160 addendum 2: keyboard focus tracking. A row that becomes idle leaves
+  // the list; if it held focus, the next commit moves focus to the owning
+  // workspace button (still on the page) instead of letting it fall to <body>.
+  const focusedSessionRef = useRef<{
+    readonly key: string;
+    readonly workspaceKey: string;
+    readonly workspaceTarget: FocusableHandle | null;
+  } | null>(null);
+  const mountedSessionTargetsRef = useRef(new Map<string, FocusableHandle>());
+  const registerSessionFocusTarget = useCallback((key: string, target: FocusableHandle | null) => {
+    if (target) mountedSessionTargetsRef.current.set(key, target);
+    else mountedSessionTargetsRef.current.delete(key);
+  }, []);
+  const handleSessionFocus = useCallback(
+    (
+      key: string,
+      workspaceKey: string,
+      _rowTarget: FocusableHandle | null,
+      workspaceTarget: FocusableHandle | null,
+    ) => {
+      focusedSessionRef.current = { key, workspaceKey, workspaceTarget };
+    },
+    [],
+  );
+  const handleSessionBlur = useCallback((key: string) => {
+    if (focusedSessionRef.current?.key === key) focusedSessionRef.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    const focused = focusedSessionRef.current;
+    if (!focused) return;
+    if (mountedSessionTargetsRef.current.has(focused.key)) return;
+    focusedSessionRef.current = null;
+    const workspaceTarget = focused.workspaceTarget;
+    if (workspaceTarget && typeof workspaceTarget.focus === "function") {
+      workspaceTarget.focus();
+      return;
+    }
+    for (const target of mountedSessionTargetsRef.current.values()) {
+      if (typeof target.focus === "function") {
+        target.focus();
+        return;
+      }
+    }
+  });
   const searchToggleContextRef = useRef<{
     readonly searching: boolean;
     readonly searchKey: string;
@@ -2535,6 +2757,39 @@ export function HostTreeSidebarView({
   const readiness = readinessRef.current;
   useEffect(() => () => readiness.dispose(), [readiness]);
 
+  // R160 addendum 4: official complete PaseoAgent snapshots for every online
+  // host, through the public getPaseoClient(serverId).agents.list subscription.
+  // The directory is plain TypeScript; this tick only asks React to re-render
+  // after a snapshot/update/release. No polling and no per-agent refresh.
+  const [, setOfficialStateTick] = useState(0);
+  const officialDirectoryRef = useRef<OfficialAgentStateDirectory | null>(null);
+  const officialOnlineHostIds = useMemo(
+    () => hosts.filter((host) => isHostOnline(host)).map((host) => host.serverId),
+    [hosts],
+  );
+  const officialOnlineHostIdsKey = officialOnlineHostIds.join("\u0000");
+  const officialOnlineHostIdsRef = useRef(officialOnlineHostIds);
+  officialOnlineHostIdsRef.current = officialOnlineHostIds;
+  useEffect(() => {
+    const directory = new OfficialAgentStateDirectory({
+      getClient: (serverId) => getPaseoClient(serverId) as unknown as OfficialAgentsClient,
+    });
+    officialDirectoryRef.current = directory;
+    const unsubscribe = directory.subscribe(() => setOfficialStateTick((tick) => tick + 1));
+    const initialHostIds = officialOnlineHostIdsRef.current;
+    if (initialHostIds.length > 0) directory.setOnlineHosts(initialHostIds);
+    return () => {
+      unsubscribe();
+      directory.dispose();
+      if (officialDirectoryRef.current === directory) officialDirectoryRef.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    officialDirectoryRef.current?.setOnlineHosts(officialOnlineHostIds);
+    // officialOnlineHostIdsKey captures membership/content; the array itself may be a fresh derivation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [officialOnlineHostIdsKey]);
+
   const settingsRevision = settings.status === "ready" ? settings.revision : null;
   const settingsValues = settings.status === "ready" ? settings.values : null;
   useEffect(() => {
@@ -2602,26 +2857,15 @@ export function HostTreeSidebarView({
   }
   const sessionIndexResult = buildSessionIndex(
     sessionRows,
-    { showBackgroundSessions: prefs.showBackgroundSessions, searchTerms },
+    {
+      showBackgroundSessions: prefs.showBackgroundSessions,
+      searchTerms,
+      fullAgentStates: officialDirectoryRef.current?.states,
+    },
     sessionIndexCacheRef.current,
   );
   sessionIndexCacheRef.current = sessionIndexResult.cache;
   const sessionViews = sessionIndexResult.views;
-  // R160: workspaces owning at least one visible session whose effective kind
-  // is waiting. Native done/attention on those workspaces is displayed as
-  // waiting everywhere; the same set feeds grouping, sorting and row glyphs.
-  const derivedWaitingWorkspaceSet = new Set<string>();
-  for (const view of sessionViews.values()) {
-    // Same effective rollup kind every row renders; the full visible set of the
-    // workspace decides, independent of search title-hit narrowing.
-    if (view.visibleRows.some((row) => sessionStatusKind(row) === "waiting")) {
-      derivedWaitingWorkspaceSet.add(view.workspaceKey);
-    }
-  }
-  const resolveEffectiveIndicator = (
-    ws: Pick<PluginWorkspaceSnapshot, "indicator" | "ref">,
-  ): WorkspaceIndicator =>
-    resolveWorkspaceEffectiveIndicator(ws.indicator, derivedWaitingWorkspaceSet.has(ws.ref.key));
   searchToggleContextRef.current = { searching, searchKey, sessionViews };
   const activeSearchCollapsedSet =
     searching && searchExpansion?.searchKey === searchKey
@@ -2640,7 +2884,7 @@ export function HostTreeSidebarView({
     readiness.observe(hosts, allProjectRefs);
   }, [readiness, hosts, allProjectRefs]);
   // One workspace subscription feeds every view. Each workspace joins the
-  // groups it belongs to (project, pinned, status, active counts) in a single
+  // groups it belongs to (project, pinned, status, native indicator) in a single
   // pass, so the store is filtered and sorted once per change rather than five
   // times; `partitionWorkspaceGroups` splits the result per view.
   const mergedWorkspaceGroups = useWorkspaces({
@@ -2648,22 +2892,53 @@ export function HostTreeSidebarView({
       isVisibleWorkspace(ws, prefs, workspacesWithAgents) &&
       (matchesWorkspaceQuery(ws, hostLabelMap.get(ws.hostId) ?? ws.hostId, searchTerms) ||
         (searching && (sessionViews.get(ws.ref.key)?.titleHit ?? false))),
-    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveEffectiveIndicator),
-    groupBy: (ws) => workspaceGroupKeys(ws, resolveEffectiveIndicator(ws)),
+    orderBy: (left, right) => compareWorkspaceSnapshots(left, right, prefs),
+    groupBy: (ws) => workspaceGroupKeys(ws),
   });
-  // Unfiltered workspace inventory for expanded-key cleanup only: a running
+  // Unfiltered workspace inventory for expanded-key cleanup and for per-workspace
+  // search metadata used by group session sums. A running
   // search, hidden background workspace or archived-by-preference view must
   // never make an existing workspace look deleted. Readiness requires the
   // host be online AND have positively delivered workspace refs in this online
   // session; empty/loading/offline snapshots never prune expansion state.
-  const allWorkspaceRefs = useWorkspaces({});
+  const workspaceInventoryGroups = useWorkspaces({
+    groupBy: (ws) => ({ key: ws.ref.key, title: encodeWorkspaceSessionSearchMeta(ws) }),
+  });
+  const workspaceSearchMetaByKey = useMemo(() => {
+    const map = new Map<string, WorkspaceSessionSearchMeta>();
+    for (const group of workspaceInventoryGroups) {
+      for (const ref of group.items) {
+        const meta = decodeWorkspaceSessionSearchMeta(group.title);
+        if (meta) map.set(ref.key, meta);
+      }
+    }
+    return map;
+  }, [workspaceInventoryGroups]);
+  const allWorkspaceRefs = useMemo(
+    () => workspaceInventoryGroups.flatMap((group) => (group.items.length > 0 ? [group.items[0]!] : [])),
+    [workspaceInventoryGroups],
+  );
+  // R160 addendum 3: every group header sums the displayed SessionSummary of
+  // its current member workspaces (same object the workspace row's CountBadge
+  // renders, title-only search included). Group membership itself is unchanged.
+  const workspaceSessionSummaries = useMemo(() => {
+    const map = new Map<string, SessionSummary>();
+    for (const [workspaceKey, view] of sessionViews) {
+      const ownMatch = workspaceOwnMatchesSearch(
+        hostLabelMap,
+        workspaceSearchMetaByKey.get(workspaceKey),
+        searchTerms,
+      );
+      const summary = selectDisplayedWorkspaceSessions(view, searching, ownMatch).sessionSummary;
+      if (summary) map.set(workspaceKey, summary);
+    }
+    return map;
+  }, [sessionViews, workspaceSearchMetaByKey, hostLabelMap, searchTerms, searching]);
   const {
     pinnedRefs,
     workspaceGroups,
     statusGroups,
     projectIndicatorGroups,
-    activePinnedCount,
-    pinnedIndicator,
   } = useMemo(
     () => partitionWorkspaceGroups(mergedWorkspaceGroups),
     [mergedWorkspaceGroups],
@@ -2678,6 +2953,7 @@ export function HostTreeSidebarView({
         workspaceGroups,
         projectIndicatorGroups,
         searchTerms,
+        workspaceSessionSummaries,
       }),
     [
       hosts,
@@ -2686,11 +2962,21 @@ export function HostTreeSidebarView({
       workspaceGroups,
       projectIndicatorGroups,
       searchTerms,
+      workspaceSessionSummaries,
     ],
   );
   const statusSections = useMemo(
-    () => assembleStatusSections({ statusGroups }),
-    [statusGroups],
+    () => assembleStatusSections({ statusGroups, workspaceSessionSummaries }),
+    [statusGroups, workspaceSessionSummaries],
+  );
+  const pinnedSessionSummary = useMemo(
+    () =>
+      mergeSessionSummaries(
+        pinnedRefs
+          .map((ref) => workspaceSessionSummaries.get(ref.key))
+          .filter((summary): summary is SessionSummary => summary !== undefined),
+      ),
+    [pinnedRefs, workspaceSessionSummaries],
   );
 
   const updatePrefs = useCallback(
@@ -2924,8 +3210,7 @@ export function HostTreeSidebarView({
       >
         <PinnedSection
           pinnedRefs={pinnedRefs}
-          activeCount={activePinnedCount}
-          indicator={pinnedIndicator}
+          sessionSummary={pinnedSessionSummary}
           collapsed={collapsedGroupSet.has("pinned")}
           searching={searching}
           hostLabelMap={hostLabelMap}
@@ -2936,7 +3221,9 @@ export function HostTreeSidebarView({
           onToggle={() => updatePrefs({ type: "toggleGroup", groupKey: "pinned" })}
           onOpenWorkspaceMenu={openWorkspaceMenu}
           sessionViews={sessionViews}
-          derivedWaitingWorkspaceSet={derivedWaitingWorkspaceSet}
+          registerSessionFocusTarget={registerSessionFocusTarget}
+          onFocusSession={handleSessionFocus}
+          onBlurSession={handleSessionBlur}
           expandedWorkspaceSet={expandedWorkspaceSet}
           searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
           searchTerms={searchTerms}
@@ -2957,7 +3244,14 @@ export function HostTreeSidebarView({
           />
         )}
         {isEmpty ? (
-          <View style={{ padding: 16, alignItems: "center" }}>
+          <View
+            style={{
+              paddingLeft: sessionContentLeft(fs, layout.compact, isCoarsePointer()),
+              paddingRight: 16,
+              paddingVertical: 16,
+              alignItems: "flex-start",
+            }}
+          >
             <Text style={{ fontSize: fs(12), color: theme.colors.foregroundMuted }}>
               {searching
                 ? isStatusView
@@ -2983,7 +3277,9 @@ export function HostTreeSidebarView({
               onToggle={(groupKey) => updatePrefs({ type: "toggleGroup", groupKey })}
               onOpenWorkspaceMenu={openWorkspaceMenu}
               sessionViews={sessionViews}
-              derivedWaitingWorkspaceSet={derivedWaitingWorkspaceSet}
+              registerSessionFocusTarget={registerSessionFocusTarget}
+              onFocusSession={handleSessionFocus}
+              onBlurSession={handleSessionBlur}
               expandedWorkspaceSet={expandedWorkspaceSet}
               searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
               searchTerms={searchTerms}
@@ -3002,9 +3298,7 @@ export function HostTreeSidebarView({
               <View key={hostSection.host.serverId} style={{ marginBottom: 4 }}>
                 <HostHeader
                   host={hostSection.host}
-                  workspaceCount={hostSection.workspaceCount}
-                  activeCount={hostSection.activeCount}
-                  indicator={hostSection.indicator}
+                  sessionSummary={hostSection.sessionSummary}
                   expanded={hostExpanded}
                   compact={layout.compact}
                   theme={theme}
@@ -3045,7 +3339,9 @@ export function HostTreeSidebarView({
                           theme={theme}
                           navigation={navigation}
                           sessionViews={sessionViews}
-                          derivedWaitingWorkspaceSet={derivedWaitingWorkspaceSet}
+                          registerSessionFocusTarget={registerSessionFocusTarget}
+                          onFocusSession={handleSessionFocus}
+                          onBlurSession={handleSessionBlur}
               expandedWorkspaceSet={expandedWorkspaceSet}
               searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
               searchTerms={searchTerms}

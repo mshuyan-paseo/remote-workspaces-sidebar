@@ -12,7 +12,12 @@ import type {
 } from "@getpaseo/plugin/client";
 import type { HostTreePreferences } from "../shared/preferences.ts";
 import { PROJECTLESS_GROUP_PREFIX, UNASSIGNED_PREFIX } from "../shared/preferences.ts";
-import type { SessionActiveKind } from "./session-model.ts";
+import {
+  EMPTY_SESSION_SUMMARY,
+  mergeSessionSummaries,
+  type SessionActiveKind,
+  type SessionSummary,
+} from "./session-model.ts";
 
 export type { WorkspaceIndicator };
 
@@ -192,11 +197,10 @@ type ProjectGroupMetaSource = Pick<
 
 export function encodeProjectGroupMeta(
   ws: ProjectGroupMetaSource,
-  indicatorOverride?: WorkspaceIndicator,
 ): string {
   const meta: ProjectGroupSummary = {
     hostId: ws.hostId,
-    indicator: indicatorOverride ?? ws.indicator,
+    indicator: ws.indicator,
     latestAt: workspaceActivityMs(ws),
   };
   return JSON.stringify(meta);
@@ -288,16 +292,17 @@ export interface ProjectSectionModel {
   projectRef: ProjectRef;
   fallbackDisplayName?: string;
   workspaceRefs: readonly WorkspaceRef[];
-  activeCount: number;
+  /** R160 addendum 3: sum of member workspace SessionSummary objects for the header numbers/color. */
+  sessionSummary: SessionSummary;
+  /** Native workspace status aggregation still used for the project header glyph. */
   indicator: WorkspaceIndicator;
 }
 
 export interface HostSectionModel {
   host: HostSummaryLike;
   projects: ProjectSectionModel[];
-  workspaceCount: number;
-  activeCount: number;
-  indicator: WorkspaceIndicator;
+  /** Sum of the host's project/member-workspace session summaries. */
+  sessionSummary: SessionSummary;
 }
 
 export function assembleHostTree(input: {
@@ -307,18 +312,26 @@ export function assembleHostTree(input: {
   workspaceGroups: readonly Group<WorkspaceRef>[];
   projectIndicatorGroups?: readonly Group<WorkspaceRef>[];
   searchTerms: readonly string[];
+  /** Per-workspace displayed SessionSummary (title-only search already resolved by the caller). */
+  workspaceSessionSummaries?: ReadonlyMap<string, SessionSummary>;
 }): HostSectionModel[] {
   const projectRefByKey = new Map<string, ProjectRef>();
   for (const ref of input.allProjectRefs) {
     projectRefByKey.set(ref.key, ref);
   }
 
+  const summaryForRefs = (refs: readonly WorkspaceRef[]): SessionSummary =>
+    mergeSessionSummaries(
+      refs
+        .map((ref) => input.workspaceSessionSummaries?.get(ref.key))
+        .filter((summary): summary is SessionSummary => summary !== undefined),
+    );
+
   const hasIndicatorGroups = input.projectIndicatorGroups !== undefined;
-  const activeGroupByProject = new Map<string, { indicator: WorkspaceIndicator; count: number }>();
+  const activeGroupByProject = new Map<string, { indicator: WorkspaceIndicator }>();
   for (const group of input.projectIndicatorGroups ?? []) {
     activeGroupByProject.set(group.key, {
       indicator: (group.title as WorkspaceIndicator | null) ?? "done",
-      count: group.items.length,
     });
   }
 
@@ -327,9 +340,7 @@ export function assembleHostTree(input: {
     hostSections.set(host.serverId, {
       host,
       projects: [],
-      workspaceCount: 0,
-      activeCount: 0,
-      indicator: "done",
+      sessionSummary: EMPTY_SESSION_SUMMARY,
     });
   }
 
@@ -340,9 +351,7 @@ export function assembleHostTree(input: {
       section = {
         host: unknownHostSummary(hostId),
         projects: [],
-        workspaceCount: 0,
-        activeCount: 0,
-        indicator: "done",
+        sessionSummary: EMPTY_SESSION_SUMMARY,
       };
       hostSections.set(hostId, section);
     }
@@ -363,22 +372,16 @@ export function assembleHostTree(input: {
       seenProjectKeys.add(group.key);
       const activeInfo = activeGroupByProject.get(group.key);
       const indicator = activeInfo?.indicator ?? (hasIndicatorGroups ? "done" : meta?.indicator ?? "done");
-      const activeCount = hasIndicatorGroups
-        ? Math.min(activeInfo?.count ?? 0, group.items.length)
-        : 0;
+      const sessionSummary = summaryForRefs(group.items);
       section.projects.push({
         kind: "projectless",
         projectRef: { kind: "project", key: group.key, hostId, id: "__projectless__" },
         fallbackDisplayName: PROJECTLESS_GROUP_LABEL,
         workspaceRefs: group.items,
-        activeCount,
+        sessionSummary,
         indicator,
       });
-      section.workspaceCount += group.items.length;
-      section.activeCount += activeCount;
-      if (compareIndicatorSeverity(indicator, section.indicator) < 0) {
-        section.indicator = indicator;
-      }
+      section.sessionSummary = mergeSessionSummaries([section.sessionSummary, sessionSummary]);
       continue;
     }
 
@@ -404,23 +407,17 @@ export function assembleHostTree(input: {
     // miss and report done/0 for syncing projects.
     const activeInfo = activeGroupByProject.get(group.key);
     const indicator = activeInfo?.indicator ?? (hasIndicatorGroups ? "done" : meta?.indicator ?? "done");
-    const activeCount = hasIndicatorGroups
-      ? Math.min(activeInfo?.count ?? 0, group.items.length)
-      : 0;
+    const sessionSummary = summaryForRefs(group.items);
 
     section.projects.push({
       kind: projectRef ? "project" : "unassigned",
       projectRef: effectiveProjectRef,
       fallbackDisplayName,
       workspaceRefs: group.items,
-      activeCount,
+      sessionSummary,
       indicator,
     });
-    section.workspaceCount += group.items.length;
-    section.activeCount += activeCount;
-    if (compareIndicatorSeverity(indicator, section.indicator) < 0) {
-      section.indicator = indicator;
-    }
+    section.sessionSummary = mergeSessionSummaries([section.sessionSummary, sessionSummary]);
   }
 
   // Append projects without matching workspaces only when no search query is active
@@ -434,7 +431,7 @@ export function assembleHostTree(input: {
       kind: "project",
       projectRef,
       workspaceRefs: [],
-      activeCount: 0,
+      sessionSummary: EMPTY_SESSION_SUMMARY,
       indicator: "done",
     });
   }
@@ -465,10 +462,8 @@ export const WORKSPACE_GROUP_PREFIXES = Object.freeze({
   pinned: "pinned",
   /** Key: resolved indicator; non-pinned workspaces only. Feeds the status view. */
   status: "status:",
-  /** Key: project + indicator; active workspaces only. Feeds per-project active counts. */
+  /** Key: project + indicator; active workspaces only. Carries most-severe native indicator for project header glyph. */
   activeProject: "active-project:",
-  /** Key: indicator; active pinned workspaces only. Feeds the pinned header. */
-  activePinned: "active-pinned:",
 });
 
 type GroupKey = string | { readonly key: string; readonly title?: string };
@@ -479,12 +474,9 @@ type GroupKey = string | { readonly key: string; readonly title?: string };
  */
 export function workspaceGroupKeys(
   ws: Pick<PluginWorkspaceSnapshot, "project" | "pinnedAt"> & ProjectGroupMetaSource,
-  indicatorOverride?: WorkspaceIndicator,
 ): GroupKey[] {
-  // R160: status-view grouping, active-project/active-pinned counts and the
-  // project metadata title all read the one effective indicator supplied by
-  // the caller; without an override this is the native indicator unchanged.
-  const indicator = indicatorOverride ?? ws.indicator;
+  // R160 addendum 4: workspace grouping/status always uses the host-native indicator.
+  const indicator = ws.indicator;
   // Projectless workspaces (Paseo 0.21.4) join one fixed group per host instead
   // of dereferencing a null project ref; never the "__unassigned__" placeholder,
   // which means "project ref still syncing".
@@ -492,7 +484,7 @@ export function workspaceGroupKeys(
   const keys: GroupKey[] = [
     {
       key: WORKSPACE_GROUP_PREFIXES.project + projectKey,
-      title: encodeProjectGroupMeta(ws, indicator),
+      title: encodeProjectGroupMeta(ws),
     },
   ];
   if (ws.pinnedAt) {
@@ -505,14 +497,11 @@ export function workspaceGroupKeys(
       key: WORKSPACE_GROUP_PREFIXES.activeProject + `${projectKey}:${indicator}`,
       title: indicator,
     });
-    if (ws.pinnedAt) {
-      keys.push({ key: WORKSPACE_GROUP_PREFIXES.activePinned + indicator, title: indicator });
-    }
   }
   return keys;
 }
 
-/** The five views the sidebar derives from the one workspace projection. */
+/** Views the sidebar derives from the one workspace projection. */
 export interface WorkspaceViews {
   /** Pinned workspaces in display order. */
   pinnedRefs: readonly WorkspaceRef[];
@@ -522,10 +511,6 @@ export interface WorkspaceViews {
   statusGroups: readonly Group<WorkspaceRef>[];
   /** Active workspaces per project; the title is the most severe indicator. */
   projectIndicatorGroups: readonly Group<WorkspaceRef>[];
-  /** Number of active pinned workspaces. */
-  activePinnedCount: number;
-  /** Most severe indicator among the active pinned workspaces. */
-  pinnedIndicator: WorkspaceIndicator;
 }
 
 function startsWith(key: string, prefix: string): boolean {
@@ -544,8 +529,6 @@ export function partitionWorkspaceGroups(
   const workspaceGroups: Group<WorkspaceRef>[] = [];
   const statusGroups: Group<WorkspaceRef>[] = [];
   const activeByProject = new Map<string, Group<WorkspaceRef>>();
-  const activePinned = new Map<WorkspaceIndicator, number>();
-  let pinnedIndicator: WorkspaceIndicator = "done";
 
   for (const group of groups) {
     const { key } = group;
@@ -563,9 +546,6 @@ export function partitionWorkspaceGroups(
           ? existing.title
           : indicator;
       activeByProject.set(projectKey, { key: projectKey, title, color: null, items });
-    } else if (startsWith(key, WORKSPACE_GROUP_PREFIXES.activePinned)) {
-      const indicator = key.slice(WORKSPACE_GROUP_PREFIXES.activePinned.length) as WorkspaceIndicator;
-      activePinned.set(indicator, (activePinned.get(indicator) ?? 0) + group.items.length);
     } else if (startsWith(key, WORKSPACE_GROUP_PREFIXES.status)) {
       // Consumers key by the bare indicator / project key, not by the merged prefix.
       statusGroups.push({ ...group, key: key.slice(WORKSPACE_GROUP_PREFIXES.status.length) });
@@ -576,19 +556,11 @@ export function partitionWorkspaceGroups(
     }
   }
 
-  let activePinnedCount = 0;
-  for (const [indicator, count] of activePinned) {
-    activePinnedCount += count;
-    if (compareIndicatorSeverity(pinnedIndicator, indicator) > 0) pinnedIndicator = indicator;
-  }
-
   return {
     pinnedRefs,
     workspaceGroups,
     statusGroups,
     projectIndicatorGroups: [...activeByProject.values()],
-    activePinnedCount,
-    pinnedIndicator,
   };
 }
 
@@ -615,10 +587,13 @@ export interface StatusSectionModel {
   groupKey: string;
   label: string;
   workspaceRefs: readonly WorkspaceRef[];
+  /** R160 addendum 3: sum of member workspace SessionSummary objects for the group header numbers/color. */
+  sessionSummary: SessionSummary;
 }
 
 export function assembleStatusSections(input: {
   statusGroups: readonly Group<WorkspaceRef>[];
+  workspaceSessionSummaries?: ReadonlyMap<string, SessionSummary>;
 }): StatusSectionModel[] {
   const groupByIndicator = new Map<string, Group<WorkspaceRef>>();
   for (const group of input.statusGroups) {
@@ -634,6 +609,11 @@ export function assembleStatusSections(input: {
       groupKey: `status:${indicator}`,
       label: STATUS_GROUP_LABELS[indicator],
       workspaceRefs: group.items,
+      sessionSummary: mergeSessionSummaries(
+        group.items
+          .map((ref) => input.workspaceSessionSummaries?.get(ref.key))
+          .filter((summary): summary is SessionSummary => summary !== undefined),
+      ),
     });
   }
   return sections;
@@ -776,22 +756,6 @@ export function indicatorVisual(
 }
 
 /**
- * R160 effective workspace status. Native indicators are authoritative; only a
- * native `done` or `attention` workspace that owns at least one derived
- * `waiting` session is shown as `waiting` so the workspace row never
- * contradicts its sessions. needs_input/failed/running/waiting are never
- * rewritten. The result feeds the same indicatorVisual(), status grouping,
- * active-project/active-pinned counts and runningFirst ordering.
- */
-export function resolveWorkspaceEffectiveIndicator(
-  indicator: WorkspaceIndicator,
-  hasWaitingSession: boolean,
-): WorkspaceIndicator {
-  if (!hasWaitingSession) return indicator;
-  return indicator === "done" || indicator === "attention" ? "waiting" : indicator;
-}
-
-/**
  * R160 display labels only: default status names (运行中/等待中/已完成…) are no
  * longer drawn as text on workspace rows — the right side carries the
  * active/total CountBadge and the glyph carries the status. A host-provided
@@ -816,19 +780,17 @@ export function resolveWorkspaceStatusDisplay(input: {
 }
 
 const SESSION_COUNT_INDICATOR: Record<SessionActiveKind, WorkspaceIndicator> = {
-  needs_attention: "needs_input",
-  error: "failed",
+  needs_input: "needs_input",
+  failed: "failed",
   running: "running",
   waiting: "waiting",
-  // indicatorColor("done") is the muted foreground token; "done" is mapped
-  // directly so the active numerator never borrows the accent-green header rule.
-  initializing: "done",
 };
 
 /**
- * R160 colour of the active numerator: the most urgent active session kind
- * rendered through the existing indicatorColor mapping. initializing falls to
- * the muted foreground (indicatorColor("done")), never accent green.
+ * R160 colour of the active numerator (workspace row and, addendum 3, every
+ * group header): the most urgent official active bucket rendered through the
+ * same indicatorColor mapping. attention/done are never active leads; zero
+ * active renders the muted total only.
  */
 export function sessionCountColor(
   kind: SessionActiveKind | null,

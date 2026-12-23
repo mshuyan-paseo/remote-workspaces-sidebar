@@ -1,670 +1,511 @@
 /**
- * Dispatch 160 / R47-R8 — status rollup, effective workspace status and
- * active/total counts. Derived from the dispatch before implementation.
+ * Dispatch 160 addendum 4 (supersedes the R160 self-derived rollup):
+ * session status is only Paseo's official deriveAgentStateBucket over complete
+ * PaseoAgent snapshots fetched via one public agents.list subscription per
+ * online host. No plugin status mapping and no parent/child waiting synthesis.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  SESSION_IDLE_LIMIT,
-  allocateVisibleRoots,
+  deriveAgentStateBucket,
+  getWorkspaceStateBucketPriority,
+} from "@getpaseo/protocol/agent-state-bucket";
+import {
+  OfficialAgentStateDirectory,
+  agentStateKey,
+  deriveOfficialAgentBucket,
+  deriveReducedSessionBucket,
+} from "../client/official-agent-state.ts";
+import {
   buildSessionIndex,
-  buildSessionTree,
-  computeSessionArchiveImpact,
-  rollupSessionStatuses,
-  sessionArchiveSummary,
-  sessionIsIdleLimited,
-  sessionKey,
-  sessionStatusKind,
+  decodeSessionSnapshot,
+  decorateSessionStates,
+  encodeSessionGroup,
+  mergeSessionSummaries,
+  sessionStateBucket,
   sessionStatusLabel,
   summarizeSessions,
 } from "../client/session-model.ts";
-import {
-  assembleHostTree,
-  assembleStatusSections,
-  compareWorkspaceSnapshots,
-  encodeProjectGroupMeta,
-  indicatorColor,
-  indicatorVisual,
-  partitionWorkspaceGroups,
-  resolveWorkspaceEffectiveIndicator,
-  resolveWorkspaceStatusDisplay,
-  sessionCountColor,
-  workspaceGroupKeys,
-} from "../client/tree-model.ts";
 
 const NOW = Date.parse("2026-12-23T12:00:00.000Z");
 const at = (minutesAgo) => new Date(NOW - minutesAgo * 60_000).toISOString();
 const refKey = (hostId, id) => JSON.stringify([hostId, id]);
-const agentRef = (hostId, id) => ({ kind: "agent", key: refKey(hostId, id), hostId, id });
 const wsRef = (hostId, id) => ({ kind: "workspace", key: refKey(hostId, id), hostId, id });
 
-function makeRow(id, extra = {}) {
-  const hostId = extra.hostId ?? "h1";
-  const workspaceId = extra.workspaceId ?? "w1";
+/** Faithful complete PaseoAgent-shaped fixture (the fields official derivation reads plus id/timestamps). */
+function completeAgent(id, extra = {}) {
   return {
-    ref: agentRef(hostId, id),
-    hostId,
-    workspace: wsRef(hostId, workspaceId),
-    parentAgent: null,
-    openAgentTab: false,
     id,
-    workspaceId,
     status: "idle",
-    backgroundWork: { count: 0 },
-    background: false,
-    title: id,
-    lastActivityAt: at(10),
+    updatedAt: at(5),
+    createdAt: at(30),
+    waitingOn: null,
+    backgroundWork: { count: 0, runningCount: 0, heartbeatCount: 0 },
+    pendingPermissions: [],
     requiresAttention: false,
     attentionReason: null,
+    archivedAt: null,
+    background: false,
+    title: id,
     ...extra,
   };
 }
 
-function kindOf(rollup, row) {
-  return rollup.kindByKey.get(sessionKey(row.hostId, row.id));
+/** Reference implementation from the public official package, called independently from our wrapper. */
+function officialReference(agent) {
+  return deriveAgentStateBucket({
+    status: agent.status,
+    pendingPermissionCount: agent.pendingPermissionCount ?? agent.pendingPermissions?.length ?? 0,
+    requiresAttention: agent.requiresAttention === true,
+    attentionReason: agent.attentionReason,
+    backgroundWork: agent.backgroundWork ?? null,
+    waitingOn: agent.waitingOn ?? null,
+  });
 }
 
-function ids(nodes) {
-  return nodes.map((node) => node.row.id);
-}
-
-// ---------------------------------------------------------------------------
-// 1. Parent waits on any in-progress descendant.
-// ---------------------------------------------------------------------------
-test("status-rollup: R160 an idle parent waits on any in-progress descendant across hosts and restores as soon as it settles", () => {
-  const parent = makeRow("parent-idle", { hostId: "h1", workspaceId: "w1", lastActivityAt: at(50) });
-  const child = makeRow("child-remote", {
-    hostId: "h2", workspaceId: "w2", status: "running", parentAgent: parent.ref, lastActivityAt: at(1),
-  });
-  const first = rollupSessionStatuses([parent, child]);
-  assert.equal(kindOf(first, parent), "waiting");
-  assert.equal(kindOf(first, child), "running");
-  assert.equal(sessionStatusLabel(first.rows[0]), "等待中");
-  assert.equal(sessionStatusKind(first.rows[0]), "waiting", "the decorated row is the single result every consumer sees");
-  assert.equal(sessionIsIdleLimited(first.rows[0]), false);
-
-  const variants = [
-    [{ status: "initializing" }, "waiting"],
-    [{ status: "idle", requiresAttention: true, attentionReason: "permission" }, "waiting"],
-    [{ status: "closed", requiresAttention: true, attentionReason: "needs_input" }, "waiting"],
-    [{ status: "idle", backgroundWork: { count: 1 } }, "waiting"],
-    [{ status: "closed", backgroundWork: { count: 3 } }, "waiting"],
-    [{ status: "idle", requiresAttention: true, attentionReason: "finished" }, "idle"],
-    [{ status: "closed", requiresAttention: true, attentionReason: "finished" }, "idle"],
-    [{ status: "error" }, "idle"],
-    [{ status: "idle", requiresAttention: true, attentionReason: "error" }, "idle"],
-    [{ status: "idle" }, "idle"],
-    [{ status: "closed" }, "idle"],
-  ];
-  for (const [patch, expected] of variants) {
-    const updated = { ...child, ...patch };
-    const result = rollupSessionStatuses([parent, updated]);
-    assert.equal(kindOf(result, parent), expected, `descendant ${JSON.stringify(patch)} → parent ${expected}`);
-    assert.equal(kindOf(result, updated), sessionStatusKind({ ...updated, rollupKind: undefined }));
-  }
-  // Archiving removes the child from the snapshot: the parent restores at once.
-  const archived = rollupSessionStatuses([parent]);
-  assert.equal(kindOf(archived, parent), "idle");
-  assert.equal(sessionStatusLabel(archived.rows[0]), "空闲");
-});
-
-test("status-rollup: R160 precedence keeps self needs-attention/error/running and propagates through idle intermediates", () => {
-  const selfCases = [
-    [{ status: "idle", requiresAttention: true, attentionReason: "permission" }, "needs_attention"],
-    [{ status: "error" }, "error"],
-    [{ status: "idle", requiresAttention: true, attentionReason: "error" }, "error"],
-    [{ status: "running" }, "running"],
-    [{ status: "running", requiresAttention: true, attentionReason: "finished" }, "running"],
-  ];
-  for (const [patch, expected] of selfCases) {
-    const parent = makeRow(`parent-${expected}`, patch);
-    const child = makeRow("child-running", { status: "running", parentAgent: parent.ref });
-    const result = rollupSessionStatuses([parent, child]);
-    assert.equal(kindOf(result, parent), expected, `self ${expected} is never overwritten by a running descendant`);
-  }
-
-  const unreadParent = makeRow("unread-parent", {
-    status: "idle", requiresAttention: true, attentionReason: "finished", lastActivityAt: at(40),
-  });
-  const initParent = makeRow("init-parent", { status: "initializing", lastActivityAt: at(30) });
-  const runningChild = makeRow("running-child", { status: "running", parentAgent: unreadParent.ref });
-  const initChild = makeRow("init-child", { status: "initializing", parentAgent: initParent.ref });
-  const waitingParent = makeRow("waiting-parent", { status: "idle", backgroundWork: { count: 2 } });
-  const result = rollupSessionStatuses([unreadParent, initParent, runningChild, initChild, waitingParent]);
-  assert.equal(kindOf(result, unreadParent), "waiting", "a finished-unread parent with a live descendant waits instead of showing the quiet unread dot");
-  assert.equal(kindOf(result, initParent), "waiting", "self is not needs-attention/error/running → a starting parent with a live descendant waits");
-  assert.equal(kindOf(result, runningChild), "running");
-  assert.equal(kindOf(result, initChild), "initializing");
-  assert.equal(kindOf(result, waitingParent), "waiting", "public backgroundWork waiting stays waiting");
-  const labels = Object.fromEntries(result.rows.map((row) => [row.id, sessionStatusLabel(row)]));
-  assert.equal(labels["unread-parent"], "等待中");
-  assert.equal(labels["init-parent"], "等待中");
-  assert.equal(labels["waiting-parent"], "等待中");
-
-  // Without a live descendant both passive bases restore to themselves.
-  const settled = rollupSessionStatuses([unreadParent, initParent, waitingParent]);
-  assert.equal(kindOf(settled, unreadParent), "new_result");
-  assert.equal(kindOf(settled, initParent), "initializing");
-  assert.equal(kindOf(settled, waitingParent), "waiting");
-
-  // Transitive: root idle → middle idle → leaf running.
-  const root = makeRow("root", { lastActivityAt: at(100) });
-  const middle = makeRow("middle", { lastActivityAt: at(50) });
-  const leaf = makeRow("leaf", { status: "running", lastActivityAt: at(1) });
-  middle.parentAgent = root.ref;
-  leaf.parentAgent = middle.ref;
-  const chain = rollupSessionStatuses([leaf, root, middle]);
-  assert.equal(kindOf(chain, root), "waiting");
-  assert.equal(kindOf(chain, middle), "waiting");
-  assert.equal(kindOf(chain, leaf), "running");
-
-  // Error is not in progress: an idle middle over an errored leaf stays idle.
-  const erroredLeaf = { ...leaf, status: "error" };
-  const errored = rollupSessionStatuses([erroredLeaf, root, middle]);
-  assert.equal(kindOf(errored, root), "idle");
-  assert.equal(kindOf(errored, middle), "idle");
-  assert.equal(kindOf(errored, erroredLeaf), "error");
-
-  // An errored middle keeps error, yet a running grandchild is still a descendant of root.
-  const errorMiddle = makeRow("error-middle", { status: "error", parentAgent: root.ref });
-  const deepRunning = makeRow("deep-running", { status: "running", parentAgent: errorMiddle.ref });
-  const mixed = rollupSessionStatuses([root, errorMiddle, deepRunning]);
-  assert.equal(kindOf(mixed, errorMiddle), "error");
-  assert.equal(kindOf(mixed, root), "waiting");
-  assert.equal(kindOf(mixed, deepRunning), "running");
-
-  // A sibling that is in progress is enough even when another sibling errored/finished.
-  const secondParent = makeRow("second-parent");
-  const runningSibling = makeRow("running-sibling", { status: "running", parentAgent: secondParent.ref });
-  const finishedSibling = makeRow("finished-sibling", { status: "idle", requiresAttention: true, attentionReason: "finished", parentAgent: secondParent.ref });
-  const erroredSibling = makeRow("errored-sibling", { status: "error", parentAgent: secondParent.ref });
-  const siblingResult = rollupSessionStatuses([secondParent, erroredSibling, finishedSibling]);
-  assert.equal(kindOf(siblingResult, secondParent), "idle", "only error/new-result/idle descendants do not make the parent wait");
-  assert.equal(kindOf(siblingResult, finishedSibling), "new_result");
-  const withRunning = rollupSessionStatuses([secondParent, erroredSibling, finishedSibling, runningSibling]);
-  assert.equal(kindOf(withRunning, secondParent), "waiting");
-});
-
-test("status-rollup: R160 the global index spans workspaces, hidden background rows and isolates identical bare ids on different hosts", () => {
-  const crossWsParent = makeRow("cross-ws-parent", { hostId: "h1", workspaceId: "w1" });
-  const crossWsChild = makeRow("cross-ws-child", { hostId: "h1", workspaceId: "w2", status: "running", parentAgent: crossWsParent.ref });
-  const hiddenParent = makeRow("hidden-parent", { hostId: "h1", workspaceId: "w1" });
-  const hiddenBgChild = makeRow("hidden-bg-child", { hostId: "h1", workspaceId: "w3", status: "running", background: true, parentAgent: hiddenParent.ref });
-  const raw = [crossWsParent, crossWsChild, hiddenParent, hiddenBgChild];
-
-  const off = buildSessionIndex(raw, { showBackgroundSessions: false, searchTerms: [] });
-  const w1 = off.views.get(refKey("h1", "w1"));
-  assert.ok(w1);
-  assert.deepEqual(ids(w1.allTree.roots).sort(), ["cross-ws-parent", "hidden-parent"]);
-  for (const node of w1.allTree.roots) {
-    assert.equal(node.row.rollupKind, "waiting", `${node.row.id} waits on a descendant that is not in its visible workspace tree`);
-    assert.equal(node.exempt, true);
-  }
-  assert.equal(w1.summaryAll.total, 2, "hidden background sessions stay out of the visible denominator");
-  assert.equal(w1.summaryAll.active, 2);
-  assert.deepEqual(w1.summaryAll, { total: 2, running: 0, active: 2, leadKind: "waiting" }, "both visible parents are active waiting rows in the summary");
-  assert.equal(w1.allTree.roots.find((node) => node.row.id === "cross-ws-parent").children.length, 0, "cross-workspace child is not nested visually");
-  assert.equal(off.views.has(refKey("h1", "w3")), false, "a workspace whose only session is a hidden background helper has no visible view");
-  assert.equal(off.views.get(refKey("h1", "w2")).allTree.roots[0].row.id, "cross-ws-child");
-  assert.equal(sessionStatusKind(off.views.get(refKey("h1", "w2")).allTree.roots[0].row), "running");
-
-  const on = buildSessionIndex(raw, { showBackgroundSessions: true, searchTerms: [] });
-  assert.equal(on.views.get(refKey("h1", "w1")).summaryAll.total, 2);
-  const w3 = on.views.get(refKey("h1", "w3"));
-  assert.ok(w3, "turning hidden background sessions on makes the helper visible in its own workspace");
-  assert.equal(sessionStatusKind(w3.allTree.roots[0].row), "running");
-
-  // Same bare ids on two hosts never share a parent link or a kind.
-  const h1Same = makeRow("same", { hostId: "h1", status: "idle" });
-  const h2Same = makeRow("same", { hostId: "h2", status: "running" });
-  const h1Root = makeRow("root", { hostId: "h1", status: "idle" });
-  const h1Dup = makeRow("dup", { hostId: "h1", status: "idle", parentAgent: h1Root.ref });
-  const h2Dup = makeRow("dup", { hostId: "h2", status: "running" });
-  const isolated = [h1Same, h2Same, h1Root, h1Dup, h2Dup];
-  for (const order of [isolated, [...isolated].reverse(), [h2Dup, h1Dup, h2Same, h1Root, h1Same]]) {
-    const result = rollupSessionStatuses(order);
-    assert.equal(kindOf(result, h1Same), "idle", "h1 same stays idle while h2 same runs");
-    assert.equal(kindOf(result, h2Same), "running");
-    assert.equal(kindOf(result, h1Root), "idle", "h2 running dup never becomes a child of h1 root");
-    assert.equal(kindOf(result, h1Dup), "idle");
-    assert.equal(kindOf(result, h2Dup), "running");
-  }
-});
-
-test("status-rollup: R160 parent cycles terminate deterministically and deep chains stay iterative", () => {
-  const a = makeRow("a", { status: "idle" });
-  const b = makeRow("b", { status: "idle" });
-  a.parentAgent = b.ref;
-  b.parentAgent = a.ref;
-  const idleCycle = rollupSessionStatuses([a, b]);
-  assert.equal(kindOf(idleCycle, a), "idle");
-  assert.equal(kindOf(idleCycle, b), "idle");
-  assert.equal(kindOf(rollupSessionStatuses([b, a]), a), "idle", "input order does not change the cycle result");
-
-  const self = makeRow("self", { status: "idle" });
-  self.parentAgent = self.ref;
-  assert.equal(kindOf(rollupSessionStatuses([self]), self), "idle", "a self-parented idle row is not its own live descendant");
-
-  const runner = makeRow("runner", { status: "running" });
-  const sleeper = makeRow("sleeper", { status: "idle" });
-  runner.parentAgent = sleeper.ref;
-  sleeper.parentAgent = runner.ref;
-  const activeCycle = rollupSessionStatuses([runner, sleeper]);
-  assert.equal(kindOf(activeCycle, runner), "running", "running is never overwritten inside a cycle");
-  assert.equal(kindOf(activeCycle, sleeper), "waiting", "the other member waits on the running cycle member");
-
-  const errorOne = makeRow("error-one", { status: "error" });
-  const idleTwo = makeRow("idle-two", { status: "idle" });
-  errorOne.parentAgent = idleTwo.ref;
-  idleTwo.parentAgent = errorOne.ref;
-  const quietErrorCycle = rollupSessionStatuses([errorOne, idleTwo]);
-  assert.equal(kindOf(quietErrorCycle, errorOne), "error");
-  assert.equal(kindOf(quietErrorCycle, idleTwo), "idle", "error alone is not in progress");
-
-  const external = makeRow("external-runner", { status: "running" });
-  const errorWithChild = makeRow("error-with-child", { status: "error", parentAgent: idleTwo.ref });
-  idleTwo.parentAgent = errorWithChild.ref;
-  external.parentAgent = errorWithChild.ref;
-  const fedCycle = rollupSessionStatuses([errorWithChild, idleTwo, external]);
-  assert.equal(kindOf(fedCycle, errorWithChild), "error", "self error/cycle is never overridden");
-  assert.equal(kindOf(fedCycle, idleTwo), "waiting", "external running descendant reaches the idle cycle member");
-  assert.equal(kindOf(fedCycle, external), "running");
-
-  // 6000-level acyclic chain, deepest row running: no recursion, every ancestor waits.
-  const DEPTH = 6000;
-  const pad = (value) => String(value).padStart(5, "0");
-  const chain = Array.from({ length: DEPTH + 1 }, (_, index) => makeRow(`deep-${pad(index)}`, { lastActivityAt: at(100) }));
-  for (let index = 1; index <= DEPTH; index += 1) chain[index].parentAgent = chain[index - 1].ref;
-  chain[DEPTH].status = "running";
-  const started = performance.now();
-  const deep = rollupSessionStatuses([...chain].reverse());
-  const elapsed = performance.now() - started;
-  assert.equal(deep.rows.length, DEPTH + 1);
-  for (let index = 0; index < DEPTH; index += 1) {
-    assert.equal(kindOf(deep, chain[index]), "waiting", `deep ancestor ${index} waits iteratively`);
-  }
-  assert.equal(kindOf(deep, chain[DEPTH]), "running");
-  assert.ok(elapsed < 5000, `linear rollup of 6001 rows stays fast (${elapsed.toFixed(1)} ms)`);
-});
-
-// ---------------------------------------------------------------------------
-// 2. One effective result drives labels, ordering, exemption and counts.
-// ---------------------------------------------------------------------------
-test("status-rollup: R160 effective kinds drive labels, ordering, five-row exemption, summaries and archive running counts", () => {
-  const staleParent = makeRow("stale-parent", { status: "idle", lastActivityAt: at(900) });
-  const activeChild = makeRow("active-child", { status: "running", parentAgent: staleParent.ref, lastActivityAt: at(1) });
-  const unreadParent = makeRow("unread-parent", {
-    status: "idle", requiresAttention: true, attentionReason: "finished", lastActivityAt: at(800),
-  });
-  const unreadChild = makeRow("unread-child", { status: "initializing", parentAgent: unreadParent.ref, lastActivityAt: at(2) });
-  const runningRoot = makeRow("running-root", { status: "running", lastActivityAt: at(5) });
-  const initRoot = makeRow("init-root", { status: "initializing", lastActivityAt: at(4) });
-  const newLeaf = makeRow("new-leaf", { status: "idle", requiresAttention: true, attentionReason: "finished", lastActivityAt: at(6) });
-  const idleRoots = Array.from({ length: 6 }, (_, index) => makeRow(`idle-${index + 1}`, { lastActivityAt: at(10 + index) }));
-  const rows = [staleParent, activeChild, unreadParent, unreadChild, runningRoot, initRoot, newLeaf, ...idleRoots];
-
-  const rollup = rollupSessionStatuses(rows);
-  const byId = new Map(rollup.rows.map((row) => [row.id, row]));
-  assert.equal(sessionStatusKind(byId.get("stale-parent")), "waiting");
-  assert.equal(sessionStatusLabel(byId.get("stale-parent")), "等待中");
-  assert.equal(sessionStatusKind(byId.get("unread-parent")), "waiting", "derived waiting outranks the quiet new-result dot");
-  assert.equal(sessionStatusLabel(byId.get("unread-parent")), "等待中");
-  assert.equal(sessionIsIdleLimited(byId.get("unread-parent")), false, "derived waiting parents are exempt from the five-row budget");
-  assert.equal(sessionStatusKind(byId.get("unread-child")), "initializing");
-  assert.equal(sessionStatusLabel(byId.get("unread-child")), "启动中");
-  assert.equal(sessionStatusLabel(byId.get("active-child")), "运行中");
-  assert.equal(sessionStatusLabel(byId.get("new-leaf")), "有新结果");
-  assert.equal(sessionIsIdleLimited(byId.get("new-leaf")), true);
-
-  const tree = buildSessionTree(rollup.rows);
-  assert.deepEqual(ids(tree.roots), [
-    "running-root", "unread-parent", "stale-parent", "init-root", "new-leaf",
-    "idle-1", "idle-2", "idle-3", "idle-4", "idle-5", "idle-6",
-  ], "running → waiting (most recent first) → initializing → new result → idle");
-  const capped = allocateVisibleRoots(tree, false);
-  assert.deepEqual(ids(capped.roots), [
-    "running-root", "unread-parent", "stale-parent", "init-root", "new-leaf",
-    "idle-1", "idle-2", "idle-3", "idle-4",
-  ], "waiting parents are exempt and consume none of the five limited slots");
-  assert.equal(capped.hiddenCount, 2);
-  assert.equal(SESSION_IDLE_LIMIT, 5);
-  assert.equal(tree.roots.find((node) => node.row.id === "unread-parent").exempt, true);
-  assert.deepEqual(tree.roots.find((node) => node.row.id === "unread-parent").children.map((node) => node.row.id), ["unread-child"]);
-
-  assert.deepEqual(summarizeSessions(rollup.rows), { total: 13, running: 2, active: 6, leadKind: "running" });
-  assert.deepEqual(tree.summary, { total: 13, running: 2, active: 6, leadKind: "running" });
-
-  // Archive confirmation keeps counting only raw status==="running" rows.
-  assert.deepEqual(computeSessionArchiveImpact(rollup.rows, staleParent), { children: 1, running: 1 });
-  assert.deepEqual(computeSessionArchiveImpact(rollup.rows, unreadParent), { children: 1, running: 0 });
-  const rawParent = { status: "idle" };
-  assert.equal(sessionArchiveSummary(rawParent, { children: 1, running: 1 }), "连同 1 个子会话，1 个运行中将中断");
-  assert.equal(sessionArchiveSummary(staleParent, computeSessionArchiveImpact(rollup.rows, staleParent)), "连同 1 个子会话，1 个运行中将中断",
-    "a waiting-displayed parent whose own raw status is idle is not counted as running in the interruption notice");
-});
-
-test("status-rollup: R160 summaries expose active numerator and lead kind from effective kinds, including search hits", () => {
-  const row = (id, patch) => makeRow(id, patch);
-  assert.deepEqual(summarizeSessions([]), { total: 0, running: 0, active: 0, leadKind: null });
-  const quiet = [
-    row("q-idle", { status: "idle" }),
-    row("q-closed", { status: "closed" }),
-    row("q-unread", { status: "idle", requiresAttention: true, attentionReason: "finished" }),
-    row("q-unread-closed", { status: "closed", requiresAttention: true, attentionReason: "finished" }),
-  ];
-  assert.deepEqual(summarizeSessions(quiet), { total: 4, running: 0, active: 0, leadKind: null }, "idle, closed and new-result rows never fill the numerator");
-
-  const needs = row("m-needs", { status: "idle", requiresAttention: true, attentionReason: "permission" });
-  const error = row("m-error", { status: "error" });
-  const running = row("m-running", { status: "running" });
-  const waiting = row("m-waiting", { status: "idle", backgroundWork: { count: 1 } });
-  const init = row("m-init", { status: "initializing" });
-  const unread = row("m-unread", { status: "idle", requiresAttention: true, attentionReason: "finished" });
-  const idle = row("m-idle", { status: "idle" });
-  const full = [idle, init, unread, waiting, running, error, needs];
-  assert.deepEqual(summarizeSessions(full), { total: 7, running: 1, active: 5, leadKind: "needs_attention" });
-  assert.equal(summarizeSessions([needs, error, running, waiting, init, unread, idle]).leadKind, "needs_attention");
-  assert.equal(summarizeSessions([error, running, waiting, init, unread, idle]).leadKind, "error");
-  assert.equal(summarizeSessions([running, waiting, init, unread, idle]).leadKind, "running");
-  assert.equal(summarizeSessions([waiting, init, unread, idle]).leadKind, "waiting");
-  assert.equal(summarizeSessions([init, unread, idle]).leadKind, "initializing");
-  assert.deepEqual(summarizeSessions([waiting, init]), { total: 2, running: 0, active: 2, leadKind: "waiting" });
-
-  const parent = row("s-parent", { status: "idle", title: "整理发布计划" });
-  const child = row("s-child", { status: "initializing", parentAgent: parent.ref });
-  const derived = rollupSessionStatuses([parent, child, idle]);
-  assert.deepEqual(summarizeSessions(derived.rows), { total: 3, running: 0, active: 2, leadKind: "waiting" },
-    "the derived waiting parent and the starting child are both active; waiting outranks initializing");
-  const runningChild = { ...child, status: "running" };
-  assert.deepEqual(summarizeSessions(rollupSessionStatuses([{ ...parent }, runningChild, idle]).rows), { total: 3, running: 1, active: 2, leadKind: "running" });
-
-  // Search uses the existing hit口径: the matched view summarises exactly the matched rows.
-  const fix = makeRow("fix-login", { title: "修复登录超时", status: "running", lastActivityAt: at(1) });
-  const deploy = makeRow("deploy", { title: "部署脚本", status: "running", lastActivityAt: at(2) });
-  const tidy = makeRow("tidy", { title: "日常整理", status: "idle", lastActivityAt: at(3) });
-  const hiddenHelper = makeRow("bg-helper", { title: "后台运行助手", status: "running", background: true, lastActivityAt: at(4) });
-  const all = [fix, deploy, tidy, hiddenHelper];
-  const off = buildSessionIndex(all, { showBackgroundSessions: false, searchTerms: [] });
-  const viewOff = off.views.get(refKey("h1", "w1"));
-  assert.deepEqual(viewOff.summaryAll, { total: 3, running: 2, active: 2, leadKind: "running" }, "hidden background running helpers stay out of both numerator and denominator");
-
-  const on = buildSessionIndex(all, { showBackgroundSessions: true, searchTerms: [] });
-  assert.deepEqual(on.views.get(refKey("h1", "w1")).summaryAll, { total: 4, running: 3, active: 3, leadKind: "running" });
-
-  const loginHit = buildSessionIndex(all, { showBackgroundSessions: false, searchTerms: ["登录"] });
-  assert.deepEqual(loginHit.views.get(refKey("h1", "w1")).summaryMatched, { total: 1, running: 1, active: 1, leadKind: "running" });
-  assert.deepEqual(loginHit.views.get(refKey("h1", "w1")).summaryAll, { total: 3, running: 2, active: 2, leadKind: "running" });
-  const tidyHit = buildSessionIndex(all, { showBackgroundSessions: false, searchTerms: ["整理"] });
-  assert.deepEqual(tidyHit.views.get(refKey("h1", "w1")).summaryMatched, { total: 1, running: 0, active: 0, leadKind: null }, "a matched idle-only hit shows a grey total and no active numerator");
-  assert.equal(tidyHit.views.get(refKey("h1", "w1")).titleHit, true);
-});
-
-// ---------------------------------------------------------------------------
-// 3. Workspace effective status and count colours (tree-model).
-// ---------------------------------------------------------------------------
-function makeProject(id, displayName, hostId = "h1") {
-  return {
-    ref: { kind: "project", key: `${hostId}:project:${id}`, hostId, id },
+/** Feeds one complete official snapshot through the plugin's public light projection, then decorates it. */
+function projectThroughSidebar(agent, hostId = "local-host") {
+  const light = {
+    ref: { kind: "agent", key: refKey(hostId, agent.id), hostId, id: agent.id },
     hostId,
-    displayName,
-    rootPath: `/work/${id}`,
-    kind: "git",
-    iconRevision: null,
-  };
-}
-
-function makeWorkspace(hostId, project, id, opts = {}) {
-  return {
-    ref: { kind: "workspace", key: `${hostId}:workspace:${id}`, hostId, id },
-    hostId,
-    project: project.ref,
-    pinnedAt: opts.pinnedAt ?? null,
-    labels: [],
-    background: false,
-    branch: opts.branch ?? null,
-    createdAt: opts.createdAt ?? "2026-12-01T00:00:00Z",
-    lastPromptAt: opts.lastPromptAt ?? null,
-    parentAgent: null,
-    parentWorkspace: null,
-    indicator: opts.indicator ?? "done",
-    indicatorLabel: opts.indicatorLabel ?? null,
-    id,
-    projectId: project.ref.id,
-    projectDisplayName: project.displayName,
-    projectRootPath: project.rootPath,
-    directory: project.rootPath,
-    projectKind: "git",
-    kind: "worktree",
-    name: opts.title ?? id,
-    title: opts.title ?? null,
-    status: opts.indicator ?? "done",
-    statusEnteredAt: null,
-    archivingAt: null,
-    diffStat: null,
+    workspace: wsRef(hostId, "ws-1"),
+    parentAgent: agent.parentAgentId ? { kind: "agent", key: refKey(hostId, agent.parentAgentId), hostId, id: agent.parentAgentId } : null,
+    id: agent.id,
+    workspaceId: "ws-1",
+    provider: "mock",
+    status: agent.status,
+    // Public reduced PluginAgentSnapshot: only aggregate background count, no waitingOn/pendingPermissions.
+    backgroundWork: { count: agent.backgroundWork?.count ?? 0 },
+    background: agent.background === true,
+    createdAt: agent.createdAt,
+    updatedAt: agent.updatedAt,
+    lastActivityAt: agent.updatedAt,
+    title: agent.title,
+    cwd: "/mock",
+    model: null,
+    currentModeId: null,
+    thinkingOptionId: null,
+    requiresAttention: agent.requiresAttention === true,
+    attentionReason: agent.attentionReason,
+    parentAgentId: agent.parentAgentId ?? null,
+    labels: {},
     metadata: {},
   };
+  const decoded = decodeSessionSnapshot(encodeSessionGroup(light).title);
+  assert.ok(decoded);
+  const states = new Map([[agentStateKey(hostId, agent.id), agent]]);
+  const [decorated] = decorateSessionStates([decoded], states);
+  return { light, decoded, decorated, bucket: sessionStateBucket(decorated), label: sessionStatusLabel(decorated) };
 }
 
-const LIGHT_THEME = {
-  surface0: "#ffffff",
-  surface1: "#f4f4f5",
-  surface2: "#e4e4e7",
-  border: "#d4d4d8",
-  foreground: "#09090b",
-  foregroundMuted: "#71717a",
-  accent: "#16a34a",
-  accentForeground: "#ffffff",
-  statusSuccess: "#22c55e",
-  statusWarning: "#d97706",
-  statusDanger: "#dc2626",
-};
-const DARK_THEME = {
-  ...LIGHT_THEME,
-  surface0: "#111827",
-  surface1: "#1f2937",
-  surface2: "#374151",
-  border: "#374151",
-  foreground: "#f9fafb",
-  foregroundMuted: "#9ca3af",
-  statusWarning: "#f59e0b",
-  statusDanger: "#f87171",
-};
-
-test("tree-model: R160 effective workspace status overrides only native done or attention that own a waiting session", () => {
-  for (const native of ["needs_input", "failed", "running", "waiting", "done", "attention"]) {
-    assert.equal(resolveWorkspaceEffectiveIndicator(native, false), native, `${native} without waiting sessions is untouched`);
-  }
-  for (const native of ["needs_input", "failed", "running", "waiting"]) {
-    assert.equal(resolveWorkspaceEffectiveIndicator(native, true), native, `${native} is never overridden by a derived waiting session`);
-  }
-  assert.equal(resolveWorkspaceEffectiveIndicator("done", true), "waiting");
-  assert.equal(resolveWorkspaceEffectiveIndicator("attention", true), "waiting");
-  const effective = resolveWorkspaceEffectiveIndicator("done", true);
-  const visual = indicatorVisual(effective, LIGHT_THEME);
-  assert.equal(visual.label, "等待中");
-  assert.equal(visual.glyphKind, "waiting");
-  assert.equal(visual.color, "#0E7490");
-  assert.deepEqual(visual, indicatorVisual("waiting", LIGHT_THEME), "effective waiting reuses the one native waiting visual");
-  assert.equal(indicatorVisual("attention", LIGHT_THEME).label, "待查看", "the native attention visual itself is unchanged");
-
-  assert.equal(sessionCountColor("needs_attention", LIGHT_THEME), indicatorColor("needs_input", LIGHT_THEME));
-  assert.equal(sessionCountColor("needs_attention", DARK_THEME), DARK_THEME.statusWarning);
-  assert.equal(sessionCountColor("error", LIGHT_THEME), LIGHT_THEME.statusDanger);
-  assert.equal(sessionCountColor("error", DARK_THEME), DARK_THEME.statusDanger);
-  assert.equal(sessionCountColor("running", LIGHT_THEME), "#2563EB");
-  assert.equal(sessionCountColor("running", DARK_THEME), "#60A5FA");
-  assert.equal(sessionCountColor("waiting", LIGHT_THEME), "#0E7490");
-  assert.equal(sessionCountColor("waiting", DARK_THEME), "#22D3EE");
-  assert.equal(sessionCountColor("initializing", LIGHT_THEME), indicatorColor("done", LIGHT_THEME));
-  assert.equal(sessionCountColor("initializing", LIGHT_THEME), LIGHT_THEME.foregroundMuted);
-  assert.equal(sessionCountColor("initializing", DARK_THEME), DARK_THEME.foregroundMuted);
-  assert.equal(sessionCountColor(null, LIGHT_THEME), LIGHT_THEME.foregroundMuted);
-  for (const theme of [LIGHT_THEME, DARK_THEME]) {
-    assert.notEqual(sessionCountColor("running", theme), theme.accent, "running numerator is the indicator blue, never the accent green");
-  }
-});
-
-test("tree-model: R160 resolveWorkspaceStatusDisplay keeps only host custom labels and drops default status labels", () => {
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "running" }), { badgeLabel: null, metaStatusLabel: null });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "waiting" }), { badgeLabel: null, metaStatusLabel: null });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "needs_input" }), { badgeLabel: null, metaStatusLabel: null });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "attention" }), { badgeLabel: null, metaStatusLabel: null });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "done" }), { badgeLabel: null, metaStatusLabel: null });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "running", indicatorLabel: "正在执行构建" }), {
-    badgeLabel: "正在执行构建",
-    metaStatusLabel: null,
-  });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "running", indicatorLabel: "  运行中  " }), {
-    badgeLabel: null,
-    metaStatusLabel: null,
-  }, "a host label equal to the default name is still the default label and is dropped");
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "待审批命令" }), {
-    badgeLabel: "待审批命令",
-    metaStatusLabel: null,
-  });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "等待输入" }), {
-    badgeLabel: null,
-    metaStatusLabel: null,
-  });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "done", indicatorLabel: "已停止" }), {
-    badgeLabel: null,
-    metaStatusLabel: "已停止",
-  }, "a custom label on a done workspace keeps its existing meta placement");
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "done", indicatorLabel: "已完成" }), {
-    badgeLabel: null,
-    metaStatusLabel: null,
-  });
-  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "attention", indicatorLabel: "需要人工复核" }), {
-    badgeLabel: "需要人工复核",
-    metaStatusLabel: null,
-  });
-});
-
-test("tree-model: R160 effective waiting drives workspace groups, project/host/pinned counts, status sections and runningFirst sorting", () => {
-  const project = makeProject("p1", "P1");
-  const remoteProject = makeProject("p2", "P2", "h2");
-  const pinnedDone = makeWorkspace("h1", project, "pinned-done", { indicator: "done", pinnedAt: "2026-12-23T00:00:00Z", title: "杂项" });
-  const reviewAttention = makeWorkspace("h1", project, "review-attention", { indicator: "attention", title: "资料整理" });
-  const plainDone = makeWorkspace("h1", project, "plain-done", { indicator: "done", title: "普通工作区" });
-  const needsInput = makeWorkspace("h1", project, "needs-input", { indicator: "needs_input", title: "等待授权工作区" });
-  const failed = makeWorkspace("h1", project, "failed", { indicator: "failed", title: "失败工作区" });
-  const remoteRunning = makeWorkspace("h2", remoteProject, "remote-run", { indicator: "running", title: "远端执行" });
-  const waitingKeys = new Set([pinnedDone.ref.key, reviewAttention.ref.key, needsInput.ref.key, failed.ref.key]);
-  const effective = (ws) => resolveWorkspaceEffectiveIndicator(ws.indicator, waitingKeys.has(ws.ref.key));
-
-  assert.deepEqual(workspaceGroupKeys(pinnedDone, effective(pinnedDone)), [
-    { key: `project:${project.ref.key}`, title: encodeProjectGroupMeta(pinnedDone, "waiting") },
-    { key: "pinned", title: "waiting" },
-    { key: `active-project:${project.ref.key}:waiting`, title: "waiting" },
-    { key: "active-pinned:waiting", title: "waiting" },
-  ], "a pinned native-done workspace with a derived waiting session joins the active waiting groups");
-  assert.deepEqual(workspaceGroupKeys(reviewAttention, effective(reviewAttention)), [
-    { key: `project:${project.ref.key}`, title: encodeProjectGroupMeta(reviewAttention, "waiting") },
-    { key: "status:waiting", title: "waiting" },
-    { key: `active-project:${project.ref.key}:waiting`, title: "waiting" },
-  ]);
-  assert.deepEqual(workspaceGroupKeys(plainDone, effective(plainDone)), [
-    { key: `project:${project.ref.key}`, title: encodeProjectGroupMeta(plainDone) },
-    { key: "status:done", title: "done" },
-  ], "without waiting sessions the native done groups are untouched");
-  assert.equal(effective(needsInput), "needs_input");
-  assert.equal(effective(failed), "failed");
-  assert.equal(workspaceGroupKeys(needsInput, effective(needsInput))[1].key, "status:needs_input");
-  assert.equal(workspaceGroupKeys(failed, effective(failed))[1].key, "status:failed");
-
-  // Rebuild the merged projection the way the sidebar root does: one groupBy pass over every workspace.
-  const workspaces = [pinnedDone, reviewAttention, plainDone, needsInput, failed, remoteRunning];
-  const grouped = new Map();
-  for (const ws of workspaces) {
-    for (const descriptor of workspaceGroupKeys(ws, effective(ws))) {
-      const group = grouped.get(descriptor.key) ?? { key: descriptor.key, title: descriptor.title, color: null, items: [] };
-      group.items.push(ws.ref);
-      grouped.set(descriptor.key, group);
-    }
-  }
-  const views = partitionWorkspaceGroups([...grouped.values()]);
-  assert.deepEqual(views.pinnedRefs, [pinnedDone.ref]);
-  assert.equal(views.activePinnedCount, 1);
-  assert.equal(views.pinnedIndicator, "waiting");
-
-  const tree = assembleHostTree({
-    hosts: [
-      { serverId: "h1", label: "主机一", status: "online" },
-      { serverId: "h2", label: "主机二", status: "online" },
-    ],
-    allProjectRefs: [project.ref, remoteProject.ref],
-    matchingProjectRefs: [project.ref, remoteProject.ref],
-    workspaceGroups: views.workspaceGroups,
-    projectIndicatorGroups: views.projectIndicatorGroups,
-    searchTerms: [],
-  });
-  const h1 = tree.find((section) => section.host.serverId === "h1");
-  assert.ok(h1);
-  assert.equal(h1.workspaceCount, 5);
-  assert.equal(h1.activeCount, 4, "pinned waiting (overridden) + review waiting (overridden) + needs_input + failed are active; plain done is not");
-  assert.equal(h1.indicator, "needs_input", "severity still ranks native needs_input above derived waiting/failed");
-  const p1 = h1.projects.find((section) => section.projectRef.id === "p1");
-  assert.ok(p1);
-  assert.equal(p1.activeCount, 4);
-  assert.equal(p1.indicator, "needs_input");
-  const h2 = tree.find((section) => section.host.serverId === "h2");
-  assert.ok(h2);
-  assert.equal(h2.activeCount, 1);
-  assert.equal(h2.indicator, "running");
-
-  // A project whose only active workspaces are overridden ones reports waiting.
-  const onlyWaitingKeys = new Set([pinnedDone.ref.key, reviewAttention.ref.key]);
-  const onlyWaitingGroups = new Map();
-  for (const ws of [pinnedDone, reviewAttention, plainDone]) {
-    const indicator = resolveWorkspaceEffectiveIndicator(ws.indicator, onlyWaitingKeys.has(ws.ref.key));
-    for (const descriptor of workspaceGroupKeys(ws, indicator)) {
-      const group = onlyWaitingGroups.get(descriptor.key) ?? { key: descriptor.key, title: descriptor.title, color: null, items: [] };
-      group.items.push(ws.ref);
-      onlyWaitingGroups.set(descriptor.key, group);
-    }
-  }
-  const onlyWaitingViews = partitionWorkspaceGroups([...onlyWaitingGroups.values()]);
-  const waitingOnlyTree = assembleHostTree({
-    hosts: [{ serverId: "h1", label: "主机一", status: "online" }],
-    allProjectRefs: [project.ref],
-    matchingProjectRefs: [project.ref],
-    workspaceGroups: onlyWaitingViews.workspaceGroups,
-    projectIndicatorGroups: onlyWaitingViews.projectIndicatorGroups,
-    searchTerms: [],
-  });
-  assert.equal(waitingOnlyTree[0].activeCount, 2, "the pinned and the non-pinned overridden workspace are the only active workspaces");
-  assert.equal(waitingOnlyTree[0].indicator, "waiting");
-  assert.equal(waitingOnlyTree[0].projects[0].activeCount, 2);
-  assert.equal(waitingOnlyTree[0].projects[0].indicator, "waiting");
-  assert.equal(onlyWaitingViews.activePinnedCount, 1);
-  assert.equal(onlyWaitingViews.pinnedIndicator, "waiting");
-  const waitingOnlyActiveProject = onlyWaitingViews.projectIndicatorGroups.map((group) => ({ title: group.title, count: group.items.length }));
-  assert.deepEqual(waitingOnlyActiveProject, [{ title: "waiting", count: 2 }]);
-
-  // Status view grouping consumes the same effective indicator.
-  const sections = assembleStatusSections({ statusGroups: views.statusGroups });
-  const byIndicator = Object.fromEntries(sections.map((section) => [section.indicator, section.workspaceRefs.map((ref) => ref.id)]));
-  assert.deepEqual(byIndicator.needs_input, ["needs-input"]);
-  assert.deepEqual(byIndicator.failed, ["failed"]);
-  assert.deepEqual(byIndicator.waiting, ["review-attention"], "native attention + derived waiting is grouped under 等待中, never 待查看");
-  assert.deepEqual(byIndicator.running, ["remote-run"]);
-  assert.deepEqual(byIndicator.done, ["plain-done"]);
-  assert.equal(byIndicator.attention, undefined);
-  assert.equal(sections.find((section) => section.indicator === "waiting").label, "等待中");
-
-  // runningFirst sorting uses the effective indicator when a resolver is supplied.
-  const prefs = { sort: "recent", direction: "desc", runningFirst: true };
-  const sortable = [
-    makeWorkspace("h1", project, "att", { indicator: "attention", lastPromptAt: "2026-12-23T00:00:00Z" }),
-    makeWorkspace("h1", project, "done", { indicator: "done", lastPromptAt: "2026-12-23T00:00:00Z" }),
-    makeWorkspace("h1", project, "eff-wait", { indicator: "done", lastPromptAt: "2026-12-23T00:00:00Z" }),
-    makeWorkspace("h1", project, "needs", { indicator: "needs_input", lastPromptAt: "2026-12-23T00:00:00Z" }),
+test("official-state: every sidebar session equals official deriveAgentStateBucket on the same complete snapshots", () => {
+  const cases = [
+    ["running", completeAgent("running", { status: "running" }), "running", "运行中"],
+    ["running-finished-notice", completeAgent("running-finished-notice", { status: "running", requiresAttention: true, attentionReason: "finished" }), "running", "运行中"],
+    // An idle parent with waitingOn>0 is waiting by its own complete data, not because a child runs.
+    ["waiting-idle-parent", completeAgent("waiting-idle-parent", { status: "idle", waitingOn: 2, requiresAttention: true, attentionReason: "finished" }), "waiting", "等待中"],
+    ["waiting-from-background-running", completeAgent("waiting-from-background-running", { status: "closed", backgroundWork: { count: 4, runningCount: 2, heartbeatCount: 2 } }), "waiting", "等待中"],
+    ["zero-running-background-is-not-waiting", completeAgent("zero-running-background", { status: "idle", backgroundWork: { count: 3, runningCount: 0, heartbeatCount: 3 }, requiresAttention: true, attentionReason: "finished" }), "attention", "有新结果"],
+    ["explicit-waitingOn-zero-overrides-background", completeAgent("explicit-waitingOn-zero", { status: "idle", waitingOn: 0, backgroundWork: { count: 3, runningCount: 3 }, requiresAttention: false }), "done", "空闲"],
+    ["pending-approval-running", completeAgent("pending-approval-running", { status: "running", pendingPermissions: [{ id: "perm-1" }], requiresAttention: true, attentionReason: "permission" }), "needs_input", "需处理"],
+    ["pending-approval-idle-two", completeAgent("pending-approval-idle-two", { status: "idle", pendingPermissions: [{ id: "p1" }, { id: "p2" }] }), "needs_input", "需处理"],
+    ["permission-reason-no-array", completeAgent("permission-reason-no-array", { status: "idle", attentionReason: "permission" }), "needs_input", "需处理"],
+    ["unread-error", completeAgent("unread-error", { status: "error", requiresAttention: true, attentionReason: "error" }), "failed", "出错"],
+    ["unread-error-with-attention-timestamp", completeAgent("unread-error-with-attention-timestamp", { status: "error", requiresAttention: true, attentionReason: "error", attentionTimestamp: at(1) }), "failed", "出错"],
+    ["read-error-is-idle", completeAgent("read-error-is-idle", { status: "error", requiresAttention: false, attentionReason: "error" }), "done", "空闲"],
+    ["finished-unread-result", completeAgent("finished-unread-result", { status: "idle", requiresAttention: true, attentionReason: "finished" }), "attention", "有新结果"],
+    ["finished-read-result", completeAgent("finished-read-result", { status: "idle", requiresAttention: false, attentionReason: "finished" }), "done", "空闲"],
+    ["initializing-not-separate", completeAgent("initializing-not-separate", { status: "initializing" }), "done", "空闲"],
+    ["initializing-with-unread-result", completeAgent("initializing-with-unread-result", { status: "initializing", requiresAttention: true, attentionReason: "finished" }), "attention", "有新结果"],
+    ["closed-plain", completeAgent("closed-plain", { status: "closed" }), "done", "空闲"],
+    ["idle-plain", completeAgent("idle-plain", { status: "idle" }), "done", "空闲"],
+    ["background-helper-waiting", completeAgent("background-helper-waiting", { status: "idle", background: true, waitingOn: 1 }), "waiting", "等待中"],
+    ["generic-attention-unknown-reason", completeAgent("generic-attention-unknown-reason", { status: "idle", requiresAttention: true, attentionReason: null }), "attention", "有新结果"],
   ];
-  const resolveSortIndicator = (ws) => resolveWorkspaceEffectiveIndicator(ws.indicator, ws.id === "eff-wait");
-  const sorted = [...sortable].sort((left, right) => compareWorkspaceSnapshots(left, right, prefs, resolveSortIndicator));
-  assert.deepEqual(sorted.map((ws) => ws.id), ["needs", "eff-wait", "att", "done"],
-    "needs_input > effective waiting (rank 2) > attention > done");
-  const nativeSorted = [...sortable].sort((left, right) => compareWorkspaceSnapshots(left, right, prefs));
-  assert.equal(nativeSorted[0].id, "needs");
-  assert.equal(nativeSorted[1].id, "att", "without the resolver the pure helper keeps its native behaviour");
+  for (const [name, agent, expectedBucket, expectedLabel] of cases) {
+    const official = officialReference(agent);
+    assert.equal(official, expectedBucket, `${name}: official reference expectation`);
+    const sidebar = projectThroughSidebar(agent);
+    assert.equal(sidebar.bucket, official, `${name}: sidebar bucket equals the official function for the same complete snapshot`);
+    assert.equal(sidebar.label, expectedLabel, `${name}: label matches official six-way name`);
+  }
+  // The wrapper itself must be a pure delegation, including a future payload supplying pendingPermissionCount directly.
+  for (const [, agent] of cases) {
+    assert.equal(deriveOfficialAgentBucket(agent), officialReference(agent));
+  }
+  assert.equal(deriveOfficialAgentBucket(completeAgent("count-field", { pendingPermissionCount: 2 })), "needs_input");
+
+  // Reduced fields use the same function: running/attention/background count survive, but unknown
+  // waitingOn and pending approval cannot be invented until complete data arrives.
+  const reducedCases = [
+    [completeAgent("reduced-running", { status: "running" }), "running"],
+    [completeAgent("reduced-waiting-background", { status: "idle", backgroundWork: { count: 4 } }), "waiting"],
+    [completeAgent("reduced-attention", { status: "idle", requiresAttention: true, attentionReason: "finished" }), "attention"],
+    [completeAgent("reduced-read-error", { status: "error", requiresAttention: false, attentionReason: "error" }), "done"],
+    [completeAgent("reduced-init", { status: "initializing" }), "done"],
+  ];
+  for (const [agent, expected] of reducedCases) {
+    const reduced = { status: agent.status, requiresAttention: agent.requiresAttention, attentionReason: agent.attentionReason, backgroundWork: { count: agent.backgroundWork.count } };
+    assert.equal(deriveReducedSessionBucket(reduced), expected, agent.id);
+    const light = projectThroughSidebar(agent);
+    const [withoutComplete] = decorateSessionStates([light.decoded], undefined);
+    assert.equal(sessionStateBucket(withoutComplete), expected, `${agent.id}: before complete data arrives the same official function uses reduced fields`);
+  }
+});
+
+test("official-state: workspace summaries are the official priority reduction of their sessions' complete buckets", () => {
+  const hostId = "local-host";
+  const workspaces = {
+    "ws-mixed": [
+      completeAgent("m-attention", { requiresAttention: true, attentionReason: "finished" }),
+      completeAgent("m-done", { status: "closed" }),
+      completeAgent("m-failed", { status: "error", requiresAttention: true, attentionReason: "error" }),
+      completeAgent("m-needs", { status: "running", pendingPermissions: [{ id: "p" }] }),
+      completeAgent("m-running", { status: "running" }),
+      completeAgent("m-waiting", { status: "idle", waitingOn: 1 }),
+    ],
+    "ws-running": [
+      completeAgent("r1", { status: "running" }),
+      completeAgent("r2", { status: "running", waitingOn: 2 }),
+      completeAgent("r3", { requiresAttention: true, attentionReason: "finished" }),
+      completeAgent("r4"),
+    ],
+    "ws-attention-only": [
+      completeAgent("a1", { requiresAttention: true, attentionReason: "finished" }),
+      completeAgent("a2"),
+    ],
+    "ws-empty": [],
+  };
+  const rows = [];
+  const states = new Map();
+  for (const [workspaceId, agents] of Object.entries(workspaces)) {
+    for (const agent of agents) {
+      const projected = projectThroughSidebar(agent, hostId);
+      rows.push({ ...projected.decoded, workspace: wsRef(hostId, workspaceId), workspaceId });
+      states.set(agentStateKey(hostId, agent.id), agent);
+    }
+  }
+  // Same batch through buildSessionIndex: decoration/summary/grouping only sees official buckets.
+  const index = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [], fullAgentStates: states });
+  const expected = {
+    "ws-mixed": { total: 6, running: 1, active: 4, leadKind: "needs_input", idle: 1 },
+    "ws-running": { total: 4, running: 2, active: 2, leadKind: "running", idle: 1 },
+    "ws-attention-only": { total: 2, running: 0, active: 0, leadKind: null, idle: 1 },
+    "ws-empty": { total: 0, running: 0, active: 0, leadKind: null, idle: 0 },
+  };
+  const ACTIVE = new Set(["needs_input", "failed", "running", "waiting"]);
+  for (const [workspaceId, agents] of Object.entries(workspaces)) {
+    const view = index.views.get(refKey(hostId, workspaceId));
+    const summary = view ? view.summaryAll : { total: 0, running: 0, active: 0, leadKind: null, idle: 0 };
+    assert.deepEqual(summary, expected[workspaceId], workspaceId);
+    if (agents.length === 0) {
+      assert.equal(view, undefined, "a workspace with no visible sessions contributes no invented summary");
+      continue;
+    }
+    // Independently reduce this workspace's official buckets by official workspace priority.
+    const buckets = agents.map((agent) => deriveAgentStateBucket({
+      status: agent.status,
+      pendingPermissionCount: agent.pendingPermissions.length,
+      requiresAttention: agent.requiresAttention,
+      attentionReason: agent.attentionReason,
+      backgroundWork: agent.backgroundWork,
+      waitingOn: agent.waitingOn,
+    }));
+    const hostWorkspaceBucket = [...buckets].sort((left, right) => getWorkspaceStateBucketPriority(left) - getWorkspaceStateBucketPriority(right))[0];
+    const active = buckets.filter((bucket) => ACTIVE.has(bucket)).length;
+    assert.equal(summary.total, agents.length);
+    assert.equal(summary.active, active);
+    assert.equal(summary.running, buckets.filter((bucket) => bucket === "running").length);
+    assert.equal(summary.idle, buckets.filter((bucket) => bucket === "done").length);
+    if (ACTIVE.has(hostWorkspaceBucket)) assert.equal(summary.leadKind, hostWorkspaceBucket, `${workspaceId}: official priority reduction equals workspace state bucket`);
+    else {
+      assert.equal(summary.leadKind, null, `${workspaceId}: attention/done-only workspace has no active numerator lead`);
+      assert.equal(active, 0);
+    }
+  }
+  // Group-level sum of all workspace summaries equals summarizing the whole official batch.
+  const group = mergeSessionSummaries(Object.values(expected));
+  assert.deepEqual(group, summarizeSessions(rows.map((row) => decorateSessionStates([row], states)[0])));
+  assert.deepEqual(group, { total: 12, running: 3, active: 6, leadKind: "needs_input", idle: 3 });
+});
+
+function createFakeHost(serverId, initialAgents, options = {}) {
+  let current = initialAgents.map((agent) => ({ ...agent }));
+  let rejectNext = options.rejectSubscribe === true;
+  const calls = [];
+  const subscriptions = [];
+  let activeObserver = null;
+  const host = {
+    serverId,
+    calls,
+    subscriptions,
+    released: 0,
+    get active() { return activeObserver !== null; },
+    pushRaw(message) { if (activeObserver) activeObserver.update(message); },
+    pushUpsert(agent) { activeObserver?.update({ type: "agent_update", payload: { kind: "upsert", agent, subscriptionId: "sub" } }); },
+    pushRemove(agentId) { activeObserver?.update({ type: "agent_update", payload: { kind: "remove", agentId, subscriptionId: "sub" } }); },
+    failActive(error = new Error("transport disconnected")) { activeObserver?.error?.(error); },
+    setRejectSubscribe(value) { rejectNext = value; },
+    api: {
+      agents: {
+        list: async (listOptions = {}) => {
+          calls.push(JSON.parse(JSON.stringify(listOptions)));
+          if (listOptions.subscribe && rejectNext) { rejectNext = false; throw new Error("host disconnected"); }
+          const includeBg = Boolean(listOptions.includeBackground || listOptions.filter?.includeBackground);
+          const includeArchived = listOptions.filter?.includeArchived === true;
+          const all = current.filter((agent) => (includeBg || !agent.background) && (includeArchived || !agent.archivedAt));
+          const limit = listOptions.page?.limit ?? 200;
+          const offset = Number(listOptions.page?.cursor ?? 0);
+          const slice = all.slice(offset, offset + limit);
+          const nextOffset = offset + slice.length;
+          const pageInfo = { hasMore: nextOffset < all.length, nextCursor: nextOffset < all.length ? String(nextOffset) : null, prevCursor: offset > 0 ? String(offset) : null, totalCount: all.length };
+          const entries = slice.map((agent) => ({ agent, project: null }));
+          if (!listOptions.subscribe) return { requestId: "plain", entries, pageInfo };
+          const subscriptionId = `sub-${host.subscriptions.length + 1}`;
+          const snapshot = { requestId: "subscribed", subscriptionId, entries, pageInfo };
+          const subscription = {
+            subscriptionId,
+            subscribe(observer) {
+              if (activeObserver !== null || observer === null) throw new Error("fake supports one observer per subscription");
+              activeObserver = observer;
+              observer.snapshot(snapshot);
+              return () => { if (activeObserver === observer) activeObserver = null; };
+            },
+            release: async () => {
+              if (host.releasedSubscription === subscription) return;
+              host.releasedSubscription = subscription;
+              host.released += 1;
+              activeObserver = null;
+            },
+          };
+          subscriptions.push(subscription);
+          return { ...snapshot, subscription };
+        },
+      },
+    },
+  };
+  return host;
+}
+
+const flush = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+};
+
+test("official-state: directory subscribes once per online host, paginates every page incl. background, and applies only incremental updates", async () => {
+  const localAgents = [
+    completeAgent("local-1", { status: "running", updatedAt: at(10) }),
+    completeAgent("local-bg", { status: "idle", background: true, waitingOn: 1, updatedAt: at(9) }),
+    completeAgent("local-waiting", { status: "idle", waitingOn: 3, updatedAt: at(8) }),
+    completeAgent("local-finished", { status: "idle", requiresAttention: true, attentionReason: "finished", updatedAt: at(7) }),
+    completeAgent("local-archived", { status: "running", archivedAt: at(1) }),
+  ];
+  const remoteAgents = [
+    completeAgent("remote-1", { status: "error", requiresAttention: true, attentionReason: "error", updatedAt: at(6) }),
+    completeAgent("remote-pending", { status: "idle", pendingPermissions: [{ id: "r-perm" }], updatedAt: at(5) }),
+    completeAgent("remote-bg", { status: "running", background: true, updatedAt: at(4) }),
+  ];
+  const local = createFakeHost("local-host", localAgents);
+  const remote = createFakeHost("remote-host", remoteAgents);
+  const byHost = new Map([[local.serverId, local], [remote.serverId, remote]]);
+  const directory = new OfficialAgentStateDirectory({ getClient: (serverId) => byHost.get(serverId).api, pageLimit: 2 });
+  let notifications = 0;
+  directory.subscribe(() => { notifications += 1; });
+
+  directory.setOnlineHosts(["local-host", "remote-host"]);
+  await flush();
+  assert.equal(directory.hasSubscription("local-host"), true);
+  assert.equal(directory.hasSubscription("remote-host"), true);
+  assert.equal(local.subscriptions.length, 1);
+  assert.equal(remote.subscriptions.length, 1);
+  // Local 4 non-archived incl background with pageLimit2 → subscribed page1 + one plain cursor page.
+  assert.equal(local.calls.length, 2);
+  assert.equal(remote.calls.length, 2);
+  for (const [host, callCount] of [[local, 2], [remote, 2]]) {
+    assert.equal(host.calls.filter((call) => call.subscribe !== undefined).length, 1, "exactly one public subscription per host");
+    for (const call of host.calls) {
+      assert.equal(call.includeBackground, true);
+      assert.deepEqual(call.filter, { includeArchived: false, includeBackground: true });
+      assert.equal(call.page.limit, 2);
+    }
+    assert.equal(host.calls.length, callCount);
+    assert.deepEqual(host.calls.slice(1).map((call) => call.page.cursor), ["2"]);
+  }
+  assert.equal(directory.states.size, 7, "4 local (archived excluded) + 3 remote incl background helper");
+  assert.equal(directory.states.has(agentStateKey("local-host", "local-archived")), false);
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("local-host", "local-bg"))), "waiting", "background helper on a later page is stored");
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("remote-host", "remote-pending"))), "needs_input", "other host complete pendingPermissions is stored");
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("remote-host", "remote-1"))), "failed");
+  assert.ok(notifications >= 2);
+  assert.equal(typeof directory.refresh, "undefined", "directory exposes no per-agent refresh/polling path");
+  assert.equal(typeof local.api.agents.ref, "undefined", "only the public list/subscription surface is used in this contract");
+
+  // Live upsert replaces with complete data, including transitions reduced fields cannot predict.
+  const callsBeforeUpdates = local.calls.length + remote.calls.length;
+  const finish = { ...localAgents[0], status: "idle", updatedAt: at(3), waitingOn: 1 };
+  local.pushRaw({ type: "agent_update", payload: { kind: "upsert", agent: finish, subscriptionId: "sub-1" } });
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("local-host", "local-1"))), "waiting");
+  const runningAgain = { ...finish, status: "running", waitingOn: 0, updatedAt: at(2) };
+  remote.pushUpsert({ ...remoteAgents[0], ...runningAgain, id: "remote-1" });
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("remote-host", "remote-1"))), "running");
+  // A stale out-of-order snapshot never overwrites newer complete data.
+  local.pushUpsert({ ...finish, status: "running", updatedAt: at(9) });
+  assert.equal(directory.states.get(agentStateKey("local-host", "local-1")).status, "idle");
+  // Removal emits only agentId; state keyed by host is deleted without touching same bare id on the other host.
+  remote.pushRemove("remote-1");
+  assert.equal(directory.states.has(agentStateKey("remote-host", "remote-1")), false);
+  assert.equal(directory.states.has(agentStateKey("local-host", "local-1")), true);
+  assert.equal(local.calls.length + remote.calls.length, callsBeforeUpdates, "incremental updates never refetch list/pages or refresh individual agents");
+
+  // No timers/polling: after all microtasks/macrotasks settle no extra API call appears.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(local.calls.length + remote.calls.length, callsBeforeUpdates);
+  directory.dispose();
+  assert.equal(directory.hasSubscription("local-host"), false);
+  assert.equal(directory.hasSubscription("remote-host"), false);
+  assert.equal(local.released, 1);
+  assert.equal(remote.released, 1);
+  assert.equal(directory.states.size, 0);
+});
+
+test("official-state: offline releases only that host and keeps last known state; reconnect rebuilds; unmount releases all; errors do not spin", async () => {
+  const perAgent = [completeAgent("waiting-idle", { status: "idle", waitingOn: 2, updatedAt: at(8) }), completeAgent("running", { status: "running", updatedAt: at(7) })];
+  const local = createFakeHost("local-host", perAgent);
+  const remote = createFakeHost("remote-host", [completeAgent("remote-agent", { status: "running", updatedAt: at(6) })]);
+  const byHost = new Map([[local.serverId, local], [remote.serverId, remote]]);
+  const directory = new OfficialAgentStateDirectory({ getClient: (serverId) => byHost.get(serverId).api, pageLimit: 20 });
+  directory.setOnlineHosts(["local-host", "remote-host"]);
+  await flush();
+  const remoteKey = agentStateKey("remote-host", "remote-agent");
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(remoteKey)), "running");
+  assert.equal(remote.subscriptions.length, 1);
+
+  // Remote host goes offline: release its subscription, keep cached complete snapshot as last known.
+  directory.setOnlineHosts(["local-host"]);
+  assert.equal(directory.hasSubscription("remote-host"), false);
+  assert.equal(directory.hasSubscription("local-host"), true);
+  assert.equal(remote.released, 1);
+  assert.equal(local.released, 0);
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(remoteKey)), "running", "offline cached row keeps last known official bucket");
+  remote.pushUpsert({ id: "remote-agent", status: "idle", updatedAt: at(1) });
+  assert.equal(directory.states.get(remoteKey).status, "running", "released subscription no longer updates the directory");
+
+  // Reconnect remote: brand-new subscription + pagination from page one; fresh full snapshot replaces old state.
+  // Replace fake current snapshot through its next subscribed result by using a fresh host API delegate.
+  const reconnectedAgents = [completeAgent("remote-agent", { status: "idle", waitingOn: 4, updatedAt: at(1) }), completeAgent("remote-new", { status: "idle", pendingPermissions: [{ id: "n" }], updatedAt: at(1) })];
+  const reconnectHost = createFakeHost("remote-host", reconnectedAgents);
+  byHost.set("remote-host", reconnectHost);
+  directory.setOnlineHosts(["local-host", "remote-host"]);
+  await flush();
+  assert.equal(reconnectHost.subscriptions.length, 1);
+  assert.equal(reconnectHost.calls.filter((call) => call.subscribe !== undefined).length, 1);
+  assert.equal(directory.hasSubscription("remote-host"), true);
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(remoteKey)), "waiting");
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("remote-host", "remote-new"))), "needs_input");
+  reconnectHost.pushUpsert(completeAgent("remote-new", { status: "running", updatedAt: at(0) }));
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("remote-host", "remote-new"))), "running", "new subscription delivers live updates");
+
+  // A broken subscription on an online host releases itself once and does not poll/retry in a loop.
+  const failing = createFakeHost("flaky-host", [completeAgent("f1", { status: "running" })]);
+  byHost.set("flaky-host", failing);
+  directory.setOnlineHosts(["local-host", "remote-host", "flaky-host"]);
+  await flush();
+  const flakyCalls = failing.calls.length;
+  failing.failActive();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(failing.calls.length, flakyCalls, "no timer/polling retry after subscription error");
+  assert.equal(failing.released, 1);
+  assert.equal(directory.hasSubscription("flaky-host"), false);
+  // Host status change/reconnect offers it again → rebuilt.
+  directory.setOnlineHosts(["local-host", "remote-host", "flaky-host"]);
+  await flush();
+  assert.equal(failing.subscriptions.length, 2);
+  assert.equal(directory.hasSubscription("flaky-host"), true);
+
+  // Component unmount: every remaining subscription released, state instance dropped, late events ignored.
+  directory.dispose();
+  assert.equal(reconnectHost.released, 1);
+  assert.equal(failing.released, 2);
+  assert.equal(local.released, 1);
+  reconnectHost.pushUpsert(completeAgent("remote-new", { status: "error", updatedAt: at(0) }));
+  assert.equal(directory.states.size, 0);
+  assert.equal(directory.hasSubscription("remote-host"), false);
+
+  // Initial subscribe rejection is cleaned up and can be rebuilt on a later host transition.
+  const rejecting = createFakeHost("reject-host", [completeAgent("x")], { rejectSubscribe: true });
+  byHost.set("reject-host", rejecting);
+  const second = new OfficialAgentStateDirectory({ getClient: (serverId) => byHost.get(serverId).api });
+  second.setOnlineHosts(["reject-host"]);
+  await flush();
+  assert.equal(rejecting.calls.length, 1);
+  assert.equal(rejecting.subscriptions.length, 0);
+  assert.equal(second.hasSubscription("reject-host"), false);
+  second.setOnlineHosts(["reject-host"]);
+  await flush();
+  assert.equal(rejecting.calls.length, 2);
+  assert.equal(rejecting.subscriptions.length, 1);
+  assert.equal(second.hasSubscription("reject-host"), true);
+  second.dispose();
+  assert.equal(rejecting.released, 1);
+});
+
+test("official-state: complete arrival replaces the reduced provisional result without flashing idle when last known state exists", async () => {
+  // First ever render: only reduced fields → official provisional running.
+  const runningLight = { status: "running", requiresAttention: false, attentionReason: null, backgroundWork: { count: 0 } };
+  assert.equal(deriveReducedSessionBucket(runningLight), "running");
+
+  const initial = completeAgent("session-x", { status: "running", updatedAt: at(10) });
+  const host = createFakeHost("local-host", [initial]);
+  const directory = new OfficialAgentStateDirectory({ getClient: () => host.api });
+  // Decode the light row once; decorate is what React renders on each store tick.
+  const row0 = projectThroughSidebar({ ...initial, status: "idle" }).decoded;
+  assert.equal(sessionStateBucket(row0), "done", "reduced fallback honestly shows official provisional done before any full data");
+  directory.setOnlineHosts(["local-host"]);
+  await flush();
+  let bucket = sessionStateBucket(decorateSessionStates([row0], directory.states)[0]);
+  assert.equal(bucket, "running", "complete snapshot replaces provisional data using the same official function");
+
+  // Light projection goes idle first (t=6) while complete subscription still carries t=10 running.
+  // The light row is newer than our last known full snapshot: keep the last known bucket, never flash idle.
+  const newerIdleLight = { ...initial, status: "idle", updatedAt: at(6), requiresAttention: false };
+  const lightRow = projectThroughSidebar(newerIdleLight).decoded;
+  assert.equal(sessionStateBucket(lightRow), "done", "reduced official alone would call the new light state done");
+  bucket = sessionStateBucket(decorateSessionStates([lightRow], directory.states)[0]);
+  assert.equal(bucket, "running", "while full state for the newer light snapshot is unknown, last known running is retained");
+  // Complete update for the same transition arrives: official waitingOn>0 → waiting, never published done.
+  const completeWaiting = { ...initial, status: "idle", updatedAt: at(6), waitingOn: 1, requiresAttention: false };
+  host.pushUpsert(completeWaiting);
+  let decorated = decorateSessionStates([lightRow], directory.states)[0];
+  assert.equal(sessionStateBucket(decorated), "waiting");
+  assert.equal(sessionStatusLabel(decorated), "等待中");
+  // A later light-only tick (t=5) still uses the last known complete waiting; no downgrade to reduced idle.
+  const laterLight = projectThroughSidebar({ ...completeWaiting, updatedAt: at(5) }).decoded;
+  assert.equal(sessionStateBucket(decorateSessionStates([laterLight], directory.states)[0]), "waiting");
+
+  // Host offline after waiting: released subscription, state kept, cached row still waiting rather than flashing done.
+  directory.setOnlineHosts([]);
+  assert.equal(host.released, 1);
+  assert.equal(sessionStateBucket(decorateSessionStates([laterLight], directory.states)[0]), "waiting");
+  // Reconnect with complete running state → running again.
+  const reconnected = createFakeHost("local-host", [{ ...initial, status: "running", waitingOn: 0, updatedAt: at(1) }]);
+  directory.dispose();
+  const dir = new OfficialAgentStateDirectory({ getClient: () => reconnected.api });
+  dir.setOnlineHosts(["local-host"]);
+  await flush();
+  assert.equal(sessionStateBucket(decorateSessionStates([laterLight], dir.states)[0]), "running");
+  dir.dispose();
+  assert.equal(reconnected.released, 1);
+});
+
+test("official-state: no self-written status mapping or parent rollup symbols remain exported", async () => {
+  const model = await import("../client/session-model.ts");
+  assert.equal(model.sessionStatusKind, undefined);
+  assert.equal(model.rollupSessionStatuses, undefined);
+  const tree = await import("../client/tree-model.ts");
+  assert.equal(tree.resolveWorkspaceEffectiveIndicator, undefined);
+  assert.equal(tree.WORKSPACE_GROUP_PREFIXES.activePinned, undefined);
+  const source = await import("node:fs").then((fs) => fs.readFileSync(new URL("../client/session-model.ts", import.meta.url), "utf8"));
+  assert.match(source, /deriveAgentStateBucket/);
+  assert.ok(!source.includes("rollupSessionStatuses("), "no parent/child rollup implementation");
 });
