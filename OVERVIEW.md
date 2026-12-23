@@ -3,7 +3,7 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.22.2`（舰队统一底线，派单 137-D 抬升：四台主机 + 桌面端 + iPhone 均在 0.22.2）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.2`。
+- 最低 Paseo 版本：`>=0.22.2`（舰队统一底线，派单 137-D 抬升；运行底线保持 `>=0.22.2`，无新接口依赖）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.3`（派单 152-A 精确对齐，0.22.3 与 0.22.2 的 plugin/client/protocol/relay 包除各自 package.json 外逐字节相同）。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ## 功能
@@ -170,6 +170,8 @@ git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" 
 ## 版本说明
 
 ### Unreleased
+
+- 派单 152-A（SDK 精确对齐 Paseo 0.22.3，仅推 dev 不发版、不改版本号/tag）：`@getpaseo/protocol`（dependencies）与 `@getpaseo/client`、`@getpaseo/plugin`（devDependencies）由精确 `0.22.2` 升精确 `0.22.3` 并同步 `package-lock.json`（连带锁定的 relay 同为 0.22.3）；`requirements.paseo` 保持 `>=0.22.2`。OVERVIEW 现时态 SDK 叙述同步为 0.22.3，宿主 COMPAT/下限语义与历史记录保留；未改业务代码/版本号/母版。
 
 - 派单 149（共享脱敏母版定稿同步，仅推 dev 不发版）：经 `sync-gates --apply --repos remote-workspaces-sidebar` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 错误/告警展示与连接日志出口不变，全量门禁通过（typecheck/build:check/npm test/check-requirements/check-docs/check-log-sanitize/sync-gates --check）。
 - 派单 146-N 返工（仅测试基础设施 `tests/project-remover-ws.test.mjs`，生产代码零改动，仅推 dev 不发版、不改版本号、不打 tag）：

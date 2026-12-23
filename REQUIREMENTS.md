@@ -1,7 +1,7 @@
 # Workspace Host Tree — 原始需求档案
 
 - 插件 ID：`remote-workspaces-sidebar`
-- 最后更新：`2026-12-23`（派单 144：接入共享私有文本脱敏模块，关闭 RWS-Z2-01/02；派单 146-N 返工：`project-remover-ws` 真实 I/O 等待稳定性，仅测试基础设施）
+- 最后更新：`2026-12-23`（派单 152-A：SDK `@getpaseo/plugin`/`client`/`protocol` 精确对齐 `0.22.3`，运行底线保持 `>=0.22.2`；前次 146-N 与 144 脱敏）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -149,6 +149,8 @@
 - 传输中断按未知结果保守停手（G3-03），牺牲自动重试便利换取不重复发送可能已生效的不可逆移除。
 
 ## 需求变更记录
+
+- `2026-12-23`（派单 152-A 前置分批对齐，基线 dev `4105948` / v0.10.4，仅推 dev 不发版）：`package.json` 的 `@getpaseo/protocol`（dependencies）与 `@getpaseo/client`、`@getpaseo/plugin`（devDependencies）由精确 `0.22.2` 升精确 `0.22.3`，`package-lock.json` 同步；`paseo-plugin.json` 的 `requirements.paseo` 保持 `>=0.22.2`；OVERVIEW 现时态 SDK 叙述同步为 0.22.3，宿主 COMPAT/下限语义与历史记录保留。未改业务代码/版本号/母版；本阶段只跑 typecheck/build:check(本机 0.22.3)/check-docs/check-requirements，完整套件待主控安排。
 
 - `2026-12-23`（派单 146-N 返工，基线 dev `16d301a`，仅推 dev 不发版、不改版本号、不打 tag；仅改测试基础设施 `tests/project-remover-ws.test.mjs`，生产代码零改动）：**计时用例真实 I/O 等待稳定性**——旧 `driveUntil`（2000 次 setImmediate 上限，实测约 12–20 ms 用完）、`waitForSocket`（5000 次上限，约 21 ms）、`driveClock`（按模拟步数推进）在机械盘繁忙时会把真实 `paseo.pid`/凭据读取误判为超时；且 `driveUntil` 失败后挂起的 FakeDaemonSocket/mock timers 让失败测试进程不退出。先确认 Node 24 `mock.timers.enable({apis:["setTimeout","Date"]})` 不接管 `performance.now()`（证据 `fix-146/probe-d146-perf-clock.log`：Date 推进 60000 ms 时 performance.now 仅 0.272 ms）。改造：`driveUntil` 保留原“先 predicate → await setImmediate → tick(0)”循环体与 true/false 返回断言，改以未 mock 的 `performance.now()` 给默认 30 秒真实时间上限；`waitForSocket` 改同口径真实 30 秒上限；`driveClock` 增加同口径真实时间保护。超时/失败路径由 `cleanupTimedOutDrive(t)` 关闭所有已记录 FakeDaemonSocket（触发 pending reader 拒绝并让生产 finally 清理）、标记迟到 socket 清理、`mock.timers.reset()` 恢复真实计时器。新增 D146-N 对抗回归：用 `fs.promises` + `syncBuiltinESMExports()` 给真实生产 `paseo.pid` 读取人为加 150 ms、用原始未 mock 的 setTimeout 延迟，旧实现红（旧算法在 `fix-146/red-d146-rws-old-driveuntil.log`：`reached=false after 16.7 ms real; paseo.pid delayed reads=1; outcome=still pending`）→ 新实现绿（`D146-N: driveUntil waits...` 157.9 ms PASS，整文件 42/42，1.5 s，自然退出）；另增失败清理回归（真实时间上限 80 ms 命中后返回 false，挂起 promise 因 socket 关闭而 settle，不残留句柄）。证据见 `artifacts/self-check-133/fix-146/`。
 - `2026-12-23`（派单 144，基线 dev `ecaa797`，仅推 dev 不发版、不改版本号、不打 tag）：**RWS-Z2-01/02 根治＋接入共享私有文本脱敏**——新增 `shared/private-text-redaction.ts`（sync-gates 母版同步）；`shared/ui-error.ts` 删除本仓引号/无引号路径扫描器与 URL/令牌/键值正则，只保留 fs 码中文映射、`stripTransportWrapping`、`操作失败：` 中文前缀、空白压缩、传输包装剥离、300 上限与历史占位 `[路径已隐藏]`/`[redacted]`，路径/凭据/截断委托共享 `redactPrivateText`；母版模板同步重写 `server/local-daemon-connection.ts` 的 `redactAndCapLog`（委托共享 mode home、`<REDACTED>`、邮箱打码、严格限长）。修复撇号/空格/括号路径残片与单双引号/JSON 键值/`PGPASSWORD=…` 前缀键名凭据明文。同步 237 条统一向量夹具：普通向量走真实 `formatUiError`（fs 映射向量断言精确中文、`[redacted]` 占位归一比对），带 `options` 的共享可选模式向量按显式选项直测共享函数；长前缀改中性重复词以真实跨过截断边界。新增 `tests/redaction-regression.test.mjs`（显示出口 + `redactAndCapLog`）与真实无头浏览器 D144-N 归档警告像素/零泄漏回归。先红后绿：旧 `formatUiError` 用例红（输出原样残留 `Files (x86)`、`O'Brien` 片段与 `PGPASSWORD=syntheticPGPASS123`）、浏览器 11/12 仅 D144-N 红 → 修后定向单测 488/488、真实浏览器 12/12 全绿。证据见 `artifacts/self-check-133/fix-144/`。
