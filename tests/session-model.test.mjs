@@ -66,9 +66,13 @@ function ids(nodes) {
 }
 
 function flatten(nodes, out = []) {
-  for (const node of nodes) {
+  const stack = [...nodes].reverse();
+  while (stack.length > 0) {
+    const node = stack.pop();
     out.push(node);
-    flatten(node.children, out);
+    for (let index = node.children.length - 1; index >= 0; index -= 1) {
+      stack.push(node.children[index]);
+    }
   }
   return out;
 }
@@ -124,7 +128,7 @@ test("session-model: encoded group round-trips every list field and rejects malf
   }
 });
 
-test("session-model: closed and idle render as neutral idle, never error or done", () => {
+test("session-model: attention semantics are independent of idle/closed and preserve distinct labels", () => {
   const closed = makeRow("closed", { status: "closed" });
   const idle = makeRow("idle", { status: "idle" });
   assert.equal(sessionStatusKind(closed), "idle");
@@ -132,26 +136,54 @@ test("session-model: closed and idle render as neutral idle, never error or done
   assert.equal(sessionStatusLabel(closed), "空闲");
   assert.equal(sessionStatusLabel(idle), "空闲");
   for (const label of [sessionStatusLabel(closed), sessionStatusLabel(idle)]) {
-    assert.ok(!/出错|失败|结束|完成|关闭|error|done/i.test(label), `neutral idle label: ${label}`);
+    assert.ok(!/出错|失败|结束|完成|关闭|error|done|有新结果/i.test(label), `neutral idle label: ${label}`);
   }
-  assert.equal(sessionStatusKind(makeRow("err", { status: "error" })), "error");
-  assert.equal(sessionStatusLabel(makeRow("err", { status: "error" })), "出错");
+  // Waiting for approval/input: warning-level needs-attention regardless of loaded state.
+  for (const row of [
+    makeRow("att", { status: "idle", requiresAttention: true, attentionReason: "permission" }),
+    makeRow("closed-permission", { status: "closed", requiresAttention: true, attentionReason: "permission" }),
+    makeRow("permission-reason-only", { status: "closed", requiresAttention: false, attentionReason: "permission" }),
+    makeRow("running-attention", { status: "running", requiresAttention: true }),
+    makeRow("closed-legacy-attention", { status: "closed", requiresAttention: true }),
+    makeRow("unknown-reason", { status: "closed", requiresAttention: true, attentionReason: "needs_input" }),
+    makeRow("future-reason", { status: "idle", requiresAttention: false, attentionReason: "waiting_for_review" }),
+  ]) {
+    assert.equal(sessionStatusKind(row), "needs_attention", `${row.id} is needs-attention`);
+    assert.equal(sessionStatusLabel(row), "需处理");
+  }
+  // Error: lifecycle error or an error attention reason, loaded or closed.
+  for (const row of [
+    makeRow("err", { status: "error" }),
+    makeRow("unread-error", { status: "idle", requiresAttention: true, attentionReason: "error" }),
+    makeRow("closed-unread-error", { status: "closed", requiresAttention: true, attentionReason: "error" }),
+    makeRow("error-reason-without-flag", { status: "closed", requiresAttention: false, attentionReason: "error" }),
+  ]) {
+    assert.equal(sessionStatusKind(row), "error", `${row.id} is error`);
+    assert.equal(sessionStatusLabel(row), "出错");
+  }
+  // Permission outranks a concurrent lifecycle error; error outranks running.
+  assert.equal(sessionStatusKind(makeRow("perm-over-error", { status: "error", requiresAttention: true, attentionReason: "permission" })), "needs_attention");
+  assert.equal(sessionStatusKind(makeRow("error-over-running", { status: "running", requiresAttention: true, attentionReason: "error" })), "error");
   assert.equal(sessionStatusKind(makeRow("run", { status: "running" })), "running");
   assert.equal(sessionStatusLabel(makeRow("run", { status: "running" })), "运行中");
+  assert.equal(sessionStatusKind(makeRow("run-finished", { status: "running", requiresAttention: true, attentionReason: "finished" })), "running");
   assert.equal(sessionStatusKind(makeRow("init", { status: "initializing" })), "initializing");
   assert.equal(sessionStatusLabel(makeRow("init", { status: "initializing" })), "启动中");
-  const attention = makeRow("att", { status: "idle", requiresAttention: true, attentionReason: "permission" });
-  assert.equal(sessionStatusKind(attention), "needs_attention");
-  assert.equal(sessionStatusLabel(attention), "需处理");
+  assert.equal(sessionStatusKind(makeRow("init-finished", { status: "initializing", requiresAttention: true, attentionReason: "finished" })), "initializing");
+  // Finished unread is a quiet new-result marker; it is not a warning and not error.
+  for (const status of ["idle", "closed"]) {
+    const unread = makeRow(`unread-${status}`, { status, requiresAttention: true, attentionReason: "finished" });
+    assert.equal(sessionStatusKind(unread), "new_result");
+    assert.equal(sessionStatusLabel(unread), "有新结果");
+  }
   assert.equal(
     sessionStatusKind(makeRow("reason-only", { attentionReason: "finished" })),
-    "needs_attention",
-    "an attention reason without the boolean is still needs-attention",
+    "idle",
+    "a stale finished reason without requiresAttention is already read and stays neutral idle",
   );
-  assert.equal(sessionStatusKind(makeRow("running-attention", { status: "running", requiresAttention: true })), "needs_attention");
 });
 
-test("session-model: needs-attention first, running second, the rest by recent activity", () => {
+test("session-model: needs-attention, error, running, initializing, new results, then idle by recent activity", () => {
   const rows = [
     makeRow("initOld", { status: "initializing", lastActivityAt: at(90) }),
     makeRow("idleNewest", { status: "idle", lastActivityAt: at(1) }),
@@ -159,19 +191,23 @@ test("session-model: needs-attention first, running second, the rest by recent a
     makeRow("errorOld", { status: "error", lastActivityAt: at(80) }),
     makeRow("attention", { status: "idle", requiresAttention: true, attentionReason: "permission", lastActivityAt: at(1000) }),
     makeRow("closedMid", { status: "closed", lastActivityAt: at(2) }),
+    makeRow("finishedRecent", { status: "closed", requiresAttention: true, attentionReason: "finished", lastActivityAt: at(2) }),
+    makeRow("finishedOld", { status: "idle", requiresAttention: true, attentionReason: "finished", lastActivityAt: at(70) }),
     makeRow("tie-b", { status: "idle", lastActivityAt: at(3) }),
     makeRow("tie-a", { status: "idle", lastActivityAt: at(3) }),
   ];
   const tree = buildSessionTree(rows);
   assert.deepEqual(ids(tree.roots), [
     "attention",
+    "errorOld",
     "runningOld",
+    "initOld",
+    "finishedRecent",
+    "finishedOld",
     "idleNewest",
     "closedMid",
     "tie-a",
     "tie-b",
-    "errorOld",
-    "initOld",
   ]);
 });
 
@@ -199,11 +235,12 @@ test("session-model: blank titles fall back to 未命名会话 and relative time
 test("session-model: summary counts running sessions and omits the running part at zero", () => {
   const rows = [
     makeRow("a", { status: "running" }),
-    makeRow("b", { status: "running", requiresAttention: true }),
-    makeRow("c", { status: "closed" }),
+    makeRow("b", { status: "running", requiresAttention: true, attentionReason: "finished" }),
+    makeRow("c", { status: "closed", requiresAttention: true, attentionReason: "finished" }),
     makeRow("d", { status: "initializing" }),
+    makeRow("e", { status: "running", requiresAttention: true, attentionReason: "error" }),
   ];
-  assert.deepEqual(summarizeSessions(rows), { total: 4, running: 2 });
+  assert.deepEqual(summarizeSessions(rows), { total: 5, running: 2 }, "only the single mapping's running kind is summarized; a finished-unread row and an error row are not running");
   assert.equal(formatSessionSummary({ total: 3, running: 1 }), "3 个会话 · 1 运行中");
   assert.equal(formatSessionSummary({ total: 1, running: 0 }), "1 个会话");
   assert.equal(formatSessionSummary({ total: 0, running: 0 }), "");
@@ -219,7 +256,7 @@ test("session-model: idle cap shows recent five top-level rows and exempts atten
   rows.push(makeRow("initializing", { status: "initializing", lastActivityAt: at(100) }));
   const tree = buildSessionTree(rows);
   const capped = allocateVisibleRoots(tree, false);
-  assert.deepEqual(ids(capped.roots), ["attention", "running", "idle1", "idle2", "idle3", "idle4", "idle5", "error", "initializing"]);
+  assert.deepEqual(ids(capped.roots), ["attention", "error", "running", "initializing", "idle1", "idle2", "idle3", "idle4", "idle5"]);
   assert.equal(capped.hiddenCount, 2);
   assert.ok(!ids(capped.roots).includes("idle6"));
   assert.ok(!ids(capped.roots).includes("idle7"));
@@ -230,6 +267,50 @@ test("session-model: idle cap shows recent five top-level rows and exempts atten
   const five = buildSessionTree(rows.slice(0, 5));
   assert.equal(allocateVisibleRoots(five, false).hiddenCount, 0);
   assert.equal(allocateVisibleRoots(five, false).roots.length, 5);
+});
+
+test("session-model: twenty closed finished-unread results stay inside the recent-five cap while permission and error remain visible", () => {
+  const rows = [];
+  for (let i = 1; i <= 20; i += 1) {
+    rows.push(makeRow(`unread${String(i).padStart(2, "0")}`, {
+      status: "closed",
+      requiresAttention: true,
+      attentionReason: "finished",
+      title: `已完成待查看 ${i}`,
+      lastActivityAt: at(i),
+    }));
+  }
+  for (let i = 1; i <= 7; i += 1) {
+    rows.push(makeRow(`plain${i}`, { status: i % 2 === 0 ? "closed" : "idle", lastActivityAt: at(100 + i) }));
+  }
+  const tree = buildSessionTree(rows);
+  assert.equal(tree.roots.length, 27);
+  assert.deepEqual(summarizeSessions(rows), { total: 27, running: 0 }, "finished-unread / closed rows are not running");
+  for (const node of tree.roots.slice(0, 20)) {
+    assert.equal(sessionStatusKind(node.row), "new_result");
+    assert.equal(sessionStatusLabel(node.row), "有新结果");
+    assert.equal(node.exempt, false, "a new-result root still counts against the five-row budget");
+  }
+  const capped = allocateVisibleRoots(tree, false);
+  assert.equal(capped.roots.length, SESSION_IDLE_LIMIT, "the twenty unread results cannot flood the default list");
+  assert.equal(capped.hiddenCount, 22, "15 newer-than-idle unread results plus 7 ordinary idle roots wait behind show more");
+  assert.deepEqual(ids(capped.roots), ["unread01", "unread02", "unread03", "unread04", "unread05"]);
+  assert.equal(allocateVisibleRoots(tree, true).roots.length, 27);
+  assert.equal(allocateVisibleRoots(tree, true).hiddenCount, 0);
+
+  // A single old closed row waiting for permission or carrying error attention is exempt and always visible.
+  const withActionable = [
+    ...rows,
+    makeRow("closedPermission", { status: "closed", requiresAttention: true, attentionReason: "permission", lastActivityAt: at(5000) }),
+    makeRow("closedError", { status: "closed", requiresAttention: true, attentionReason: "error", lastActivityAt: at(6000) }),
+  ];
+  const actionableTree = buildSessionTree(withActionable);
+  const visible = allocateVisibleRoots(actionableTree, false);
+  assert.deepEqual(ids(visible.roots).slice(0, 2), ["closedPermission", "closedError"], "actionable rows outrank every unread or idle row despite their age");
+  assert.equal(sessionStatusLabel(actionableTree.roots[0].row), "需处理");
+  assert.equal(sessionStatusLabel(actionableTree.roots[1].row), "出错");
+  assert.equal(visible.roots.length, 7, "two exempt rows + five limited rows");
+  assert.equal(visible.hiddenCount, 22);
 });
 
 test("session-model: active descendants exempt an otherwise idle top-level parent from the cap", () => {
@@ -434,6 +515,7 @@ test("session-model: archive impact counts every descendant the host cascades, i
     running: 2,
     crossHost: 0,
     detached: 0,
+    detachedDescendants: 0,
   });
   // A leaf has an explicit zero impact rather than an omitted count.
   assert.deepEqual(computeSessionArchiveImpact(rows, idleGrandchild), {
@@ -441,10 +523,11 @@ test("session-model: archive impact counts every descendant the host cascades, i
     running: 0,
     crossHost: 0,
     detached: 0,
+    detachedDescendants: 0,
   });
 });
 
-test("session-model: archive impact excludes cross-host, other-workspace, open-tab and detached children", () => {
+test("session-model: archive impact counts only directly detached children and reports their surviving descendants separately", () => {
   const parent = makeRow("parent", { title: "父会话", hostId: "h1", workspaceId: "w1" });
   const crossHostChild = makeRow("cross-host-child", { title: "跨主机子会话", hostId: "h2", workspaceId: "w1", parentAgent: parent.ref, status: "running" });
   const crossHostGrandchild = makeRow("cross-host-grandchild", { title: "跨主机孙会话", hostId: "h2", workspaceId: "w1", parentAgent: crossHostChild.ref, status: "running" });
@@ -462,7 +545,8 @@ test("session-model: archive impact excludes cross-host, other-workspace, open-t
     children: 1,
     running: 0,
     crossHost: 2,
-    detached: 4,
+    detached: 2,
+    detachedDescendants: 2,
   });
   // Detached handoffs have no parent link in snapshots, so they are never counted for any parent.
   assert.deepEqual(computeSessionArchiveImpact(rows, detachedHandoff), {
@@ -470,6 +554,48 @@ test("session-model: archive impact excludes cross-host, other-workspace, open-t
     running: 0,
     crossHost: 0,
     detached: 0,
+    detachedDescendants: 0,
+  });
+});
+
+test("session-model: explicit stacks build 6000-level trees and count deep archive branches without overflowing", () => {
+  const DEPTH = 6000;
+  const pad = (value) => String(value).padStart(5, "0");
+  const chain = Array.from({ length: DEPTH + 1 }, (_, index) => makeRow(`chain-${pad(index)}`, { lastActivityAt: at(100) }));
+  for (let index = 1; index <= DEPTH; index += 1) chain[index].parentAgent = chain[index - 1].ref;
+  const tree = buildSessionTree([...chain].reverse());
+  assert.equal(tree.roots.length, 1);
+  assert.equal(tree.roots[0].row.id, `chain-${pad(0)}`);
+  const flat = flatten(tree.roots);
+  assert.equal(flat.length, DEPTH + 1, "the iterative traversal keeps every deep row exactly once");
+  assert.equal(new Set(flat.map((node) => node.row.id)).size, DEPTH + 1);
+  for (let index = 0; index <= DEPTH; index += 1) {
+    assert.equal(flat[index].row.id, `chain-${pad(index)}`);
+    assert.equal(flat[index].depth, Math.min(index, MAX_SESSION_INDENT_DEPTH));
+  }
+  assert.deepEqual(computeSessionArchiveImpact(chain, chain[0]), {
+    children: DEPTH,
+    running: 0,
+    crossHost: 0,
+    detached: 0,
+    detachedDescendants: 0,
+  });
+
+  // A single cross-host boundary followed by a 6001-row branch exercises the iterative subtree collector.
+  const root = makeRow("cross-root", { hostId: "h1", workspaceId: "w1" });
+  const remote = Array.from({ length: DEPTH + 1 }, (_, index) => makeRow(`remote-${pad(index)}`, {
+    hostId: "h2",
+    workspaceId: "w1",
+    status: index % 2 === 0 ? "running" : "idle",
+    lastActivityAt: at(100),
+  }));
+  for (let index = 0; index <= DEPTH; index += 1) remote[index].parentAgent = index === 0 ? root.ref : remote[index - 1].ref;
+  assert.deepEqual(computeSessionArchiveImpact([root, ...remote], root), {
+    children: 0,
+    running: 0,
+    crossHost: DEPTH + 1,
+    detached: 0,
+    detachedDescendants: 0,
   });
 });
 

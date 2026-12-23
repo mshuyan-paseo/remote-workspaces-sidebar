@@ -413,6 +413,17 @@ function SessionStatusIcon({
   if (kind === "needs_attention") return <StatusGlyph indicator="needs_input" theme={theme} size="row" />;
   if (kind === "error") return <StatusGlyph indicator="failed" theme={theme} size="row" />;
   const boxSize = rowGlyphBoxSize(fs);
+  if (kind === "new_result") {
+    // Quiet unread marker: a small solid brand-accent dot, never warning/danger.
+    return (
+      <View style={{ width: boxSize, height: boxSize, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+        <View
+          testID="session-new-result-dot"
+          style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: theme.colors.accent }}
+        />
+      </View>
+    );
+  }
   if (kind === "initializing") {
     const scale = Math.min(0.85, Math.max(0.64, fs(14) / 20));
     return (
@@ -604,9 +615,20 @@ function SessionTreeNodes({
   nowMs: number;
   onOpenMenu: (ref: AgentRef, anchor: AnchorRect) => void;
 }) {
+  // Flatten pre-order with an explicit stack. Node.depth is already capped at
+  // two visual levels, and an arbitrarily deep logical chain stays a flat list
+  // of row elements instead of recursing through SessionTreeNodes.
+  const flattened: SessionNode[] = [];
+  const pending: SessionNode[] = [];
+  for (let index = nodes.length - 1; index >= 0; index -= 1) pending.push(nodes[index]!);
+  while (pending.length > 0) {
+    const node = pending.pop()!;
+    flattened.push(node);
+    for (let index = node.children.length - 1; index >= 0; index -= 1) pending.push(node.children[index]!);
+  }
   return (
     <>
-      {nodes.map((node) => (
+      {flattened.map((node) => (
         <View key={node.row.ref.key}>
           <SessionRow
             session={node.row}
@@ -618,17 +640,6 @@ function SessionTreeNodes({
             nowMs={nowMs}
             onOpenMenu={onOpenMenu}
           />
-          {node.children.length > 0 && (
-            <SessionTreeNodes
-              nodes={node.children}
-              theme={theme}
-              compact={compact}
-              onOpenSession={onOpenSession}
-              hostLabels={hostLabels}
-              nowMs={nowMs}
-              onOpenMenu={onOpenMenu}
-            />
-          )}
         </View>
       ))}
     </>
@@ -703,6 +714,7 @@ function SessionList({
 const NO_SESSION_HOST_LABELS: ReadonlyMap<string, string> = new Map();
 const NOOP_OPEN_SESSION_MENU = (_ref: AgentRef, _anchor: AnchorRect) => {};
 const NO_SEARCH_TERMS: readonly string[] = Object.freeze([]);
+const NO_TEMPORARY_SEARCH_COLLAPSES: ReadonlySet<string> = new Set();
 
 const WorkspaceRow = memo(function WorkspaceRow({
   reference,
@@ -716,6 +728,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   searchTerms = NO_SEARCH_TERMS,
   sessionView,
   savedSessionsExpanded = false,
+  temporarilyCollapsedBySearch = false,
   nowMs,
   onToggleSessions,
   onOpenSessionMenu = NOOP_OPEN_SESSION_MENU,
@@ -734,6 +747,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   searchTerms?: readonly string[];
   sessionView?: WorkspaceSessionsView;
   savedSessionsExpanded?: boolean;
+  temporarilyCollapsedBySearch?: boolean;
   nowMs: number;
   onToggleSessions?: (workspaceKey: string) => void;
   onOpenSessionMenu?: (ref: AgentRef, anchor: AnchorRect) => void;
@@ -784,7 +798,11 @@ const WorkspaceRow = memo(function WorkspaceRow({
     : null;
   const summaryText = sessionSummary ? formatSessionSummary(sessionSummary) : "";
   const autoExpandSessions = searching && Boolean(sessionView?.titleHit);
-  const sessionsOpen = hasVisibleSessions && (savedSessionsExpanded || autoExpandSessions);
+  // While search is force-expanding a title hit, the arrow only toggles a
+  // session-local temporary collapse; the saved preference is neither read as
+  // an override nor written. Clearing/changing the search restores saved state.
+  const sessionsOpen = hasVisibleSessions
+    && (autoExpandSessions ? !temporarilyCollapsedBySearch : savedSessionsExpanded);
   const metaParts = [summaryText, contextLabel, workspace.branch, diffText, metaStatusLabel].filter(Boolean);
 
   return (
@@ -936,7 +954,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
         onOpenSession={onOpenSession}
         hostLabels={hostLabels}
         nowMs={nowMs}
-        autoExpanded={autoExpandSessions}
+              autoExpanded={autoExpandSessions && !temporarilyCollapsedBySearch}
         onOpenMenu={onOpenSessionMenu}
       />
     )}
@@ -976,6 +994,8 @@ function CountBadge({
 interface WorkspaceSessionBindings {
   sessionViews: ReadonlyMap<string, WorkspaceSessionsView>;
   expandedWorkspaceSet: ReadonlySet<string>;
+  /** Search-scoped, non-persisted temporary collapses for auto-expanded title hits. */
+  searchCollapsedWorkspaceSet: ReadonlySet<string>;
   searchTerms: readonly string[];
   hostLabels: ReadonlyMap<string, string>;
   nowMs: number;
@@ -1015,6 +1035,7 @@ function ProjectSectionFrame({
   onOpenWorkspaceMenu,
   sessionViews,
   expandedWorkspaceSet,
+  searchCollapsedWorkspaceSet,
   searchTerms,
   hostLabels,
   nowMs,
@@ -1110,6 +1131,7 @@ function ProjectSectionFrame({
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
+              temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
               onToggleSessions={onToggleSessions}
               onOpenSessionMenu={onOpenSessionMenu}
@@ -1204,6 +1226,7 @@ function PinnedSection({
   onOpenWorkspaceMenu,
   sessionViews,
   expandedWorkspaceSet,
+  searchCollapsedWorkspaceSet,
   searchTerms,
   hostLabels,
   nowMs,
@@ -1289,6 +1312,7 @@ function PinnedSection({
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
+              temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
               onToggleSessions={onToggleSessions}
               onOpenSessionMenu={onOpenSessionMenu}
@@ -1315,6 +1339,7 @@ function StatusSection({
   onOpenWorkspaceMenu,
   sessionViews,
   expandedWorkspaceSet,
+  searchCollapsedWorkspaceSet,
   searchTerms,
   hostLabels,
   nowMs,
@@ -1402,6 +1427,7 @@ function StatusSection({
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
               savedSessionsExpanded={expandedWorkspaceSet.has(wsRef.key)}
+              temporarilyCollapsedBySearch={searchCollapsedWorkspaceSet.has(wsRef.key)}
               nowMs={nowMs}
               onToggleSessions={onToggleSessions}
               onOpenSessionMenu={onOpenSessionMenu}
@@ -2052,7 +2078,11 @@ function SessionPopoverMenu({
           )}
           {archiveImpact.detached > 0 && (
             <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
-              同主机上位于其他工作区或已打开独立标签页的 {archiveImpact.detached} 个子会话会被分离，不随本次归档。
+              {`${archiveImpact.detached} 个子会话会保留并脱离此会话${
+                archiveImpact.detachedDescendants > 0
+                  ? `（其下 ${archiveImpact.detachedDescendants} 个也保留）`
+                  : ""
+              }。`}
             </Text>
           )}
           {warning && (
@@ -2358,6 +2388,12 @@ export function HostTreeSidebarView({
   const settings = useSettings(hostTreePreferences);
   const toast = useToast();
   const [searchQuery, setSearchQuery] = useState("");
+  // Search-only expansion overrides. They live in component memory and reset
+  // as soon as the normalized search changes or clears; preferences never see them.
+  const [searchExpansion, setSearchExpansion] = useState<{
+    readonly searchKey: string;
+    readonly collapsed: ReadonlySet<string>;
+  } | null>(null);
   const [menuAction, setMenuAction] = useState<MenuAction | null>(null);
   // One shared minute clock keeps relative times fresh without a timer per row.
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -2367,6 +2403,11 @@ export function HostTreeSidebarView({
   }, []);
   const sessionDecodeCacheRef = useRef(new Map<string, { title: string; row: SessionRowSnapshot }>());
   const sessionIndexCacheRef = useRef<SessionIndexCache | null>(null);
+  const searchToggleContextRef = useRef<{
+    readonly searching: boolean;
+    readonly searchKey: string;
+    readonly sessionViews: ReadonlyMap<string, WorkspaceSessionsView>;
+  } | null>(null);
   // Online hosts observed with a non-empty workspace inventory this session.
   // Used only for pruning stale expandedWorkspaceSessions on save.
   const workspaceReadyHostIdsRef = useRef(new Set<string>());
@@ -2442,6 +2483,18 @@ export function HostTreeSidebarView({
   const fs = makeScaleSize(textScale);
   const searchTerms = useMemo(() => parseSearchTerms(searchQuery), [searchQuery]);
   const searching = searchTerms.length > 0;
+  const searchKey = searching ? searchTerms.join("\u001f") : "";
+  const updateSearchQuery = useCallback((next: string) => {
+    setSearchQuery(next);
+    const nextTerms = parseSearchTerms(next);
+    const nextKey = nextTerms.length > 0 ? nextTerms.join("\u001f") : "";
+    setSearchExpansion((previous) => {
+      if (previous === null) return previous;
+      // Same normalized search keeps its temporary presentation; a different
+      // query or clearing search discards every override and restores saved state.
+      return nextKey !== "" && previous.searchKey === nextKey ? previous : null;
+    });
+  }, []);
 
   const hostLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -2491,6 +2544,11 @@ export function HostTreeSidebarView({
   );
   sessionIndexCacheRef.current = sessionIndexResult.cache;
   const sessionViews = sessionIndexResult.views;
+  searchToggleContextRef.current = { searching, searchKey, sessionViews };
+  const activeSearchCollapsedSet =
+    searching && searchExpansion?.searchKey === searchKey
+      ? searchExpansion.collapsed
+      : NO_TEMPORARY_SEARCH_COLLAPSES;
 
   const allProjectRefs = useProjects({ orderBy: "displayName" });
   const matchingProjectRefs = useProjects({
@@ -2568,7 +2626,24 @@ export function HostTreeSidebarView({
     [prefs.expandedWorkspaceSessions],
   );
   const toggleWorkspaceSessions = useCallback(
-    (workspaceKey: string) => updatePrefs({ type: "toggleWorkspaceSessions", workspaceKey }),
+    (workspaceKey: string) => {
+      const context = searchToggleContextRef.current;
+      if (context?.searching && context.sessionViews.get(workspaceKey)?.titleHit) {
+        const activeSearchKey = context.searchKey;
+        setSearchExpansion((previous) => {
+          const collapsed = new Set(
+            previous?.searchKey === activeSearchKey
+              ? previous.collapsed
+              : NO_TEMPORARY_SEARCH_COLLAPSES,
+          );
+          if (collapsed.has(workspaceKey)) collapsed.delete(workspaceKey);
+          else collapsed.add(workspaceKey);
+          return { searchKey: activeSearchKey, collapsed };
+        });
+        return;
+      }
+      updatePrefs({ type: "toggleWorkspaceSessions", workspaceKey });
+    },
     [updatePrefs],
   );
   const openWorkspaceMenu = useCallback((ref: WorkspaceRef, anchor: AnchorRect) => {
@@ -2677,7 +2752,7 @@ export function HostTreeSidebarView({
           <Icon name="Search" size={fs(13)} color={theme.colors.foregroundMuted} />
           <TextInput
             value={searchQuery}
-            onChangeText={setSearchQuery}
+            onChangeText={updateSearchQuery}
         placeholder="搜索主机、项目、工作区、分支或会话"
             placeholderTextColor={theme.colors.foregroundMuted}
             accessibilityLabel="搜索主机与工作区"
@@ -2692,7 +2767,7 @@ export function HostTreeSidebarView({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="清空搜索"
-              onPress={() => setSearchQuery("")}
+              onPress={() => updateSearchQuery("")}
               hitSlop={6}
             >
               <Icon name="X" size={fs(13)} color={theme.colors.foregroundMuted} />
@@ -2785,6 +2860,7 @@ export function HostTreeSidebarView({
           onOpenWorkspaceMenu={openWorkspaceMenu}
           sessionViews={sessionViews}
           expandedWorkspaceSet={expandedWorkspaceSet}
+          searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
           searchTerms={searchTerms}
           hostLabels={hostLabelMap}
           nowMs={nowMs}
@@ -2830,6 +2906,7 @@ export function HostTreeSidebarView({
               onOpenWorkspaceMenu={openWorkspaceMenu}
               sessionViews={sessionViews}
               expandedWorkspaceSet={expandedWorkspaceSet}
+              searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
               searchTerms={searchTerms}
               hostLabels={hostLabelMap}
               nowMs={nowMs}
@@ -2889,8 +2966,9 @@ export function HostTreeSidebarView({
                           theme={theme}
                           navigation={navigation}
                           sessionViews={sessionViews}
-                          expandedWorkspaceSet={expandedWorkspaceSet}
-                          searchTerms={searchTerms}
+              expandedWorkspaceSet={expandedWorkspaceSet}
+              searchCollapsedWorkspaceSet={activeSearchCollapsedSet}
+              searchTerms={searchTerms}
                           hostLabels={hostLabelMap}
                           nowMs={nowMs}
                           onToggleSessions={toggleWorkspaceSessions}

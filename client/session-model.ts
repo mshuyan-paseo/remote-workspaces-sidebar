@@ -198,35 +198,50 @@ export function sessionDisplayTitle(session: Pick<SessionRowSnapshot, "title">):
   return trimmed ? trimmed : UNTITLED_SESSION_LABEL;
 }
 
-export type SessionStatusKind = "needs_attention" | "running" | "error" | "initializing" | "idle";
+export type SessionStatusKind = "needs_attention" | "error" | "running" | "initializing" | "new_result" | "idle";
 
 type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason">;
 
 /**
- * Single status mapping for icons, labels and ordering. `closed` means "not
- * loaded in memory" and is deliberately identical to `idle` — never an error
- * glyph and never the finished/done check used by workspaces.
+ * Single status mapping for icons, labels, ordering, row budget and summary.
+ *
+ * Lifecycle (`idle`/`closed`) only says whether the agent is loaded. Attention
+ * semantics are independent of that:
+ * - permission-class reasons (and unknown future reasons) are warning-level
+ *   `needs_attention`; legacy `requiresAttention` without a reason is also kept
+ *   visible as `needs_attention`;
+ * - lifecycle `error` or an `error` reason is `error`;
+ * - plain `running` / `initializing` keep their existing kinds (a still-running
+ *   turn outranks a finished notification that has not been read yet);
+ * - `finished` + `requiresAttention` is the quiet `new_result` unread marker;
+ * - remaining idle/closed rows are neutral `idle`, never error or done.
+ *
+ * Real 0.22.3 host values are `finished | error | permission | null`. Native
+ * `deriveAgentStateBucket` makes permission/pending approval `needs_input`,
+ * unread error `failed`, and other attention (`finished`) the generic
+ * `attention` bucket rendered as "Ready to review" — not a failure/warning.
  */
 export function sessionStatusKind(session: SessionStatusSource): SessionStatusKind {
-  if (session.status === "closed") return "idle";
-  if (session.requiresAttention || session.attentionReason != null) return "needs_attention";
-  switch (session.status) {
-    case "running":
-      return "running";
-    case "error":
-      return "error";
-    case "initializing":
-      return "initializing";
-    default:
-      return "idle";
-  }
+  const reason: string | null = typeof session.attentionReason === "string" ? session.attentionReason : null;
+  // Permission/input requests are warning-level. Unknown reasons are never
+  // swallowed: they fall here as needs-attention as well.
+  if (reason !== null && reason !== "finished" && reason !== "error") return "needs_attention";
+  if (reason === "error" || session.status === "error") return "error";
+  // Legacy/generic signal with no reason at all stays loud rather than being lost.
+  if (session.requiresAttention && reason === null) return "needs_attention";
+  if (session.status === "running") return "running";
+  if (session.status === "initializing") return "initializing";
+  if (reason === "finished") return session.requiresAttention ? "new_result" : "idle";
+  if (session.requiresAttention) return "needs_attention";
+  return "idle";
 }
 
 const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {
   needs_attention: "需处理",
-  running: "运行中",
   error: "出错",
+  running: "运行中",
   initializing: "启动中",
+  new_result: "有新结果",
   idle: "空闲",
 };
 
@@ -234,9 +249,10 @@ export function sessionStatusLabel(session: SessionStatusSource): string {
   return SESSION_STATUS_LABELS[sessionStatusKind(session)];
 }
 
-/** Only plain idle/closed rows count against the recent-five budget. */
+/** Plain idle/closed rows and quiet new-result rows count against the recent-five budget. */
 export function sessionIsIdleLimited(session: SessionStatusSource): boolean {
-  return sessionStatusKind(session) === "idle";
+  const kind = sessionStatusKind(session);
+  return kind === "idle" || kind === "new_result";
 }
 
 function parseActivityMs(value: string | null | undefined): number {
@@ -275,11 +291,11 @@ export interface SessionSummary {
   readonly running: number;
 }
 
-type SessionActivitySource = Pick<SessionRowSnapshot, "status">;
+type SessionActivitySource = SessionStatusSource;
 
 export function summarizeSessions(rows: readonly SessionActivitySource[]): SessionSummary {
   let running = 0;
-  for (const row of rows) if (row.status === "running") running += 1;
+  for (const row of rows) if (sessionStatusKind(row) === "running") running += 1;
   return { total: rows.length, running };
 }
 
@@ -290,16 +306,23 @@ export function formatSessionSummary(summary: SessionSummary): string {
     : `${summary.total} 个会话`;
 }
 
+/** Total display order derived only from the one status mapping. */
+const SESSION_KIND_PRIORITY: Record<SessionStatusKind, number> = {
+  needs_attention: 0,
+  error: 1,
+  running: 2,
+  initializing: 3,
+  new_result: 4,
+  idle: 5,
+};
+
 /**
- * Ordering: needs-attention first, running second; every other status
- * (initializing, error, idle, closed) follows by most recent activity. Equal
- * timestamps use the stable agent identity as the tie-breaker.
+ * Ordering: needs-attention, error, running, initializing, unread new results,
+ * then plain idle/closed; rows in the same kind use most recent activity, with
+ * the stable agent identity as the tie-breaker.
  */
 function priorityBucket(session: SessionStatusSource): number {
-  const kind = sessionStatusKind(session);
-  if (kind === "needs_attention") return 0;
-  if (kind === "running") return 1;
-  return 2;
+  return SESSION_KIND_PRIORITY[sessionStatusKind(session)];
 }
 
 function agentIdentity(ref: { readonly hostId: string; readonly id: string }): string {
@@ -446,13 +469,43 @@ export function buildSessionTree(rows: readonly SessionRowSnapshot[]): SessionTr
     children.push(row);
   }
 
-  const buildNode = (row: SessionRowSnapshot, depth: number): SessionNode => {
-    const childRows = childrenByParent.get(rowIdentity(row)) ?? [];
-    const childDepth = Math.min(depth + 1, MAX_SESSION_INDENT_DEPTH);
-    const children = childRows.map((child) => buildNode(child, childDepth));
-    return reusableNode(row, depth, children);
+  // Iterative post-order build: a deep, acyclic parent chain must not overflow
+  // the JavaScript call stack. Children still finish before their parent, so
+  // reusableNode sees the same (row, capped depth, child refs) inputs as before.
+  type BuildFrame = {
+    readonly row: SessionRowSnapshot;
+    readonly depth: number;
+    readonly childRows: readonly SessionRowSnapshot[];
+    nextChild: number;
+    readonly childNodes: SessionNode[];
   };
-  const rootNodes = roots.map((row) => buildNode(row, 0));
+  const rootNodes: SessionNode[] = [];
+  const stack: BuildFrame[] = [];
+  const pushFrame = (row: SessionRowSnapshot, depth: number): void => {
+    stack.push({
+      row,
+      depth,
+      childRows: childrenByParent.get(rowIdentity(row)) ?? [],
+      nextChild: 0,
+      childNodes: [],
+    });
+  };
+  for (const root of roots) {
+    pushFrame(root, 0);
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]!;
+      if (frame.nextChild < frame.childRows.length) {
+        const child = frame.childRows[frame.nextChild++]!;
+        pushFrame(child, Math.min(frame.depth + 1, MAX_SESSION_INDENT_DEPTH));
+        continue;
+      }
+      stack.pop();
+      const node = reusableNode(frame.row, frame.depth, frame.childNodes);
+      const parentFrame = stack[stack.length - 1];
+      if (parentFrame) parentFrame.childNodes.push(node);
+      else rootNodes.push(node);
+    }
+  }
   return {
     roots: Object.freeze(rootNodes),
     summary: summarizeSessions(sorted),
@@ -467,8 +520,10 @@ export interface VisibleRootAllocation {
 
 /**
  * Applies the recent-five budget to top-level rows only. Exempt roots (self or
- * any descendant needs attention / running / error / initializing) are always
- * kept; descendants never consume budget slots of their own.
+ * any descendant needs attention / error / running / initializing) are always
+ * kept. Plain idle/closed rows AND quiet new-result rows share the five slots,
+ * so finished-unread notifications cannot flood the default list; descendants
+ * never consume budget slots of their own.
  */
 export function allocateVisibleRoots(tree: SessionTree, showAll: boolean): VisibleRootAllocation {
   if (showAll) return { roots: tree.roots, hiddenCount: 0 };
@@ -614,8 +669,10 @@ export interface SessionArchiveImpact {
   readonly running: number;
   /** Descendants on another host: outside this host's local cascade, so never counted in `children`. */
   readonly crossHost: number;
-  /** Same-host descendants the daemon detaches instead of archiving (other workspace or pinned tab). */
+  /** Direct same-host children the daemon actually detaches (other workspace or pinned tab). */
   readonly detached: number;
+  /** Descendants below those directly detached children: kept, not detached, and never archived. */
+  readonly detachedDescendants: number;
 }
 
 /**
@@ -623,9 +680,14 @@ export interface SessionArchiveImpact {
  * snapshot. 0.22.3 `AgentManager.cascadeArchiveChildren` scans only this
  * host's active registry by direct `parent-agent-id`, recursively archives a
  * child only when it is in the same workspace and has no open-agent-tab label,
- * and otherwise detaches that child's subtree. Cross-host rows live in another
- * host's registry and are not reached. `rows` must be the unfiltered snapshot
- * (background and hidden rows included), not a workspace's visible rows.
+ * and otherwise calls `detachAgentUnlocked` only on that direct child; its own
+ * children keep their parent link, are not detached themselves and are never
+ * archived. `detached` counts those direct children; `detachedDescendants`
+ * separately counts the surviving rows below them. Cross-host rows live in
+ * another host's registry and are not reached. `rows` must be the unfiltered
+ * snapshot (background and hidden rows included), not a workspace's visible
+ * rows. Both traversals use explicit stacks, so minified chains cannot overflow
+ * the call stack; `visited` also makes parent cycles terminate.
  */
 export function computeSessionArchiveImpact(
   rows: readonly SessionRowSnapshot[],
@@ -639,34 +701,45 @@ export function computeSessionArchiveImpact(
     else childrenByParent.set(row.parentAgent.id, [row]);
   }
   const visited = new Set<string>([parent.id]);
-  const countSubtree = (root: SessionRowSnapshot): number => {
+  const collectSubtree = (root: SessionRowSnapshot): number => {
     if (visited.has(root.id)) return 0;
-    visited.add(root.id);
-    let count = 1;
-    for (const child of childrenByParent.get(root.id) ?? []) count += countSubtree(child);
+    let count = 0;
+    const pending = [root];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      if (visited.has(current.id)) continue;
+      visited.add(current.id);
+      count += 1;
+      const children = childrenByParent.get(current.id);
+      if (children) for (const child of children) pending.push(child);
+    }
     return count;
   };
-  const impact = { children: 0, running: 0, crossHost: 0, detached: 0 };
-  const walk = (parentId: string, parentHostId: string, parentWorkspaceId: string): void => {
-    for (const child of childrenByParent.get(parentId) ?? []) {
+  const impact = { children: 0, running: 0, crossHost: 0, detached: 0, detachedDescendants: 0 };
+  type ImpactFrame = { readonly parentId: string; readonly parentHostId: string; readonly parentWorkspaceId: string };
+  const pending: ImpactFrame[] = [{ parentId: parent.id, parentHostId: parent.hostId, parentWorkspaceId: parent.workspaceId }];
+  while (pending.length > 0) {
+    const frame = pending.pop()!;
+    for (const child of childrenByParent.get(frame.parentId) ?? []) {
       if (visited.has(child.id)) continue;
       // The host's registry is per daemon: a child living on another host is never scanned.
-      if (child.hostId !== parentHostId) {
-        impact.crossHost += countSubtree(child);
+      if (child.hostId !== frame.parentHostId) {
+        impact.crossHost += collectSubtree(child);
         continue;
       }
-      // `shouldDetachFromArchivedParent`: a different workspace or an open agent tab detaches the child.
-      if (child.workspaceId !== parentWorkspaceId || child.openAgentTab) {
-        impact.detached += countSubtree(child);
+      // `shouldDetachFromArchivedParent`: a different workspace or an open tab detaches only this direct child.
+      if (child.workspaceId !== frame.parentWorkspaceId || child.openAgentTab) {
+        const branchSize = collectSubtree(child);
+        impact.detached += 1;
+        impact.detachedDescendants += branchSize - 1;
         continue;
       }
       visited.add(child.id);
       impact.children += 1;
       if (child.status === "running") impact.running += 1;
-      walk(child.id, child.hostId, child.workspaceId);
+      pending.push({ parentId: child.id, parentHostId: child.hostId, parentWorkspaceId: child.workspaceId });
     }
-  };
-  walk(parent.id, parent.hostId, parent.workspaceId);
+  }
   return impact;
 }
 

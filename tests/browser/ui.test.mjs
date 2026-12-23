@@ -349,8 +349,10 @@ test('R47: 归档父会话确认框写明一并归档与运行中子会话数，
   const idleChild = makeAgent(cascadeWs, 'cascade-idle', { title: '空闲的子会话', status: 'idle', parentAgent: parent.ref, lastActivityAt: nowIso });
   const backgroundChild = makeAgent(cascadeWs, 'cascade-bg', { title: '后台运行的子会话', status: 'running', background: true, parentAgent: parent.ref, lastActivityAt: nowIso });
   const openTabChild = makeAgent(cascadeWs, 'cascade-open-tab', { title: '固定标签页的子会话', status: 'running', parentAgent: parent.ref, labels: { 'paseo.open-agent-tab.client-x': 'true' }, lastActivityAt: nowIso });
+  const openTabGrandchild = makeAgent(cascadeWs, 'cascade-open-tab-child', { title: '固定标签页子会话的下级', status: 'idle', parentAgent: openTabChild.ref, lastActivityAt: nowIso });
   const grandchild = makeAgent(cascadeWs, 'cascade-grandchild', { title: '运行中的孙会话', status: 'running', parentAgent: runningChild.ref, lastActivityAt: nowIso });
   const otherWorkspaceChild = makeAgent(otherWs, 'cascade-other-ws', { title: '跨工作区子会话', status: 'running', parentAgent: parent.ref, lastActivityAt: nowIso });
+  const otherWorkspaceGrandchild = makeAgent(otherWs, 'cascade-other-ws-child', { title: '跨工作区子会话的下级', status: 'running', parentAgent: otherWorkspaceChild.ref, lastActivityAt: nowIso });
   const crossHostChild = makeAgent(remoteWs, 'cascade-cross-host', { title: '跨主机子会话', status: 'running', parentAgent: parent.ref, lastActivityAt: nowIso });
   const detachedHandoff = makeAgent(cascadeWs, 'cascade-detached', { title: '已分离交接会话', status: 'running', parentAgent: null, lastActivityAt: nowIso });
   await seedAndMount(page, {
@@ -358,7 +360,7 @@ test('R47: 归档父会话确认框写明一并归档与运行中子会话数，
       hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }, { serverId: 'h2', label: '主机二', status: 'online' }],
       projects: [p1, p2],
       workspaces: [cascadeWs, otherWs, remoteWs],
-      agents: [parent, runningChild, idleChild, backgroundChild, openTabChild, grandchild, otherWorkspaceChild, crossHostChild, detachedHandoff],
+      agents: [parent, runningChild, idleChild, backgroundChild, openTabChild, openTabGrandchild, grandchild, otherWorkspaceChild, otherWorkspaceGrandchild, crossHostChild, detachedHandoff],
     },
   });
   // Parent, workspace and every child are still collapsed; the background child is not rendered at all.
@@ -373,10 +375,10 @@ test('R47: 归档父会话确认框写明一并归档与运行中子会话数，
   assert.equal(await page.getByText('该会话正在运行，归档会中断当前轮次。', { exact: true }).count(), 0, 'the idle parent has no parent-level interruption warning');
   assert.ok(await page.getByText('将一并归档 4 个子会话，其中 3 个正在运行。', { exact: true }).isVisible(), 'hidden, collapsed, grandchild and background children are all counted from the snapshot');
   assert.ok(await page.getByText('另有 1 个跨主机子会话未计入；它们是否随之归档由所在主机决定。', { exact: true }).isVisible(), 'cross-host child is disclosed, never counted in the local cascade number');
-  assert.ok(await page.getByText('同主机上位于其他工作区或已打开独立标签页的 2 个子会话会被分离，不随本次归档。', { exact: true }).isVisible(), 'children the host detaches are disclosed as not archived');
+  assert.ok(await page.getByText('2 个子会话会保留并脱离此会话（其下 2 个也保留）。', { exact: true }).isVisible(), 'only direct children are counted as detached; their surviving descendants are reported separately');
   assert.equal(await page.getByRole('button', { name: '确认归档并中断', exact: true }).count(), 1, 'running descendants upgrade the confirm action to an explicit interruption');
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0);
-  await shot(page, 'r47-r2-archive-cascade-confirm.png');
+  await shot(page, 'r47-r3-archive-cascade-confirm.png');
   await page.getByRole('button', { name: '取消', exact: true }).click();
   await page.getByText('归档会话「父编排会话」？', { exact: true }).waitFor({ state: 'detached' });
   assert.equal(await page.evaluate(() => window.fixture.agentArchiveCalls.length), 0);
@@ -531,8 +533,8 @@ test('R47: 桌面完整点击流——箭头只展开、点行仍打开、跨主
   assert.deepEqual(opened, [local.ref.key], 'the arrow click did not open the workspace');
   assert.equal(await page.getByRole('button', { name: '折叠会话 桌面工作区', exact: true }).count(), 1);
   assert.deepEqual(await sessionTitlesInOrder(page), [
-    '等待授权', '正在修复登录', '空闲整理文档', '休眠的会话', '出错的构建',
-  ], 'needs-attention first, then running, then the rest by recent activity');
+    '等待授权', '出错的构建', '正在修复登录', '空闲整理文档', '休眠的会话',
+  ], 'needs-attention first, then error, then running, then the rest by recent activity');
   const savedAfterExpand = await lastSaved(page);
   assert.deepEqual(savedAfterExpand.expandedWorkspaceSessions, [local.ref.key]);
   assert.equal(savedAfterExpand.showBackgroundSessions, false);
@@ -733,7 +735,7 @@ test('R47: 显示更多只限制空闲顶层会话，需处理/运行中/出错�
     assert.ok(!visibleFirst.includes(hidden), `${hidden} waits behind show more`);
     assert.equal(await page.getByText(hidden, { exact: true }).count(), 0);
   }
-  assert.deepEqual(visibleFirst.slice(0, 2), ['旧需处理', '旧运行中']);
+  assert.deepEqual(visibleFirst.slice(0, 3), ['旧需处理', '旧出错', '旧运行中'], 'actionable warnings come first, then error, then running');
   assert.ok(visibleFirst.indexOf('空闲会话 1') < visibleFirst.indexOf('空闲会话 5'));
   const more = page.getByRole('button', { name: '显示更多', exact: true });
   assert.equal(await more.count(), 1);
@@ -1283,11 +1285,35 @@ test('R47: 搜索命中会话标题自动展开所属工作区，清空恢复原
   assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [backend.ref.key]);
   await shot(page, 'r47-search-title-hit.png');
 
+  // Inside this search only, the arrow toggles temporary expansion. It neither persists a preference
+  // nor stays stuck open: first collapse, then re-open the auto-expanded workspace with zero saves.
+  await page.getByRole('button', { name: '折叠会话 前端工程', exact: true }).click();
+  await sessionRow(page, '修复登录超时').waitFor({ state: 'detached' });
+  assert.equal(await page.getByRole('button', { name: '展开会话 前端工程', exact: true }).count(), 1, 'clicking the arrow during search-to-expand collapses the result temporarily');
+  assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), savesBefore, 'temporary search collapse writes no preference');
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [backend.ref.key]);
+  await page.getByRole('button', { name: '展开会话 前端工程', exact: true }).click();
+  await sessionRow(page, '修复登录超时').waitFor({ state: 'visible' });
+  assert.equal(await page.getByRole('button', { name: '折叠会话 前端工程', exact: true }).count(), 1, 'a second click re-opens it within the same search');
+  assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), savesBefore);
+
   // A no-hit query keeps the empty state, still without touching preferences.
   await search.fill('绝对不存在的会话标题');
   await page.waitForFunction(() => !document.body.innerText.includes('修复登录超时') && !document.body.innerText.includes('前端工程'));
   assert.equal(await sessionOpenCount(page), 0);
   assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), savesBefore);
+
+  // A saved-expanded workspace that is auto-expanded again during another search can be collapsed
+  // temporarily too; clearing restores its saved expanded state without any write.
+  await search.fill('部署');
+  await sessionRow(page, '部署脚本').waitFor({ state: 'visible' });
+  assert.equal(await page.getByRole('button', { name: '折叠会话 后端工程', exact: true }).count(), 1);
+  await page.getByRole('button', { name: '折叠会话 后端工程', exact: true }).click();
+  await sessionRow(page, '部署脚本').waitFor({ state: 'detached' });
+  assert.equal(await page.getByRole('button', { name: '展开会话 后端工程', exact: true }).count(), 1);
+  await shot(page, 'r47-r3-search-temp-collapsed.png');
+  assert.equal(await page.evaluate(() => window.fixture.saveCalls.length), savesBefore, 'collapsing a saved-expanded workspace during search still writes nothing');
+  assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [backend.ref.key], 'the persisted expansion key was silently left untouched');
 
   await page.getByRole('button', { name: '清空搜索', exact: true }).click();
   await sessionRow(page, '部署脚本').waitFor({ state: 'visible' });
@@ -1299,6 +1325,94 @@ test('R47: 搜索命中会话标题自动展开所属工作区，清空恢复原
   assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [backend.ref.key]);
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test('R47: closed finished 未读以低调有新结果标记计入上限，closed permission 与 error 始终可见（桌面与390）', { timeout: 120000 }, async () => {
+  const now = Date.now();
+  const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
+  const p1 = makeProject('p1', '状态项目');
+  const ws = makeWorkspace(p1, 'w-statuses', 'running', { title: '状态一览', lastPromptAt: iso(1) });
+  const attention = makeAgent(ws, 'st-closed-permission', {
+    title: '等待授权', status: 'closed', requiresAttention: true, attentionReason: 'permission', lastActivityAt: iso(900),
+  });
+  const failed = makeAgent(ws, 'st-closed-error', {
+    title: '上次失败', status: 'closed', requiresAttention: true, attentionReason: 'error', lastActivityAt: iso(800),
+  });
+  const running = makeAgent(ws, 'st-running', { title: '正在执行的会话', status: 'running', lastActivityAt: iso(50) });
+  const agents = [attention, failed, running];
+  for (let i = 1; i <= 20; i += 1) {
+    agents.push(makeAgent(ws, `st-finished-${String(i).padStart(2, '0')}`, {
+      title: `已完成待查看 ${String(i).padStart(2, '0')}`,
+      status: 'closed',
+      requiresAttention: true,
+      attentionReason: 'finished',
+      lastActivityAt: iso(i),
+    }));
+  }
+  for (let i = 1; i <= 4; i += 1) {
+    agents.push(makeAgent(ws, `st-idle-${i}`, { title: `普通空闲任务 ${i}`, status: 'idle', lastActivityAt: iso(100 + i) }));
+  }
+  agents.push(makeAgent(ws, 'st-plain-closed', { title: '普通休眠会话', status: 'closed', lastActivityAt: iso(200) }));
+  const data = { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [ws], agents };
+
+  const verifyStatuses = async (page, viewportLabel) => {
+    assert.ok(await page.getByText('28 个会话 · 1 运行中', { exact: true }).isVisible(), `${viewportLabel}: only the plain running row counts as running`);
+    await page.getByRole('button', { name: '展开会话 状态一览', exact: true }).click();
+    await sessionRow(page, '等待授权').waitFor({ state: 'visible' });
+    const visibleTitles = await sessionTitlesInOrder(page);
+    assert.deepEqual(visibleTitles, [
+      '等待授权', '上次失败', '正在执行的会话',
+      '已完成待查看 01', '已完成待查看 02', '已完成待查看 03', '已完成待查看 04', '已完成待查看 05',
+    ], `${viewportLabel}: actionable rows first, then unread results capped at five total limited slots`);
+    assert.equal(await page.getByRole('button', { name: /^打开会话 / }).count(), 8, `${viewportLabel}: twenty unread results never flood the DOM`);
+    assert.equal(await page.getByText('已完成待查看 06', { exact: true }).count(), 0);
+    assert.equal(await page.getByText('普通空闲任务 1', { exact: true }).count(), 0);
+    const inspect = (title) => sessionRow(page, title).evaluate((row) => ({
+      icons: [...row.querySelectorAll('[data-icon]')].map((node) => node.getAttribute('data-icon')),
+      spinner: row.querySelectorAll('[data-activity-indicator="true"]').length,
+      dots: [...row.querySelectorAll('[data-testid="session-new-result-dot"]')].map((node) => {
+        const rect = node.getBoundingClientRect();
+        return { width: rect.width, height: rect.height, background: getComputedStyle(node).backgroundColor };
+      }),
+      label: row.getAttribute('aria-label') ?? '',
+    }));
+    const waiting = await inspect('等待授权');
+    assert.ok(waiting.icons.includes('AlertCircle') && waiting.label.includes('，需处理，') && waiting.dots.length === 0, `${viewportLabel}: closed permission uses warning needs-attention`);
+    const errored = await inspect('上次失败');
+    assert.ok(errored.icons.includes('X') && errored.label.includes('，出错，') && errored.dots.length === 0, `${viewportLabel}: closed error uses the error glyph`);
+    const active = await inspect('正在执行的会话');
+    assert.equal(active.spinner, 1);
+    assert.ok(active.label.includes('，运行中，') && active.dots.length === 0);
+    const unread = await inspect('已完成待查看 01');
+    assert.equal(unread.dots.length, 1, `${viewportLabel}: finished unread uses the quiet unread dot`);
+    assert.equal(unread.spinner, 0);
+    assert.ok(!unread.icons.includes('AlertCircle') && !unread.icons.includes('X') && !unread.icons.includes('Check'), `${viewportLabel}: unread result is not warning, error or finished check`);
+    assert.ok(unread.label.includes('，有新结果，'), `${viewportLabel}: accessible status label is 有新结果`);
+    assert.ok(unread.dots[0].width >= 6 && unread.dots[0].width <= 8 && unread.dots[0].width === unread.dots[0].height, `${viewportLabel}: unread marker is a small dot`);
+    assert.equal(unread.dots[0].background, 'rgb(22, 163, 74)', 'unread dot uses the quiet accent, not warning or danger color');
+    await shot(page, `r47-r3-statuses-${viewportLabel}.png`);
+    await page.getByRole('button', { name: '显示更多', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[role="button"][aria-label^="打开会话 "]').length === 28);
+    const plainClosed = await inspect('普通休眠会话');
+    assert.ok(plainClosed.icons.includes('Circle') && plainClosed.label.includes('，空闲，') && plainClosed.dots.length === 0, `${viewportLabel}: plain closed remains neutral idle with no unread marker`);
+    const olderUnread = await inspect('已完成待查看 20');
+    assert.equal(olderUnread.dots.length, 1, `${viewportLabel}: all twenty finished-unread rows are accessible behind show more`);
+  };
+
+  const desktop = await openPage({ width: 1280, height: 900 });
+  await seedAndMount(desktop.page, { data });
+  await verifyStatuses(desktop.page, 'desktop');
+  assert.deepEqual(desktop.errors, []);
+  await desktop.page.close();
+
+  const mobile = await openPage({ width: 390, height: 844 });
+  await setFrameWidth(mobile.page, 390);
+  await seedAndMount(mobile.page, { data });
+  await verifyStatuses(mobile.page, 'mobile-390');
+  const frame = await mobile.page.locator('[data-testid="sidebar-view-frame"]').boundingBox();
+  assert.ok(frame && frame.width === 390, '390 frame');
+  assert.deepEqual(mobile.errors, []);
+  await mobile.page.close();
 });
 
 test('R47: 设置页显示后台会话开关默认关闭并持久化，开启后展示后台会话', { timeout: 90000 }, async () => {
