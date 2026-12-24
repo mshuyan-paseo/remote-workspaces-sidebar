@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+### 派单 228-C（228-M 母版精准同步、PEM 私钥整块脱敏与 SDK logger 默认全路径隐藏回归；仅推 `origin dev`，版本号保持已发布 `0.12.6`，不改 main、不打 tag、不跑 release、不装机）
+
+- 经 `node scripts/sync-gates.mjs --apply --repos remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator` 仅同步三仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `13a1fb26…`）、`tests/path-redaction-vectors.json`（487 条，SHA-256 `a494b1f3…`）与共享 `server/local-daemon-connection.ts`（SHA-256 `c779a7e2…`）逐字节对齐 228-M 母版；**当前状态向量计数 487 条**（原 475 条及更早历史条目数字保持原样）。228-M 统一整块遮罩标准 PEM 私钥（含 <32 字短末行、未闭合截断态 fail-closed），`createSanitizedSdkLogger` 默认 `pathMode:"all"` 隐藏全部非主目录绝对路径（导出 `redactAndCapLog` 仍默认 `mode:"home"`）；本仓生产代码除母版同步外零改动，无业务文本误伤。
+- `tests/redaction-regression.test.mjs` 追加两条 228-M 强回归：合成假 PEM 闭合块与未闭合截断态经 `formatUiError`/`redactAndCapLog`（string/Error）精确输出单占位符且零头尾/体/短末行残留并幂等；共享 SDK logger 默认隐藏 home、/etc、/opt、/var、`C:\ProgramData`、`D:\CorpSecrets`、UNC 合成路径，主目录归一 `~`、普通诊断保留。`tests/path-redaction-vectors.test.mjs` 为 3 条原始换行/长公钥向量适配 `formatUiError` 既有单行化+300 字截断：先在共享原文上完整核验母版契约，再精确断言漏斗结果是同一脱敏结果的单行化截断视图；其余通用循环与既有测试期望零变更。旧副本红基线 8/10（新增 2 条全红）→ 同步后定向 10/10 绿；REQ-06 新增验收项 8 与两条绑定；全套门禁经 `suite-lock.mjs` 串行执行通过；证据与门禁日志见 `artifacts/self-check-204/fix-228c/`（不入 Git）。
+
 ### 派单 224-C（224-M 正式母版续同步、默认遮蔽收紧回归；仅推 `origin dev`，版本号保持已发布 `0.12.6`，不改 main、不打 tag、不跑 release、不装机）
 
 - 经 `node scripts/sync-gates.mjs --apply --repos session-workbench,remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator,paseo-island-reporter` 仅同步本批五仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `615c3dcf…`）与 `tests/path-redaction-vectors.json`（475 条，SHA-256 `728c3557…`）逐字节对齐 224-M 正式母版；**当前状态向量计数 475 条**（原 444 条及更早历史条目数字保持原样）。224-M 将邮箱脱敏改为默认遮蔽、仅保留三类整域名例外（80 项未委派资源扩展名；数字密度资源名；预发布标识均为纯数字/字母数字混合/14 个未委派预发布词的完整版本号），并新增 `emailPlaceholder` 回调能力；本仓生产出口仍用默认字符串占位符 `[邮箱已隐藏]`，无生产代码改动。

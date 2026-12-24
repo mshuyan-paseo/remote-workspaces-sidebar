@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { formatUiError, MAX_UI_ERROR_CHARS } from '../shared/ui-error.ts';
-import { redactAndCapLog } from '../server/local-daemon-connection.ts';
+import { createSanitizedSdkLogger, redactAndCapLog } from '../server/local-daemon-connection.ts';
 
 test('D144-N: formatUiError hides spaced/apostrophe paths and prefixed credentials, keeping the reason (idempotent, capped)', () => {
   const raw = "failed to launch C:\\Program Files (x86)\\Secret App\\bin\\run.exe now; custom failure at 'C:\\Users\\O'Brien\\My Docs\\annual report.txt'; PGPASSWORD=syntheticPGPASS123 rejected";
@@ -216,6 +216,84 @@ test('224-M RWS: asset extensions, numeric-density resources, complete versions 
     assert.equal(redactAndCapLog(errorOut, 800, HOME_224M), errorOut, `224-M redactAndCapLog idempotent on ${input}`);
     for (const mask of masks) {
       assert.ok(!display.includes(mask) && !errorOut.includes(mask), `224-M does not emit ${mask} for ${input}`);
+    }
+  }
+});
+
+// 派单 228-M（PEM 私钥整块脱敏）：合成假 PEM（非真实密钥），含不足 32 字末行 LU07IE5PVCA=；
+// 闭合块含头/体/末行/尾整体替换为单个占位符；上游截断的未闭合块 fail-closed 吞并负载末行。
+const HOME_228M = 'C:/Users/synthetic-228m-home';
+const PEM_CLOSED_228M = [
+  'key dump follows:',
+  '-----BEGIN PRIVATE KEY-----',
+  'U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg',
+  'LU07IE5PVCA=',
+  '-----END PRIVATE KEY-----',
+  'after kept',
+].join('\n');
+const PEM_UNCLOSED_228M = [
+  'upload interrupted: -----BEGIN RSA PRIVATE KEY-----',
+  'U3ludGhldGljIFBFTSBmaXh0dXJlIGZvciBkaXNwYXRjaCAyMjgtTTsgTk9UIGEg',
+  'LU07IE5PVCA=',
+].join('\n');
+
+test('228-M RWS: formatUiError and redactAndCapLog mask whole PEM private-key blocks including short final lines and truncated tails', () => {
+  const closedDisplay = '操作失败：key dump follows: [redacted] after kept';
+  const closedLog = 'key dump follows: <REDACTED> after kept';
+  const closedErrorLog = 'Error: key dump follows: <REDACTED> after kept     at synthetic-228m';
+  const unclosedDisplay = '操作失败：upload interrupted: [redacted]';
+  const unclosedLog = 'upload interrupted: <REDACTED>';
+  assert.equal(formatUiError(PEM_CLOSED_228M), closedDisplay);
+  assert.equal(formatUiError(new Error(PEM_CLOSED_228M)), closedDisplay);
+  assert.equal(redactAndCapLog(PEM_CLOSED_228M, 800, HOME_228M), closedLog);
+  const closedError = new Error(PEM_CLOSED_228M);
+  closedError.stack = `Error: ${PEM_CLOSED_228M}\n    at synthetic-228m`;
+  assert.equal(redactAndCapLog(closedError, 800, HOME_228M), closedErrorLog);
+  assert.equal(formatUiError(PEM_UNCLOSED_228M), unclosedDisplay);
+  assert.equal(redactAndCapLog(PEM_UNCLOSED_228M, 800, HOME_228M), unclosedLog);
+  for (const [label, out] of [
+    ['formatUiError(closed)', formatUiError(PEM_CLOSED_228M)],
+    ['redactAndCapLog(closed)', closedLog],
+    ['formatUiError(unclosed)', formatUiError(PEM_UNCLOSED_228M)],
+    ['redactAndCapLog(unclosed)', unclosedLog],
+  ]) {
+    for (const leak of ['-----BEGIN', '-----END', 'PRIVATE KEY', 'U3ludGhldGlj', 'LU07IE5PVCA=']) {
+      assert.ok(!out.includes(leak), `228-M ${label} must not leak ${leak}: ${out}`);
+    }
+  }
+  assert.equal(formatUiError(closedDisplay), closedDisplay, '228-M formatUiError idempotent on closed PEM output');
+  assert.equal(redactAndCapLog(closedLog, 800, HOME_228M), closedLog, '228-M redactAndCapLog idempotent on closed PEM output');
+  assert.equal(formatUiError(unclosedDisplay), unclosedDisplay, '228-M formatUiError idempotent on truncated PEM output');
+  assert.equal(redactAndCapLog(unclosedLog, 800, HOME_228M), unclosedLog, '228-M redactAndCapLog idempotent on truncated PEM output');
+});
+
+// 派单 228-M（SDK 诊断日志默认 pathMode "all"）：共享 SDK logger 的对象值与 msg 原文中
+// 非主目录绝对路径（POSIX /etc /opt /var、C:\ProgramData、自定义盘符 D:\、UNC）统一隐藏，
+// 主目录归一 `~`，普通诊断文本保持可读；入参全部为合成路径。
+const SDK_HOME_228M = 'C:\\Users\\synthetic-228m-home';
+const SDK_PATH_CASES_228M = [
+  ['home', 'C:\\Users\\synthetic-228m-home\\cache\\state.json', '~', ['synthetic-228m-home', 'cache', 'state.json']],
+  ['posix-etc', '/etc/synthetic-service.conf', '[路径已隐藏]', ['/etc/', 'synthetic-service.conf']],
+  ['posix-opt', '/opt/synthetic-agent/config.yml', '[路径已隐藏]', ['/opt/', 'synthetic-agent', 'config.yml']],
+  ['posix-var', '/var/lib/synthetic-cache/index.db', '[路径已隐藏]', ['/var/', 'synthetic-cache', 'index.db']],
+  ['windows-program-data', 'C:\\ProgramData\\SyntheticVendor\\agent.cfg', '[路径已隐藏]', ['ProgramData', 'SyntheticVendor', 'agent.cfg']],
+  ['custom-drive', 'D:\\CorpSecrets\\synthetic-deploy.txt', '[路径已隐藏]', ['CorpSecrets', 'synthetic-deploy.txt']],
+  ['unc', '\\\\fileserver\\synthetic-share\\notes.txt', '[路径已隐藏]', ['fileserver', 'synthetic-share', 'notes.txt']],
+];
+
+test('228-M RWS: shared SDK logger hides non-home absolute paths by default while keeping home as ~ and plain prose', () => {
+  for (const [label, rawPath, expected, forbidden] of SDK_PATH_CASES_228M) {
+    const options = { homeDir: SDK_HOME_228M, now: () => 1_000_000, heartbeatMs: 0 };
+    const objectLines = [];
+    createSanitizedSdkLogger({ ...options, sink: (line) => objectLines.push(line) }).error({ probe: rawPath }, 'diagnostic probe');
+    assert.deepEqual(objectLines, [`[sdk:error] diagnostic probe {"probe":${JSON.stringify(expected)}}`], `228-M ${label}: object value path hidden by default`);
+    const messageLines = [];
+    createSanitizedSdkLogger({ ...options, sink: (line) => messageLines.push(line) }).error({}, `diagnostic probe ${rawPath} tail-marker`);
+    assert.deepEqual(messageLines, [`[sdk:error] diagnostic probe ${expected} {}`], `228-M ${label}: message raw path hidden by default`);
+    for (const line of [...objectLines, ...messageLines]) {
+      for (const marker of forbidden) {
+        assert.ok(!line.toLowerCase().includes(marker.toLowerCase()), `228-M ${label}: must not leak ${marker}: ${line}`);
+      }
     }
   }
 });

@@ -55,6 +55,15 @@ function fsMapped(raw) {
 }
 const normalizePlaceholder = (text) => text.replaceAll('[redacted]', '[REDACTED]');
 const sharedWithOptions = (input, options) => redactPrivateText(input, { ...options, maxLength: CAP, truncationMarker: '…' });
+// 派单 228-M：母版新增 PEM 私钥整块向量，其中 3 条无 options 的保留/CRLF 向量直接锁定共享模块
+// 原始换行输出。RWS 显示漏斗 formatUiError 既有的仓内语义是“先单行化、再空白压缩、严格 300 字
+// 截断”，因此对这三条：先在共享模块原文上逐项核验母版 mustNotContain/mustContain/幂等，
+// 再断言漏斗输出精确等于同一脱敏结果的单行化 + 300 字截断视图（占位符按本仓历史归一比对）。
+const PARSED_RAW_PEM_228M = new Set([
+  'd228m-pem-rsa-private-key-crlf',
+  'd228m-pem-certificate-preserved',
+  'd228m-pem-public-keys-preserved',
+]);
 
 const PATH_START = /(?:[A-Za-z]:[\\/]|\\\\|file:\/\/|(?<![\/:\w])\/[A-Za-z0-9])/;
 function pathOffset(input) {
@@ -90,6 +99,21 @@ for (const v of vectors) {
       assert.ok(!out.includes("sentinel.person@example.invalid"), `${v.id}: RWS funnel never keeps a plain email: ${out}`);
       assert.equal(funnel(out), out, `${v.id}: RWS funnel idempotent`);
       assert.ok(out.length <= CAP, `${v.id}: capped (${out.length})`);
+      return;
+    }
+    if (PARSED_RAW_PEM_228M.has(v.id)) {
+      const raw = redactPrivateText(v.input);
+      for (const f of v.mustNotContain) assert.ok(!raw.includes(f), `${v.id}: shared raw must not contain ${f}: ${raw}`);
+      for (const c of v.mustContain) assert.ok(raw.includes(c), `${v.id}: shared raw must contain ${c}: ${raw}`);
+      assert.equal(redactPrivateText(raw), raw, `${v.id}: shared raw idempotent`);
+      const out = funnel(v.input);
+      for (const f of v.mustNotContain) assert.ok(!out.includes(f), `${v.id}: RWS funnel must not contain ${f}: ${out}`);
+      assert.ok(out.length <= CAP, `${v.id}: RWS funnel capped (${out.length})`);
+      const singleLine = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+      const displayExpected = `操作失败：${normalizePlaceholder(singleLine)}`;
+      const visibleExpected = displayExpected.length > CAP ? `${displayExpected.slice(0, CAP - 1)}…` : displayExpected;
+      assert.equal(normalizePlaceholder(out), visibleExpected, `${v.id}: RWS funnel is the capped single-line view of the shared-redacted text`);
+      assert.equal(funnel(out), out, `${v.id}: RWS funnel idempotent`);
       return;
     }
     const out = funnel(v.input);
