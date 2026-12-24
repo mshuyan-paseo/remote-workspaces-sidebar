@@ -104,3 +104,50 @@ test('218-B RWS: formatUiError and redactAndCapLog keep icon@2x.webp and left-pa
     }
   }
 });
+
+// 派单 220-B 阶段二（220-M 定稿母版）：引号内含 @ 本地部、RFC 域字面量、新增已委派中文 TLD 尾词保留、
+// 真实 .mov TLD 与 @2x 资源乘数区分；RWS 两个真实生产出口 formatUiError 与 redactAndCapLog 精确幂等。
+const HOME_220M = 'C:/Users/synthetic-220m-home';
+const EMAIL_CASES_220M = [
+  ['"alice@example.com"@example.org', '[邮箱已隐藏]'],
+  ['user@[192.168.1.1]', '[邮箱已隐藏]'],
+  ['alice@example.网站优化', '[邮箱已隐藏]优化'],
+  ['alice@example.mov', '[邮箱已隐藏]'],
+];
+
+test('220-M RWS: formatUiError and redactAndCapLog mask quoted-at, domain-literal, new CJK TLD suffix and real .mov TLD exactly and idempotently', () => {
+  for (const [input, logged] of EMAIL_CASES_220M) {
+    const display = `操作失败：${logged}`;
+    const errorOut = `Error: ${logged}     at synthetic-220m`;
+    assert.equal(formatUiError(input), display, `220-M formatUiError(string) exact output for ${input}`);
+    assert.equal(formatUiError(new Error(input)), display, `220-M formatUiError(Error) exact output for ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_220M), logged, `220-M redactAndCapLog(string) exact output for ${input}`);
+    const asError = new Error(input);
+    asError.stack = `Error: ${input}\n    at synthetic-220m`;
+    assert.equal(redactAndCapLog(asError, 800, HOME_220M), errorOut, `220-M redactAndCapLog(Error) exact output for ${input}`);
+    assert.ok(display.length <= MAX_UI_ERROR_CHARS, `220-M formatUiError bounded for ${input}`);
+    assert.equal(formatUiError(display), display, `220-M formatUiError idempotent for ${input}`);
+    assert.equal(formatUiError(new Error(display)), display, `220-M formatUiError(Error) idempotent for ${input}`);
+    assert.equal(redactAndCapLog(logged, 800, HOME_220M), logged, `220-M redactAndCapLog(string) idempotent for ${input}`);
+    assert.equal(redactAndCapLog(errorOut, 800, HOME_220M), errorOut, `220-M redactAndCapLog(Error output) idempotent for ${input}`);
+  }
+  assert.equal(formatUiError('alice@example.网站优化'), '操作失败：[邮箱已隐藏]优化', '220-M new delegated CJK TLD .网站 keeps trailing prose word 优化');
+  assert.ok(formatUiError('alice@example.网站优化').endsWith('优化'), '220-M reason word after .网站 is never swallowed');
+});
+
+test('220-M RWS: clip@2x.mov resource name stays verbatim and idempotent through formatUiError and redactAndCapLog', () => {
+  const asset = 'clip@2x.mov';
+  const display = '操作失败：clip@2x.mov';
+  const errorOut = 'Error: clip@2x.mov     at synthetic-220m';
+  assert.equal(formatUiError(asset), display, '220-M formatUiError(string) keeps clip@2x.mov verbatim');
+  assert.equal(formatUiError(new Error(asset)), display, '220-M formatUiError(Error) keeps clip@2x.mov verbatim');
+  assert.equal(redactAndCapLog(asset, 800, HOME_220M), asset, '220-M redactAndCapLog(string) keeps clip@2x.mov verbatim');
+  const asError = new Error(asset);
+  asError.stack = `Error: ${asset}\n    at synthetic-220m`;
+  assert.equal(redactAndCapLog(asError, 800, HOME_220M), errorOut, '220-M redactAndCapLog(Error) keeps clip@2x.mov verbatim');
+  assert.equal(formatUiError(display), display, '220-M formatUiError idempotent on clip@2x.mov display');
+  assert.equal(formatUiError(new Error(display)), display, '220-M formatUiError(Error) idempotent on clip@2x.mov display');
+  assert.equal(redactAndCapLog(asset, 800, HOME_220M), asset, '220-M redactAndCapLog(string) idempotent on clip@2x.mov');
+  assert.equal(redactAndCapLog(errorOut, 800, HOME_220M), errorOut, '220-M redactAndCapLog idempotent on clip@2x.mov Error output');
+  assert.ok(!display.includes('[邮箱已隐藏]') && !errorOut.includes('[邮箱已隐藏]'), '220-M does not mis-mask clip@2x.mov as an email');
+});

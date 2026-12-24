@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+### 派单 220-B 阶段二（220-M 定稿母版同步与五类边界回归；仅推 `origin dev`，版本号保持已发布 `0.12.6`，不改 main、不打 tag、不跑 release、不装机）
+
+- 经 `node scripts/sync-gates.mjs --apply --repos session-workbench,paseo-island-reporter,remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator` 仅同步本批五仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `f165b1e5…`）与 `tests/path-redaction-vectors.json`（444 条，SHA-256 `a711ddcb…`）逐字节对齐定稿 220-M 母版；**当前状态向量计数 444 条**（215/217/218 历史条目数字保持原样）。
+- `tests/redaction-regression.test.mjs` 追加两条 220-M 强回归，经真实生产出口 `formatUiError` 与 `redactAndCapLog`（string/Error 精确结果含堆栈折叠）精确断言并幂等：引号内含 @ 的 `"alice@example.com"@example.org` 整封遮为 `操作失败：[邮箱已隐藏]`／日志 `[邮箱已隐藏]`（不再泄露 `@example.org`）；域字面量 `user@[192.168.1.1]` 整封遮蔽；新增已委派中文 TLD `alice@example.网站优化` → `[邮箱已隐藏]优化` 保留尾词「优化」；真实 `.mov` 后缀 `alice@example.mov` 遮蔽；资源名 `clip@2x.mov` 原样保留，展示仅加既有中文前缀 `操作失败：`。旧副本红基线 4/6（新增两条全红）→ 同步后定向 6/6 绿。REQ-06 新增验收项 6 与两条测试绑定；全套门禁经 `suite-lock.mjs` 串行执行通过；先红后绿证据与门禁日志见 `artifacts/self-check-204/fix-220b/stage2/`（不入 Git）。
+
+### 派单 220-B（阶段一：219-Z1-03/05 测试清理与文档更正；仅推 `origin dev`，版本号保持已发布 `0.12.6`，不改 main、不打 tag、不跑 release、不装机）
+
+- **219-Z1-05 历史计数更正**：按 `HEAD^` 原文把 `REQUIREMENTS.md` 顶栏「此前更新」内派单 215-A 与需求变更记录的派单 215-A 历史条目向量数由 353 恢复为当时真实的 292；218-B/217-M 历史条目保持 353（派单 220-B 阶段二已同步 220-M 定稿母版，当前状态向量为 444 条）。
+- **219-Z1-03 同类横扫**：`tests/session-rename.test.mjs` 的 `rws-207b-rename-tree-*` 夹具 `t.after` 不再吞掉清理异常，改为无捕获 `rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })`，清理失败即令用例失败；定向 `node --test tests/session-rename.test.mjs` 8/8 绿（含两条真实 Windows 进程树），运行前后 `%TEMP%` 快照差异 0。`tests/browser/ui.test.mjs` 的默认证据目录 `r26-82a-rws-evidence` 为有意保留的真实浏览器证据输出，不改；本仓其余 `mkdtemp` 夹具均在 `finally`/`t.after`/`afterEach` 等待删除。阶段一证据见 `artifacts/self-check-204/fix-220b/`（不入 Git）。
+- **需求档案结构（220-B 补充）**：`REQUIREMENTS.md` 中误置在 `## 需求变更记录` 标题之前的 218-B 变更记录移回标题之后，REQ-06 第 5 条编号验收项移回 `- 验证级别` 之前；只移动整行、不改写任何内容，移动前后每文件物理行排序多重集完全相等；`check-requirements` 与 `check-docs` 复跑 PASS。
+
 ### 派单 218-B：阶段二终轮收敛 B 批——续同步 217-M 共享脱敏母版 + 连字符/IDN/atext/引号本地部/CJK 尾词强回归（仅推 `origin dev`，版本号保持已发布 `0.12.6`，不改 main、不打 tag、不跑 release、不装机）
 
 - 经 `node scripts/sync-gates.mjs --apply --repos remote-workspaces-sidebar` 将 `shared/private-text-redaction.ts`（SHA-256 `dbf9a776…`）与 `tests/path-redaction-vectors.json`（353 条向量）同步为 217-M 根治版；`formatUiError`、`redactAndCapLog` 继续只经共享权威，无本地正则。`tests/redaction-regression.test.mjs` 追加两条 218-B 强回归：`SMTP rejected alice@example.com-please` → `SMTP rejected [邮箱已隐藏]-please`（`formatUiError` 带 `操作失败：` 前缀）、`alice@example.中国`/`alice&bob@example.com`/`"alice ops"@example.com` → `[邮箱已隐藏]`、`联系 alice@例子.公司失败` → `联系 [邮箱已隐藏]失败`（尾词「失败」保留，绝不吞并）并幂等；`icon@2x.webp`、`left-pad@1.3.0-rc` 原样可读。先红后绿证据与全套门禁日志见 `artifacts/self-check-204/fix-218b/`（不入 Git）。

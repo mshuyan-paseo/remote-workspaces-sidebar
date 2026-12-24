@@ -154,7 +154,8 @@ function processAlive(pid) {
 
 function makeRenameTreeFixture(t, { flood = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "rws-207b-rename-tree-"));
-  t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort test temp cleanup */ } });
+  // 220-B (219-Z1-03 sweep): cleanup failure must fail the test; bounded retry absorbs transient Windows locks.
+  t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
   const pidFile = join(dir, "grandchild.pid");
   const markFile = join(dir, "late-side-effect.marker");
   const scriptPath = join(dir, flood ? "grandchild-flood.mjs" : "grandchild.mjs");
