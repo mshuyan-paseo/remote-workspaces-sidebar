@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+### 派单 258-B（R76 终审共享脱敏母版同步；仅推 `origin/dev`，版本号保持已发布 `0.12.6`）
+
+- 仅对 `remote-workspaces-sidebar` 执行 `node scripts/sync-gates.mjs --apply --repos` 同步终审母版 `shared/private-text-redaction.ts`（SHA-256 `8d87cd8229261e8ac6f418ca1302c677956d0cc1e108b0af4896ad2806face6a`，140098 字节），向量夹具 `tests/path-redaction-vectors.json` 保持 560 条、SHA-256 `dcb110af…` 不变；终审母版修复 PIR JSON 转义 Windows 路径与 CCE `PGPASSWORD=` 截断两处回归。本仓仅共享模块变更（`+1429/-138`），生产代码与测试零改动，`typecheck`、`build:check`、定向脱敏/向量测试与三项静态门禁均通过。
+
+### R73 浏览器测试悬停竞争加固（仅测试稳定性；版本号保持已发布 `0.12.6`）
+
+- **`tests/browser/ui.test.mjs`**：R73 微折叠行切换会插入/移除空闲会话行，使被点击的开关滑出指针下方；Chromium 的合成 `pointerleave`/`mouseleave` 要等后续渲染帧才发出，React 已提交展开布局时，快速或无头帧调度可能把在途悬停色误采样为静止色。新增 `parkPointerForIdleToggleRest`：每次真实点击展开/收起后先把指针移开至 `(1,1)` 并等待两帧（`settleFrames`）再读取静止颜色，覆盖各视口/主题组合的展开与收起断言；仅测试时序加固，生产代码与视觉口径零改动。
+
 ### 派单 228-C（228-M 母版精准同步、PEM 私钥整块脱敏与 SDK logger 默认全路径隐藏回归；仅推 `origin dev`，版本号保持已发布 `0.12.6`，不改 main、不打 tag、不跑 release、不装机）
 
 - 经 `node scripts/sync-gates.mjs --apply --repos remote-workspaces-sidebar,cross-host-orchestrator,dsh-orchestrator` 仅同步三仓；本仓 `shared/private-text-redaction.ts`（SHA-256 `13a1fb26…`）、`tests/path-redaction-vectors.json`（487 条，SHA-256 `a494b1f3…`）与共享 `server/local-daemon-connection.ts`（SHA-256 `c779a7e2…`）逐字节对齐 228-M 母版；**当前状态向量计数 487 条**（原 475 条及更早历史条目数字保持原样）。228-M 统一整块遮罩标准 PEM 私钥（含 <32 字短末行、未闭合截断态 fail-closed），`createSanitizedSdkLogger` 默认 `pathMode:"all"` 隐藏全部非主目录绝对路径（导出 `redactAndCapLog` 仍默认 `mode:"home"`）；本仓生产代码除母版同步外零改动，无业务文本误伤。
