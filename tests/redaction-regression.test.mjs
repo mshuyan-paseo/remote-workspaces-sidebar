@@ -48,11 +48,11 @@ test('D144-N: redactAndCapLog hides home paths, emails and prefixed credentials 
 // 与 CJK TLD 尾词吞并；RWS 两个生产出口 formatUiError 与 redactAndCapLog 精确锁定边界。
 const HOME_218B = 'C:/Users/synthetic-218b-home';
 const EMAIL_CASES_218B = [
-  ['SMTP rejected alice@example.com-please', '操作失败：SMTP rejected [邮箱已隐藏]-please', 'SMTP rejected [邮箱已隐藏]-please', ['alice', 'example.com', 'example']],
+  ['SMTP rejected alice@example.com-please', '操作失败：SMTP rejected [邮箱已隐藏]', 'SMTP rejected [邮箱已隐藏]', ['alice', 'example.com', 'example', '-please']],
   ['alice@example.中国', '操作失败：[邮箱已隐藏]', '[邮箱已隐藏]', ['alice', 'example', '中国']],
   ['alice&bob@example.com', '操作失败：[邮箱已隐藏]', '[邮箱已隐藏]', ['alice', 'bob', 'example.com', 'example', '&bob']],
   ['"alice ops"@example.com', '操作失败：[邮箱已隐藏]', '[邮箱已隐藏]', ['alice', 'ops', 'example.com', 'example']],
-  ['联系 alice@例子.公司失败', '联系 [邮箱已隐藏]失败', '联系 [邮箱已隐藏]失败', ['alice', '例子', '公司']],
+  ['联系 alice@例子.公司失败', '联系 [邮箱已隐藏]', '联系 [邮箱已隐藏]', ['alice', '例子', '公司', '失败']],
 ];
 
 test('218-B RWS: formatUiError and redactAndCapLog mask hyphen-suffix, IDN, ampersand and quoted-local emails exactly', () => {
@@ -75,33 +75,67 @@ test('218-B RWS: formatUiError and redactAndCapLog mask hyphen-suffix, IDN, ampe
       assert.ok(!errOut.toLowerCase().includes(token.toLowerCase()), `redactAndCapLog(Error) does not leak ${token} for ${input}: ${errOut}`);
     }
   }
+  // 229-1 U1 (category C4): CJK prose glued to the right without a closed-set delimiter is
+  // part of the masked span. The leading Chinese reason is preserved; the old tail 失败 is not.
   const cjkTail = formatUiError('联系 alice@例子.公司失败');
-  assert.equal(cjkTail, '联系 [邮箱已隐藏]失败', 'CJK TLD boundary keeps the trailing prose word 失败');
-  assert.ok(cjkTail.endsWith('失败'), 'the failure reason after the address is never swallowed');
-  assert.equal(redactAndCapLog('联系 alice@例子.公司失败', 800, HOME_218B).endsWith('失败'), true);
+  assert.equal(cjkTail, '联系 [邮箱已隐藏]', 'glued CJK suffix is swallowed with the address span');
+  assert.ok(cjkTail.startsWith('联系 '), 'the leading Chinese reason before the address is preserved');
+  assert.ok(!cjkTail.includes('失败'), 'the old glued tail cannot survive');
+  assert.equal(redactAndCapLog('联系 alice@例子.公司失败', 800, HOME_218B), '联系 [邮箱已隐藏]');
 });
 
-test('218-B RWS: formatUiError and redactAndCapLog keep icon@2x.webp and left-pad@1.3.0-rc readable', () => {
+test('218-B RWS (229-1 U2): resource multipliers are masked while exact P2 package left-pad@1.3.0-rc stays readable', () => {
   const masks = ['[邮箱已隐藏]', '<REDACTED_EMAIL>', '[REDACTED]', '[redacted]'];
+  for (const [input, logged, display] of [
+    ['icon@2x.webp', '[邮箱已隐藏]', '操作失败：[邮箱已隐藏]'],
+    ['Cannot decode icon@2x.webp', 'Cannot decode [邮箱已隐藏]', '操作失败：Cannot decode [邮箱已隐藏]'],
+    ['left-pad@1.3.0-rc', 'left-pad@1.3.0-rc', '操作失败：left-pad@1.3.0-rc'],
+    ['Cannot resolve package left-pad@1.3.0-rc from registry', 'Cannot resolve package left-pad@1.3.0-rc from registry', '操作失败：Cannot resolve package left-pad@1.3.0-rc from registry'],
+  ]) {
+    const shown = formatUiError(input);
+    assert.equal(shown, display, `formatUiError exact output for ${input}`);
+    assert.equal(formatUiError(shown), shown, `formatUiError idempotent for ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_218B), logged, `redactAndCapLog(string) exact output for ${input}`);
+    const asError = new Error(input);
+    asError.stack = `Error: ${input}\n    at synthetic-218b`;
+    assert.ok(redactAndCapLog(asError, 800, HOME_218B).includes(logged), `redactAndCapLog(Error) carries ${logged}`);
+    if (logged.includes('[邮箱已隐藏]')) {
+      assert.ok(shown.includes('[邮箱已隐藏]'), `formatUiError masks asset-shaped ${input}: ${shown}`);
+      assert.ok(!shown.includes(input) && !logged.includes(input), `U2 asset ${input} cannot stay verbatim`);
+      for (const token of input.split(/[ ]/).filter((part) => part.includes('@'))) {
+        assert.ok(!shown.includes(token) && !logged.includes(token), `asset token ${token} leaked`);
+      }
+    } else {
+      assert.ok(!shown.includes('[邮箱已隐藏]') && !logged.includes('[邮箱已隐藏]'), `exact P2 coordinate ${input} stays readable`);
+      for (const mask of masks) {
+        assert.ok(!shown.includes(mask), `formatUiError does not emit ${mask} for ${input}: ${shown}`);
+      }
+    }
+  }
   for (const input of [
     'icon@2x.webp',
     'Cannot decode icon@2x.webp',
     'left-pad@1.3.0-rc',
     'Cannot resolve package left-pad@1.3.0-rc from registry',
   ]) {
-    const shown = formatUiError(input);
-    assert.equal(shown, `操作失败：${input}`, `formatUiError keeps ${input}`);
-    for (const mask of masks) {
-      assert.ok(!shown.includes(mask), `formatUiError does not emit ${mask} for ${input}: ${shown}`);
+    // Legacy boundary pin retained (updated by U2): asset-shaped multipliers never keep their
+    // local part; exact package coordinates never emit any mask.
+    const asset = input.includes('@2x.');
+    if (asset) {
+      assert.ok(formatUiError(input).includes('[邮箱已隐藏]'));
+      assert.ok(!formatUiError(input).includes(input));
+      assert.ok(!redactAndCapLog(input, 800, HOME_218B).includes(input));
+      continue;
     }
-    assert.equal(redactAndCapLog(input, 800, HOME_218B), input, `redactAndCapLog(string) keeps ${input}`);
+    const keptDisplay = formatUiError(input);
+    assert.equal(keptDisplay, `操作失败：${input}`, `formatUiError keeps exact P2 coordinate ${input}`);
+    for (const mask of masks) assert.ok(!keptDisplay.includes(mask), `no mask for ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_218B), input, `redactAndCapLog keeps ${input}`);
     const asError = new Error(input);
     asError.stack = `Error: ${input}\n    at synthetic-218b`;
     const errOut = redactAndCapLog(asError, 800, HOME_218B);
     assert.ok(errOut.includes(input), `redactAndCapLog(Error) keeps ${input}: ${errOut}`);
-    for (const mask of masks) {
-      assert.ok(!errOut.includes(mask), `redactAndCapLog(Error) does not emit ${mask} for ${input}: ${errOut}`);
-    }
+    for (const mask of masks) assert.ok(!errOut.includes(mask), `redactAndCapLog(Error) no mask ${mask} for ${input}`);
   }
 });
 
@@ -111,7 +145,7 @@ const HOME_220M = 'C:/Users/synthetic-220m-home';
 const EMAIL_CASES_220M = [
   ['"alice@example.com"@example.org', '[邮箱已隐藏]'],
   ['user@[192.168.1.1]', '[邮箱已隐藏]'],
-  ['alice@example.网站优化', '[邮箱已隐藏]优化'],
+  ['alice@example.网站优化', '[邮箱已隐藏]'],
   ['alice@example.mov', '[邮箱已隐藏]'],
 ];
 
@@ -131,25 +165,28 @@ test('220-M RWS: formatUiError and redactAndCapLog mask quoted-at, domain-litera
     assert.equal(redactAndCapLog(logged, 800, HOME_220M), logged, `220-M redactAndCapLog(string) idempotent for ${input}`);
     assert.equal(redactAndCapLog(errorOut, 800, HOME_220M), errorOut, `220-M redactAndCapLog(Error output) idempotent for ${input}`);
   }
-  assert.equal(formatUiError('alice@example.网站优化'), '操作失败：[邮箱已隐藏]优化', '220-M new delegated CJK TLD .网站 keeps trailing prose word 优化');
-  assert.ok(formatUiError('alice@example.网站优化').endsWith('优化'), '220-M reason word after .网站 is never swallowed');
+  // 229-1 U1 (category C4): .网站 is no longer a whitelisted TLD tail; the following glued CJK
+  // prose word 优化 is swallowed with the span. Leading reason/text stays readable.
+  assert.equal(formatUiError('alice@example.网站优化'), '操作失败：[邮箱已隐藏]');
+  assert.ok(!formatUiError('alice@example.网站优化').includes('优化'), 'glued tail after .网站 is masked');
 });
 
-test('220-M RWS: clip@2x.mov resource name stays verbatim and idempotent through formatUiError and redactAndCapLog', () => {
+test('220-M RWS (229-1 U2): clip@2x.mov resource multiplier is masked and idempotent through formatUiError and redactAndCapLog', () => {
   const asset = 'clip@2x.mov';
-  const display = '操作失败：clip@2x.mov';
-  const errorOut = 'Error: clip@2x.mov     at synthetic-220m';
-  assert.equal(formatUiError(asset), display, '220-M formatUiError(string) keeps clip@2x.mov verbatim');
-  assert.equal(formatUiError(new Error(asset)), display, '220-M formatUiError(Error) keeps clip@2x.mov verbatim');
-  assert.equal(redactAndCapLog(asset, 800, HOME_220M), asset, '220-M redactAndCapLog(string) keeps clip@2x.mov verbatim');
+  const display = '操作失败：[邮箱已隐藏]';
+  const errorOut = 'Error: [邮箱已隐藏]     at synthetic-220m';
+  assert.equal(formatUiError(asset), display, '229-1 U2 masks clip@2x.mov through formatUiError(string)');
+  assert.equal(formatUiError(new Error(asset)), display, '229-1 U2 masks clip@2x.mov through formatUiError(Error)');
+  assert.equal(redactAndCapLog(asset, 800, HOME_220M), '[邮箱已隐藏]', '229-1 U2 masks clip@2x.mov through redactAndCapLog(string)');
   const asError = new Error(asset);
   asError.stack = `Error: ${asset}\n    at synthetic-220m`;
-  assert.equal(redactAndCapLog(asError, 800, HOME_220M), errorOut, '220-M redactAndCapLog(Error) keeps clip@2x.mov verbatim');
-  assert.equal(formatUiError(display), display, '220-M formatUiError idempotent on clip@2x.mov display');
-  assert.equal(formatUiError(new Error(display)), display, '220-M formatUiError(Error) idempotent on clip@2x.mov display');
-  assert.equal(redactAndCapLog(asset, 800, HOME_220M), asset, '220-M redactAndCapLog(string) idempotent on clip@2x.mov');
-  assert.equal(redactAndCapLog(errorOut, 800, HOME_220M), errorOut, '220-M redactAndCapLog idempotent on clip@2x.mov Error output');
-  assert.ok(!display.includes('[邮箱已隐藏]') && !errorOut.includes('[邮箱已隐藏]'), '220-M does not mis-mask clip@2x.mov as an email');
+  assert.equal(redactAndCapLog(asError, 800, HOME_220M), errorOut, '229-1 U2 masks clip@2x.mov through redactAndCapLog(Error)');
+  assert.equal(formatUiError(display), display, 'formatUiError idempotent on masked clip display');
+  assert.equal(formatUiError(new Error(display)), display, 'formatUiError(Error) idempotent on masked clip display');
+  assert.equal(redactAndCapLog('[邮箱已隐藏]', 800, HOME_220M), '[邮箱已隐藏]', 'redactAndCapLog idempotent on masked clip');
+  assert.equal(redactAndCapLog(errorOut, 800, HOME_220M), errorOut, 'redactAndCapLog idempotent on masked clip Error output');
+  assert.ok(display.includes('[邮箱已隐藏]') && errorOut.includes('[邮箱已隐藏]'), 'U2 masks clip@2x.mov as non-P2 asset');
+  for (const leak of ['clip', '@2x', 'mov']) assert.ok(!display.includes(leak) && !errorOut.includes(leak), `clip asset fragment leaked: ${leak}`);
 });
 
 // 派单 224-M（共享母版邮箱脱敏默认遮蔽 + 三类整域名例外）：混写变音符 IDN、版本前缀真实 TLD、
@@ -157,17 +194,17 @@ test('220-M RWS: clip@2x.mov resource name stays verbatim and idempotent through
 const HOME_224M = 'C:/Users/synthetic-224m-home';
 const EMAIL_CASES_224M = [
   ['alice@example.vermögensberater', '[邮箱已隐藏]'],
-  ['alice@example.vermögensberatung.', '[邮箱已隐藏].'],
+  ['alice@example.vermögensberatung.', '[邮箱已隐藏]'],
   ['alice@v1.2.3-rc.example.com', '[邮箱已隐藏]'],
-  ['SMTP rejected alice@v2.0.0-beta.example.com.', 'SMTP rejected [邮箱已隐藏].'],
+  ['SMTP rejected alice@v2.0.0-beta.example.com.', 'SMTP rejected [邮箱已隐藏]'],
   ['pkg@1.2.3-rc.dev', '[邮箱已隐藏]'],
   ['pkg@1.2.3-rc.next', '[邮箱已隐藏]'],
   ['alice@v1.2.3-rc.example.zip', '[邮箱已隐藏]'],
   ['alice@example.com1', '[邮箱已隐藏]'],
-  ['SMTP rejected alice@example.com1.', 'SMTP rejected [邮箱已隐藏].'],
+  ['SMTP rejected alice@example.com1.', 'SMTP rejected [邮箱已隐藏]'],
   ['contact alice@example.co1m now', 'contact [邮箱已隐藏] now'],
-  ['contact alice@example.com2024年', 'contact [邮箱已隐藏]年'],
-  ['alice@example.com1-please', '[邮箱已隐藏]-please'],
+  ['contact alice@example.com2024年', 'contact [邮箱已隐藏]'],
+  ['alice@example.com1-please', '[邮箱已隐藏]'],
 ];
 
 test('224-M RWS: default-masked mixed IDN, version-prefixed real TLD and digit-suffix labels are masked whole and idempotently', () => {
@@ -188,7 +225,7 @@ test('224-M RWS: default-masked mixed IDN, version-prefixed real TLD and digit-s
   }
 });
 
-test('224-M RWS: asset extensions, numeric-density resources, complete versions and non-address tokens stay verbatim', () => {
+test('224-M RWS (229-1 U2): asset/non-P2 forms are masked; exact P2 versions stay verbatim', () => {
   const masks = ['[邮箱已隐藏]', '<REDACTED_EMAIL>', '[REDACTED]', '[redacted]'];
   for (const input of [
     'report@example.docx',
@@ -196,13 +233,27 @@ test('224-M RWS: asset extensions, numeric-density resources, complete versions 
     'clip@2x.mov',
     'data@2x.map',
     'icon@example.woff2',
+    'actions/checkout@v4.1.1',
+    'alice@example.c',
+    'alice@example.com1.2',
+  ]) {
+    const display = '操作失败：[邮箱已隐藏]';
+    const errorOut = 'Error: [邮箱已隐藏]     at synthetic-224m';
+    assert.equal(formatUiError(input), display, `224-M U2 formatUiError masks ${input}`);
+    assert.equal(formatUiError(new Error(input)), display, `224-M U2 formatUiError(Error) masks ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_224M), '[邮箱已隐藏]', `224-M U2 log masks ${input}`);
+    const asError = new Error(input);
+    asError.stack = `Error: ${input}\n    at synthetic-224m`;
+    assert.equal(redactAndCapLog(asError, 800, HOME_224M), errorOut, `224-M U2 log(Error) masks ${input}`);
+    assert.ok(!formatUiError(input).includes(input) && !formatUiError(input).includes(input.split('@')[0]), `224-M U2 no prefix leak for ${input}`);
+    assert.equal(formatUiError(display), display, `224-M U2 formatUiError idempotent on ${input}`);
+    assert.equal(redactAndCapLog(errorOut, 800, HOME_224M), errorOut, `224-M U2 log idempotent on ${input}`);
+  }
+  for (const input of [
     'pkg@2.0.0-beta.1',
     'pkg@1.3.0-rc',
     'pkg@1.2.3',
-    'actions/checkout@v4.1.1',
     'left-pad@1.3.0-rc',
-    'alice@example.c',
-    'alice@example.com1.2',
   ]) {
     const display = `操作失败：${input}`;
     const errorOut = `Error: ${input}     at synthetic-224m`;

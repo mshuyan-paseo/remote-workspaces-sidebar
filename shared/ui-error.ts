@@ -96,7 +96,11 @@ export function formatUiError(error: unknown, maxChars: number = MAX_UI_ERROR_CH
       .replace(/\s{2,}/g, ' ')
       .trim();
     if (!cleaned) cleaned = '操作失败，请稍后重试。';
-    else if (!localized) cleaned = `操作失败：${cleaned}`;
+    // 229-1: a leading Chinese word glued to an address can be swallowed with the span, so
+    // the first pass may now start with a placeholder. Add the generic Chinese explanation
+    // unless the raw text AND the cleaned result both stay Chinese; the prefixed result is a
+    // fixed point on the next funnel pass.
+    else if (!localized || !/^[\u4e00-\u9fff]/.test(cleaned)) cleaned = `操作失败：${cleaned}`;
     text = cleaned;
   }
   // Final pass applies the shared strict cap (marker counted INSIDE maxChars);

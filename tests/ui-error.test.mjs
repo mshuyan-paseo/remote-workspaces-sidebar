@@ -159,15 +159,19 @@ test('EMAIL-01 (215-A): formatUiError masks sentence-final/dash/ellipsis/Markdow
   const longLocal = `${'a'.repeat(36)}@example.com`;
   const longLabel = `alice@${'d'.repeat(40)}.example.com`;
   const cases = [
-    ['SMTP rejected alice@example.com.', '操作失败：SMTP rejected [邮箱已隐藏].'],
-    ['SMTP rejected alice@example.com-', '操作失败：SMTP rejected [邮箱已隐藏]-'],
-    ['SMTP rejected alice@example.com...', '操作失败：SMTP rejected [邮箱已隐藏]...'],
-    ['**alice@example.com.**', '操作失败：**[邮箱已隐藏].**'],
-    ['`alice@example.com.`', '操作失败：`[邮箱已隐藏].`'],
-    ['联系 alice@example.com.谢谢', '联系 [邮箱已隐藏].谢谢'],
-    ['"alice@example.com."', '操作失败："[邮箱已隐藏]."'],
-    ['first alice@example.com. second bob@example.org- done', '操作失败：first [邮箱已隐藏]. second [邮箱已隐藏]- done'],
-    ['numeric domain user@163.com.', '操作失败：numeric domain [邮箱已隐藏].'],
+    // 229-1 U1 closed delimiter update: ASCII "." "-" "*" are not stops and are swallowed with
+    // the address span; backtick is a RIGHT stop only (left backtick stays inside the span).
+    // Glued CJK prose after "." has no closed-set delimiter and is swallowed too. Delimiters
+    // such as double quote/space still stay outside. Privacy fragments below remain forbidden.
+    ['SMTP rejected alice@example.com.', '操作失败：SMTP rejected [邮箱已隐藏]'],
+    ['SMTP rejected alice@example.com-', '操作失败：SMTP rejected [邮箱已隐藏]'],
+    ['SMTP rejected alice@example.com...', '操作失败：SMTP rejected [邮箱已隐藏]'],
+    ['**alice@example.com.**', '操作失败：[邮箱已隐藏]'],
+    ['`alice@example.com.`', '操作失败：[邮箱已隐藏]`'],
+    ['联系 alice@example.com.谢谢', '联系 [邮箱已隐藏]'],
+    ['"alice@example.com."', '操作失败："[邮箱已隐藏]"'],
+    ['first alice@example.com. second bob@example.org- done', '操作失败：first [邮箱已隐藏] second [邮箱已隐藏] done'],
+    ['numeric domain user@163.com.', '操作失败：numeric domain [邮箱已隐藏]'],
   ];
   for (const [raw, expected] of cases) {
     const out = formatUiError(raw);
@@ -206,14 +210,24 @@ test('EMAIL-01 (215-A): formatUiError redaction precedes the 300-char cap so eve
     if (out.includes('[邮箱已隐藏]')) sawMaskedFullPlaceholder += 1;
   }
   assert.ok(sawMaskedFullPlaceholder > 200, `ordinary lengths are fully masked with the placeholder (${sawMaskedFullPlaceholder} cases)`);
-  // The unprotected trailing period must stay outside the masked span when it is within the cap.
-  assert.equal(formatUiError('SMTP rejected alice@example.com.'), '操作失败：SMTP rejected [邮箱已隐藏].');
+  // 229-1 U1: "." is not a delimiter, so the sentence period is inside the masked span.
+  assert.equal(formatUiError('SMTP rejected alice@example.com.'), '操作失败：SMTP rejected [邮箱已隐藏]');
 });
 
-test('EMAIL-01 (215-A): ordinary asset multipliers and semver package coordinates are not falsely masked as email', () => {
-  const readable = [
+test('EMAIL-01 (215-A) updated by 229-1 U2: asset multipliers are masked; exact P2 semver package coordinates stay readable', () => {
+  const nowMasked = [
     'Cannot decode icon@2x.webp or sprite@3x.png',
     'Cannot decode assets/icon@2x.png',
+  ];
+  for (const raw of nowMasked) {
+    const out = formatUiError(raw);
+    assert.ok(out.includes('[邮箱已隐藏]'), `229-1 U2 masks non-P2 asset shape: ${raw} -> ${out}`);
+    for (const rawToken of raw.split(' ').filter((part) => part.includes('@'))) {
+      assert.ok(!out.includes(rawToken), `asset token ${rawToken} must not stay verbatim: ${out}`);
+    }
+    assert.equal(formatUiError(out), out, `idempotent masked asset: ${raw}`);
+  }
+  const readable = [
     'Cannot resolve package left-pad@1.3.0-rc from registry',
     'mypkg@1.2.3-rc.1',
   ];

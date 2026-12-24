@@ -64,6 +64,14 @@ const PARSED_RAW_PEM_228M = new Set([
   'd228m-pem-certificate-preserved',
   'd228m-pem-public-keys-preserved',
 ]);
+// 229-1 U1 added two physical-newline vectors. The shared master preserves line structure;
+// RWS formatUiError is a documented single-line display funnel (it folds CR/LF/TAB before
+// redaction), so verify the exact master output/privacy on raw text, then verify the real
+// single-line funnel still leaks nothing, stays capped and is idempotent.
+const MASTER_RAW_MULTILINE_229 = new Set([
+  'd229-u1-quote-unpaired-middle-line',
+  'd229-u1-domain-literal-unclosed-to-line-end',
+]);
 
 const PATH_START = /(?:[A-Za-z]:[\\/]|\\\\|file:\/\/|(?<![\/:\w])\/[A-Za-z0-9])/;
 function pathOffset(input) {
@@ -99,6 +107,17 @@ for (const v of vectors) {
       assert.ok(!out.includes("sentinel.person@example.invalid"), `${v.id}: RWS funnel never keeps a plain email: ${out}`);
       assert.equal(funnel(out), out, `${v.id}: RWS funnel idempotent`);
       assert.ok(out.length <= CAP, `${v.id}: capped (${out.length})`);
+      return;
+    }
+    if (MASTER_RAW_MULTILINE_229.has(v.id)) {
+      const raw = redactPrivateText(v.input);
+      for (const f of v.mustNotContain) assert.ok(!raw.includes(f), `${v.id}: master must not contain ${f}: ${raw}`);
+      for (const c of v.mustContain) assert.ok(raw.includes(c), `${v.id}: master must contain ${c}: ${raw}`);
+      assert.equal(redactPrivateText(raw), raw, `${v.id}: master idempotent`);
+      const out = funnel(v.input);
+      for (const f of v.mustNotContain) assert.ok(!out.includes(f), `${v.id}: funnel must not contain ${f}: ${out}`);
+      assert.equal(funnel(out), out, `${v.id}: single-line funnel idempotent`);
+      assert.ok(out.length <= CAP, `${v.id}: funnel capped (${out.length})`);
       return;
     }
     if (PARSED_RAW_PEM_228M.has(v.id)) {
