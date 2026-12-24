@@ -151,3 +151,71 @@ test('220-M RWS: clip@2x.mov resource name stays verbatim and idempotent through
   assert.equal(redactAndCapLog(errorOut, 800, HOME_220M), errorOut, '220-M redactAndCapLog idempotent on clip@2x.mov Error output');
   assert.ok(!display.includes('[邮箱已隐藏]') && !errorOut.includes('[邮箱已隐藏]'), '220-M does not mis-mask clip@2x.mov as an email');
 });
+
+// 派单 224-M（共享母版邮箱脱敏默认遮蔽 + 三类整域名例外）：混写变音符 IDN、版本前缀真实 TLD、
+// 预发布词表外的真实 TLD、com1 类数字尾标签一律整封遮蔽；完整版本、资源扩展名、数字密度资源名与非邮箱令牌保持原样。
+const HOME_224M = 'C:/Users/synthetic-224m-home';
+const EMAIL_CASES_224M = [
+  ['alice@example.vermögensberater', '[邮箱已隐藏]'],
+  ['alice@example.vermögensberatung.', '[邮箱已隐藏].'],
+  ['alice@v1.2.3-rc.example.com', '[邮箱已隐藏]'],
+  ['SMTP rejected alice@v2.0.0-beta.example.com.', 'SMTP rejected [邮箱已隐藏].'],
+  ['pkg@1.2.3-rc.dev', '[邮箱已隐藏]'],
+  ['pkg@1.2.3-rc.next', '[邮箱已隐藏]'],
+  ['alice@v1.2.3-rc.example.zip', '[邮箱已隐藏]'],
+  ['alice@example.com1', '[邮箱已隐藏]'],
+  ['SMTP rejected alice@example.com1.', 'SMTP rejected [邮箱已隐藏].'],
+  ['contact alice@example.co1m now', 'contact [邮箱已隐藏] now'],
+  ['contact alice@example.com2024年', 'contact [邮箱已隐藏]年'],
+  ['alice@example.com1-please', '[邮箱已隐藏]-please'],
+];
+
+test('224-M RWS: default-masked mixed IDN, version-prefixed real TLD and digit-suffix labels are masked whole and idempotently', () => {
+  for (const [input, logged] of EMAIL_CASES_224M) {
+    const display = `操作失败：${logged}`;
+    const errorOut = `Error: ${logged}     at synthetic-224m`;
+    assert.equal(formatUiError(input), display, `224-M formatUiError(string) exact output for ${input}`);
+    assert.equal(formatUiError(new Error(input)), display, `224-M formatUiError(Error) exact output for ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_224M), logged, `224-M redactAndCapLog(string) exact output for ${input}`);
+    const asError = new Error(input);
+    asError.stack = `Error: ${input}\n    at synthetic-224m`;
+    assert.equal(redactAndCapLog(asError, 800, HOME_224M), errorOut, `224-M redactAndCapLog(Error) exact output for ${input}`);
+    assert.ok(!logged.includes(input), `224-M no raw address survives for ${input}: ${logged}`);
+    assert.equal(formatUiError(display), display, `224-M formatUiError idempotent for ${input}`);
+    assert.equal(formatUiError(new Error(display)), display, `224-M formatUiError(Error) idempotent for ${input}`);
+    assert.equal(redactAndCapLog(logged, 800, HOME_224M), logged, `224-M redactAndCapLog(string) idempotent for ${input}`);
+    assert.equal(redactAndCapLog(errorOut, 800, HOME_224M), errorOut, `224-M redactAndCapLog(Error output) idempotent for ${input}`);
+  }
+});
+
+test('224-M RWS: asset extensions, numeric-density resources, complete versions and non-address tokens stay verbatim', () => {
+  const masks = ['[邮箱已隐藏]', '<REDACTED_EMAIL>', '[REDACTED]', '[redacted]'];
+  for (const input of [
+    'report@example.docx',
+    'photo@1.5x.png',
+    'clip@2x.mov',
+    'data@2x.map',
+    'icon@example.woff2',
+    'pkg@2.0.0-beta.1',
+    'pkg@1.3.0-rc',
+    'pkg@1.2.3',
+    'actions/checkout@v4.1.1',
+    'left-pad@1.3.0-rc',
+    'alice@example.c',
+    'alice@example.com1.2',
+  ]) {
+    const display = `操作失败：${input}`;
+    const errorOut = `Error: ${input}     at synthetic-224m`;
+    assert.equal(formatUiError(input), display, `224-M formatUiError keeps ${input}`);
+    assert.equal(formatUiError(new Error(input)), display, `224-M formatUiError(Error) keeps ${input}`);
+    assert.equal(redactAndCapLog(input, 800, HOME_224M), input, `224-M redactAndCapLog(string) keeps ${input}`);
+    const asError = new Error(input);
+    asError.stack = `Error: ${input}\n    at synthetic-224m`;
+    assert.equal(redactAndCapLog(asError, 800, HOME_224M), errorOut, `224-M redactAndCapLog(Error) keeps ${input}`);
+    assert.equal(formatUiError(display), display, `224-M formatUiError idempotent on ${input}`);
+    assert.equal(redactAndCapLog(errorOut, 800, HOME_224M), errorOut, `224-M redactAndCapLog idempotent on ${input}`);
+    for (const mask of masks) {
+      assert.ok(!display.includes(mask) && !errorOut.includes(mask), `224-M does not emit ${mask} for ${input}`);
+    }
+  }
+});
