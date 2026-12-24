@@ -4703,6 +4703,19 @@ test('R70 palette: 语义色保留——官方状态图标与计数分子（运�
 // ---------------------------------------------------------------------------
 const R73_ICON_SLOT = 'workspace-show-idle-glyph';
 
+/**
+ * R73: toggling the micro-fold row inserts/removes idle session rows above it,
+ * sliding the toggle out from under the clicked pointer. Chromium emits the
+ * synthetic pointerleave/mouseleave only on a later rendering frame, after
+ * React has already committed the expanded layout in its hover/press paint.
+ * Park the pointer away and wait two frames before reading resting colours so
+ * a fast/headless frame schedule can never sample the in-flight hover state.
+ */
+const parkPointerForIdleToggleRest = async (page) => {
+  await page.mouse.move(1, 1);
+  await settleFrames(page);
+};
+
 const readR73Toggle = (page, ariaLabel, visibleText) => page.evaluate(({ ariaLabel, visibleText, slotTestId }) => {
   const buttons = [...document.querySelectorAll('[role="button"]')];
   const toggle = buttons.find((node) => node.getAttribute('aria-label') === ariaLabel);
@@ -4873,6 +4886,7 @@ test('R73 compact idle row: ▸ N 个空闲 / ▾ 收起空闲 tight row aligns 
 
     // Real click expands idle rows: ▾ + 收起空闲, same slot/text geometry.
     await collapsedToggle.click();
+    await parkPointerForIdleToggleRest(page);
     await sessionRow(page, '空闲三').waitFor({ state: 'visible' });
     const expandedToggle = page.getByRole('button', { name: '收起 3 个空闲会话', exact: true });
     await expandedToggle.waitFor({ state: 'visible' });
@@ -4903,6 +4917,7 @@ test('R73 compact idle row: ▸ N 个空闲 / ▾ 收起空闲 tight row aligns 
 
     // Real click collapses idle again: back to ▸ + N 个空闲.
     await expandedToggle.click();
+    await parkPointerForIdleToggleRest(page);
     await sessionRow(page, '空闲三').waitFor({ state: 'detached' });
     await page.getByRole('button', { name: '展开 3 个空闲会话', exact: true }).waitFor({ state: 'visible' });
     const back = await readR73Toggle(page, '展开 3 个空闲会话', '3 个空闲');
@@ -4939,6 +4954,7 @@ test('R73 compact idle row: ▸ N 个空闲 / ▾ 收起空闲 tight row aligns 
     await shot(page, `r73-${tag}-all-idle-collapsed.png`);
 
     await idleCollapsed.click();
+    await parkPointerForIdleToggleRest(page);
     await sessionRow(page, '巡检空闲二').waitFor({ state: 'visible' });
     await page.getByRole('button', { name: '收起 2 个空闲会话', exact: true }).waitFor({ state: 'visible' });
     assert.equal(await page.getByText('收起空闲', { exact: true }).count(), 1, `${tag}: all-idle expanded shows the single compact 收起空闲 copy`);
@@ -4958,6 +4974,7 @@ test('R73 compact idle row: ▸ N 个空闲 / ▾ 收起空闲 tight row aligns 
     assert.ok(idleGeo.toggle.rect.right <= idleGeo.frame.right + 0.5 && idleGeo.frame.scrollWidth <= idleGeo.frame.clientWidth + 1, `${tag}: all-idle expanded no horizontal overflow`);
     await shot(page, `r73-${tag}-all-idle-expanded.png`);
     await page.getByRole('button', { name: '收起 2 个空闲会话', exact: true }).click();
+    await parkPointerForIdleToggleRest(page);
     await sessionRow(page, '巡检空闲二').waitFor({ state: 'detached' });
     await idleCollapsed.waitFor({ state: 'visible' });
     assert.equal(await page.getByText('2 个空闲', { exact: true }).count(), 1);
