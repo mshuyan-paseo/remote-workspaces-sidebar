@@ -3137,12 +3137,13 @@ export function HostTreeSidebarView({
     if (!seenSessionKeys.has(key)) decodedSessions.delete(key);
   }
   // RWS-01: publish only the pending-relevant light projection to the single
-  // directory expiry timer. Same top-level visibility rules as the listing:
-  // child/sub-sessions (R72) and hidden background helpers never drive it.
+  // directory expiry timer. Child/sub-sessions (R72) never promote and never
+  // drive it. RWS-207-T01: every top-level session — including background
+  // sessions hidden by `showBackgroundSessions=false` — must be published so
+  // its expiry is tracked while hidden; visibility only filters the listing.
   const lightPendingStates = new Map<string, LightSessionPendingState>();
   for (const row of sessionRows) {
     if (isChildSession(row)) continue;
-    if (row.background && !prefs.showBackgroundSessions) continue;
     lightPendingStates.set(agentStateKey(row.hostId, row.id), {
       updatedAt: row.updatedAt ?? row.lastActivityAt,
       pendingChoices: row.pendingChoices ?? null,

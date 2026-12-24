@@ -777,3 +777,93 @@ test("RWS-01 directory: the single expiry timer tracks light pending summaries a
   assert.equal(clock.pendingCount(), 0, "dispose clears the light-summary timer");
   assert.equal(host.released(), 1);
 });
+
+// ---------------------------------------------------------------------------
+// RWS-207-T01 (dispatch 215-A): stale evaluation clock must be refreshed once.
+// ---------------------------------------------------------------------------
+test("RWS-207-T01 directory: an already-expired light summary triggers exactly one explicit clock-refresh notification (never a sync re-render loop)", () => {
+  const clock = createFakeClock(NOW);
+  const directory = new official.OfficialAgentStateDirectory({
+    getClient: () => { throw new Error("complete directory is degraded in this scenario"); },
+    scheduler: clock.scheduler,
+    now: clock.now,
+  });
+  // The UI freezes its evaluation instant at NOW until the directory notifies.
+  let uiEvalNowMs = NOW;
+  let notifications = 0;
+  directory.subscribe(() => {
+    uiEvalNowMs = clock.now();
+    notifications += 1;
+  });
+  const expiredSummary = { expiresAt: [NOW + 1500] };
+  const key = official.agentStateKey("h1", "expired-light");
+  // Real time is already past the summary's expiry when it first reaches the timer.
+  clock.advance(2000);
+  directory.setLightStates(new Map([[key, { updatedAt: iso(NOW), pendingChoices: expiredSummary }]]));
+  assert.equal(notifications, 1, "arrival of an already-expired summary notifies subscribers exactly once");
+  assert.equal(uiEvalNowMs, NOW + 2000, "the notification lets the UI advance officialEvalNowMs to real time");
+  assert.equal(official.pendingUserChoicesStatusFromSummary(expiredSummary, uiEvalNowMs).pending, false, "with the refreshed clock the row is no longer orange");
+  assert.equal(clock.pendingCount(), 0, "an already-expired summary never arms a timer");
+
+  // React re-renders synchronously after setState and its effect republishes the same light states.
+  for (let rerender = 0; rerender < 5; rerender += 1) {
+    directory.setLightStates(new Map([[key, { updatedAt: iso(NOW), pendingChoices: { expiresAt: [NOW + 1500] } }]]));
+  }
+  assert.equal(notifications, 1, "once the clock has been advanced past the stale expiry, later effect passes are silent (no infinite loop)");
+  assert.equal(uiEvalNowMs, NOW + 2000);
+  assert.equal(clock.pendingCount(), 0);
+  directory.dispose();
+});
+
+test("RWS-207-T01 directory: a real expiry race (render effect clears/republishes after expiresAt but before the timer callback) still notifies once and clears orange", () => {
+  const clock = createFakeClock(NOW);
+  const directory = new official.OfficialAgentStateDirectory({
+    getClient: () => { throw new Error("no complete subscription in this scenario"); },
+    scheduler: clock.scheduler,
+    now: clock.now,
+  });
+  let uiEvalNowMs = NOW;
+  let notifications = 0;
+  directory.subscribe(() => {
+    uiEvalNowMs = clock.now();
+    notifications += 1;
+  });
+  const key = official.agentStateKey("h1", "visible-light");
+  const summary = { expiresAt: [NOW + 2500] };
+  directory.setLightStates(new Map([[key, { updatedAt: iso(NOW), pendingChoices: summary }]]));
+  assert.deepEqual(clock.pendingDelays(), [2500], "a future light expiry arms the one timer");
+  assert.equal(notifications, 0);
+
+  // The timer is due but its callback has not run yet; an unrelated render commits and
+  // republishes the same rows with the still-frozen evaluation clock.
+  clock.advance(3000);
+  assert.equal(official.pendingUserChoicesStatusFromSummary(summary, uiEvalNowMs).pending, true, "the UI's frozen clock would still promote the row to orange");
+  directory.setLightStates(new Map([[key, { updatedAt: iso(NOW), pendingChoices: { expiresAt: [NOW + 2500] } }]]));
+  assert.equal(notifications, 1, "the stale-clock render race notifies subscribers once even though no future expiry remains");
+  assert.equal(uiEvalNowMs, NOW + 3000, "the UI evaluation clock is advanced to real time");
+  assert.equal(official.pendingUserChoicesStatusFromSummary(summary, uiEvalNowMs).pending, false, "the row immediately evaluates as expired instead of staying orange forever");
+  assert.equal(clock.pendingCount(), 0, "the cleared/republished stale timer leaves no phantom timer behind");
+
+  directory.setLightStates(new Map([[key, { updatedAt: iso(NOW), pendingChoices: { expiresAt: [NOW + 2500] } }]]));
+  assert.equal(notifications, 1, "subsequent effect passes at the same real time stay silent");
+  directory.dispose();
+});
+
+test("RWS-207-T01 directory: a still-future pending summary never triggers an eager clock notification, it only arms the single timer", () => {
+  const clock = createFakeClock(NOW);
+  const directory = new official.OfficialAgentStateDirectory({
+    getClient: () => { throw new Error("no complete subscription in this scenario"); },
+    scheduler: clock.scheduler,
+    now: clock.now,
+  });
+  let notifications = 0;
+  directory.subscribe(() => { notifications += 1; });
+  const key = official.agentStateKey("h1", "future");
+  directory.setLightStates(new Map([[key, { updatedAt: iso(NOW), pendingChoices: { expiresAt: [NOW + 4000] } }]]));
+  assert.deepEqual(clock.pendingDelays(), [4000]);
+  assert.equal(notifications, 0, "arming a future timer does not re-render subscribers");
+  directory.setLightStates(new Map([[key, { updatedAt: iso(NOW), pendingChoices: { expiresAt: [NOW + 4000] } }]]));
+  assert.equal(notifications, 0, "republishing still-future rows stays silent");
+  directory.dispose();
+  assert.equal(clock.pendingCount(), 0);
+});

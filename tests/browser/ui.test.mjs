@@ -5524,6 +5524,75 @@ test('RWS-01 degraded directory: a new pending card that exists only in the ligh
   await page.close();
 });
 
+// RWS-207-T01 (dispatch 215-A): a background top-level session hidden by the default
+// `showBackgroundSessions=false` preference must still be tracked by the single expiry
+// timer. The old wiring filtered hidden rows out of setLightStates, so the card expired
+// untracked and stayed orange forever once "show background sessions" was switched on.
+test('RWS-207-T01 degraded directory: a hidden background pending card expires while hidden and is revealed in its native running bucket, never stuck orange on the stale evaluation clock', { timeout: 60000 }, async () => {
+  const warning = 'rgb(217, 119, 6)';
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  const expiresAt = now + 3000;
+  const project = makeProject('p-rws207', '后台到期项目');
+  const ws = makeWorkspace(project, 'w-rws207', 'running', { title: '后台到期工作区', lastPromptAt: iso(now - 120_000) });
+  const hiddenPending = makeAgent(ws, 'rws207-bg', {
+    title: '后台待确认', status: 'running', background: true,
+    updatedAt: iso(now - 500), lastActivityAt: iso(now - 500),
+    metadata: r50PendingMeta(expiresAt),
+  });
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key], showBackgroundSessions: false }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [hiddenPending],
+      // Complete directory never learns about the light-only background session and degrades.
+      fullAgents: [],
+    },
+  });
+  await page.waitForFunction(() => window.fixture.agentApi.subscriptions.length === 1 && Boolean(window.fixture.agentApi.subscriptions[0].observer));
+  await page.evaluate(() => window.fixture.failFullAgents());
+  await page.waitForFunction(() => window.fixture.agentApi.subscriptions.every((record) => record.released));
+  assert.equal(await page.getByRole('button', { name: /^打开会话 后台待确认，/ }).count(), 0, 'the pending background row is hidden while the preference is off');
+  // Real wall clock: wait until the hidden card is definitively expired.
+  await page.waitForFunction((until) => Date.now() >= until, expiresAt + 400, { polling: 100, timeout: 15000 });
+
+  // Reveal background sessions with the real settings switch. The directory timer already woke
+  // while the row was hidden, so the very first visible render must use the refreshed clock.
+  await mountSettings(page);
+  const toggle = page.getByRole('switch', { name: '显示后台会话', exact: true });
+  assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+  await toggle.click();
+  await page.waitForFunction(() => window.fixture.settings.values.showBackgroundSessions === true);
+  await page.getByRole('button', { name: /^打开会话 后台待确认，/ }).waitFor({ state: 'visible' });
+  const revealed = await readSessionVisual(page, '后台待确认');
+  assert.ok(revealed.aria.startsWith('打开会话 后台待确认，运行中，'), `revealed expired background card is native running on first sight: ${revealed.aria}`);
+  assert.equal(revealed.alertColor, null, 'no stale orange warning glyph after reveal');
+  assert.equal(revealed.icons.includes('AlertCircle'), false);
+  assert.equal(revealed.spinner, 1, 'native running spinner is shown');
+  // It stays settled: no later stale-orange regression or notification loop.
+  await page.waitForTimeout(600);
+  const settled = await readSessionVisual(page, '后台待确认');
+  assert.ok(settled.aria.startsWith('打开会话 后台待确认，运行中，'), `remains native running: ${settled.aria}`);
+  assert.equal(settled.alertColor, null);
+  const state = await page.evaluate(() => ({
+    error: window.fixture.fullAgentsError,
+    fullAgents: window.fixture.fullAgents.length,
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+  }));
+  assert.ok(state.error, 'complete directory stayed degraded through reveal');
+  assert.equal(state.fullAgents, 0, 'complete directory still never saw the background agent');
+  assert.equal(state.subscriptions, 1, 'no extra complete subscription was opened');
+  assert.notEqual(settled.alertColor, warning);
+  await shot(page, 'rws207t01-hidden-background-expired-revealed.png');
+  assert.deepEqual(errors, [], 'no page errors in RWS-207-T01 hidden background expiry flow');
+  await page.close();
+});
+
 function agentRefFor(hostId, id) {
   return { kind: 'agent', key: JSON.stringify([hostId, id]), hostId, id };
 }

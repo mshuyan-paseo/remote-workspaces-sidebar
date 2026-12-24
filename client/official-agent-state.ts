@@ -421,6 +421,13 @@ export class OfficialAgentStateDirectory {
   private readonly lightStates = new Map<string, LightSessionPendingState>();
   /** R50/RWS-01: the single lightweight re-evaluation timer for the earliest pending-choice expiry across both sources. */
   private pendingChoicesTimer: unknown = null;
+  /**
+   * RWS-207-T01: directory-clock instant of the last subscriber notification. Subscribers refresh
+   * their frozen evaluation clock (`officialEvalNowMs`) on every notify, so an open card whose
+   * `expiresAt` is at or before this instant is already known-expired to them; one whose expiry
+   * falls after it may still be rendered as pending by a stale UI clock and needs one notify.
+   */
+  private lastSubscriberClockRefreshAtMs: number | null = null;
   private disposed = false;
 
   constructor(options: OfficialAgentStateDirectoryOptions) {
@@ -468,7 +475,14 @@ export class OfficialAgentStateDirectory {
     for (const [key, state] of states) {
       if (state) this.lightStates.set(key, state);
     }
-    this.refreshPendingChoicesTimer();
+    // RWS-207-T01: a row can reach this effect already expired (a hidden background card that
+    // expired while untracked, a late light update, or a render/effect racing the timer
+    // callback). refreshPendingChoicesTimer() then finds no future expiry to arm, so without
+    // an explicit notification the UI keeps its old officialEvalNowMs and stays orange forever.
+    // Notify at most once per stale expiry: the notify records the refreshed clock instant, so
+    // the synchronous React re-render that follows is silent.
+    const clockStale = this.refreshPendingChoicesTimer();
+    if (clockStale) this.notify();
   }
 
   /** Whether complete snapshots for this host are authoritative right now. */
@@ -489,6 +503,12 @@ export class OfficialAgentStateDirectory {
     // the earliest still-pending card. When it fires it notifies again, so the
     // sidebar re-evaluates with its fresh clock even without an agent_update.
     this.refreshPendingChoicesTimer();
+    // RWS-207-T01: every subscriber notification advances the sidebar's evaluation clock to real
+    // time; remember the directory instant so already-expired cards do not notify again.
+    const notifiedNow = this.now();
+    if (typeof notifiedNow === "number" && Number.isFinite(notifiedNow)) {
+      this.lastSubscriberClockRefreshAtMs = notifiedNow;
+    }
     this.onChange?.();
     for (const listener of [...this.listeners]) listener();
   }
@@ -504,12 +524,22 @@ export class OfficialAgentStateDirectory {
     }
   }
 
-  private refreshPendingChoicesTimer(): void {
+  /**
+   * Re-arms the single expiry timer. Returns true when an open pending card has an expiry at or
+   * before the directory's real `now()` that is newer than the last subscriber clock refresh —
+   * i.e. the UI's frozen evaluation instant may still classify it as pending. The caller decides
+   * whether to notify (setLightStates does; notify itself is already a refresh).
+   */
+  private refreshPendingChoicesTimer(): boolean {
     this.clearPendingChoicesTimer();
-    if (this.disposed || (this.fullStates.size === 0 && this.lightStates.size === 0)) return;
+    if (this.disposed || (this.fullStates.size === 0 && this.lightStates.size === 0)) return false;
     const now = this.now();
-    if (typeof now !== "number" || !Number.isFinite(now)) return;
+    if (typeof now !== "number" || !Number.isFinite(now)) return false;
     let earliest: number | null = null;
+    let staleEvalClock = false;
+    // Expiries strictly newer than the last refreshed subscriber clock. At the first publication
+    // every finite positive expiry qualifies, so an already-expired first summary still notifies.
+    const refreshedAt = this.lastSubscriberClockRefreshAtMs ?? Number.MIN_SAFE_INTEGER;
     const keys = new Set<string>([...this.fullStates.keys(), ...this.lightStates.keys()]);
     for (const key of keys) {
       const complete = this.fullStates.get(key);
@@ -527,8 +557,17 @@ export class OfficialAgentStateDirectory {
         ? earliestPendingUserChoicesExpiresAt(complete, now)
         : earliestPendingUserChoicesExpiresFromSummary(light?.pendingChoices, now);
       if (expiresAt !== null && (earliest === null || expiresAt < earliest)) earliest = expiresAt;
+      if (!staleEvalClock) {
+        // Same authority source, evaluated at the last refreshed clock: the earliest open expiry
+        // that was pending at (or arrived after) that refresh. If it has now elapsed, a subscriber
+        // still holding the old clock would render it as pending.
+        const firstAfterRefresh = useComplete
+          ? pendingUserChoicesStatus(complete, refreshedAt).earliestExpiresAt
+          : pendingUserChoicesStatusFromSummary(light?.pendingChoices, refreshedAt).earliestExpiresAt;
+        if (firstAfterRefresh !== null && firstAfterRefresh <= now) staleEvalClock = true;
+      }
     }
-    if (earliest === null) return;
+    if (earliest === null) return staleEvalClock;
     // Pending requires expiresAt > now, so ceil is at least 1ms. Very distant
     // (still finite) expiry values are clamped to a legal timeout; the wake-up
     // simply re-evaluates and re-arms instead of spinning or firing early.
@@ -541,6 +580,7 @@ export class OfficialAgentStateDirectory {
       this.notify();
     }, delay);
     this.pendingChoicesTimer = handle;
+    return staleEvalClock;
   }
 
   private isCurrent(connection: HostConnection, generation: number): boolean {

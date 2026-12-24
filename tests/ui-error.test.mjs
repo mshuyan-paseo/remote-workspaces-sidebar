@@ -154,3 +154,73 @@ test('ui-error: a plain object carrying a string message is extracted, not strin
   assert.equal(formatUiError({ message: "EACCES: permission denied, open 'E:\\私有\\x.mp3'" }), '权限不足，无法读取此文件，请检查文件权限后重试。');
   assert.equal(formatUiError({ message: '设置已在别处修改' }), '设置已在别处修改');
 });
+
+test('EMAIL-01 (215-A): formatUiError masks sentence-final/dash/ellipsis/Markdown/CJK-adjacent and long-label emails completely', () => {
+  const longLocal = `${'a'.repeat(36)}@example.com`;
+  const longLabel = `alice@${'d'.repeat(40)}.example.com`;
+  const cases = [
+    ['SMTP rejected alice@example.com.', '操作失败：SMTP rejected [邮箱已隐藏].'],
+    ['SMTP rejected alice@example.com-', '操作失败：SMTP rejected [邮箱已隐藏]-'],
+    ['SMTP rejected alice@example.com...', '操作失败：SMTP rejected [邮箱已隐藏]...'],
+    ['**alice@example.com.**', '操作失败：**[邮箱已隐藏].**'],
+    ['`alice@example.com.`', '操作失败：`[邮箱已隐藏].`'],
+    ['联系 alice@example.com.谢谢', '联系 [邮箱已隐藏].谢谢'],
+    ['"alice@example.com."', '操作失败："[邮箱已隐藏]."'],
+    ['first alice@example.com. second bob@example.org- done', '操作失败：first [邮箱已隐藏]. second [邮箱已隐藏]- done'],
+    ['numeric domain user@163.com.', '操作失败：numeric domain [邮箱已隐藏].'],
+  ];
+  for (const [raw, expected] of cases) {
+    const out = formatUiError(raw);
+    assert.equal(out, expected, `exact masked sentence: ${raw}`);
+    assert.equal(formatUiError(out), out, `idempotent: ${raw}`);
+    for (const fragment of ['alice', 'bob@', 'example.com', 'example.org', '163.com', 'aaaa']) {
+      assert.ok(!out.includes(fragment), `no plaintext fragment ${fragment} from ${raw}: ${out}`);
+    }
+  }
+  for (const raw of [
+    `contact ${longLocal}.`,
+    `contact ${longLabel}.`,
+    `**${longLocal}.**`,
+    `first.last.${'b'.repeat(40)}@corp.example.org-`,
+  ]) {
+    const out = formatUiError(raw);
+    assert.ok(out.includes('[邮箱已隐藏]'), `masked with the shared email placeholder: ${out}`);
+    assert.equal(formatUiError(out), out, `idempotent long address: ${raw}`);
+    for (const fragment of ['aaaa', 'dddddddd', 'example.com', 'example.org', 'corp', 'first.last']) {
+      assert.ok(!out.includes(fragment), `long address must not leak ${fragment} from ${raw}: ${out}`);
+    }
+  }
+});
+
+test('EMAIL-01 (215-A): formatUiError redaction precedes the 300-char cap so every straddling boundary leaks neither a full address nor a local/domain fragment', () => {
+  const filler = 'neutral '.repeat(60);
+  let sawMaskedFullPlaceholder = 0;
+  for (let prefixLength = 0; prefixLength <= 360; prefixLength += 1) {
+    const raw = `${filler.slice(0, prefixLength)}alice@example.com.`;
+    const out = formatUiError(raw);
+    assert.ok(out.length <= MAX_UI_ERROR_CHARS, `bounded at ${prefixLength}: ${out.length}`);
+    for (const fragment of ['alice', 'example.com', 'example.co', '@ex', 'lice@', 'e.com']) {
+      assert.ok(!out.includes(fragment), `prefixLength=${prefixLength} must not leak ${fragment}: ${out}`);
+    }
+    assert.equal(formatUiError(out), out, `idempotent at ${prefixLength}`);
+    if (out.includes('[邮箱已隐藏]')) sawMaskedFullPlaceholder += 1;
+  }
+  assert.ok(sawMaskedFullPlaceholder > 200, `ordinary lengths are fully masked with the placeholder (${sawMaskedFullPlaceholder} cases)`);
+  // The unprotected trailing period must stay outside the masked span when it is within the cap.
+  assert.equal(formatUiError('SMTP rejected alice@example.com.'), '操作失败：SMTP rejected [邮箱已隐藏].');
+});
+
+test('EMAIL-01 (215-A): ordinary asset multipliers and semver package coordinates are not falsely masked as email', () => {
+  const readable = [
+    'Cannot decode icon@2x.webp or sprite@3x.png',
+    'Cannot decode assets/icon@2x.png',
+    'Cannot resolve package left-pad@1.3.0-rc from registry',
+    'mypkg@1.2.3-rc.1',
+  ];
+  for (const raw of readable) {
+    const out = formatUiError(raw);
+    assert.ok(out.includes(raw), `kept readable: ${raw} -> ${out}`);
+    assert.ok(!out.includes('[邮箱已隐藏]'), `not masked as an email: ${raw} -> ${out}`);
+    assert.equal(formatUiError(out), out, `idempotent readable text: ${raw}`);
+  }
+});
