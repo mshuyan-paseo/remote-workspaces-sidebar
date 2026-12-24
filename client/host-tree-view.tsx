@@ -70,7 +70,9 @@ import {
 } from "./session-model.ts";
 import {
   OfficialAgentStateDirectory,
+  agentStateKey,
   type OfficialAgentsClient,
+  type LightSessionPendingState,
 } from "./official-agent-state.ts";
 import {
   type AnchorRect,
@@ -3134,6 +3136,21 @@ export function HostTreeSidebarView({
   for (const key of [...decodedSessions.keys()]) {
     if (!seenSessionKeys.has(key)) decodedSessions.delete(key);
   }
+  // RWS-01: publish only the pending-relevant light projection to the single
+  // directory expiry timer. Same top-level visibility rules as the listing:
+  // child/sub-sessions (R72) and hidden background helpers never drive it.
+  const lightPendingStates = new Map<string, LightSessionPendingState>();
+  for (const row of sessionRows) {
+    if (isChildSession(row)) continue;
+    if (row.background && !prefs.showBackgroundSessions) continue;
+    lightPendingStates.set(agentStateKey(row.hostId, row.id), {
+      updatedAt: row.updatedAt ?? row.lastActivityAt,
+      pendingChoices: row.pendingChoices ?? null,
+    });
+  }
+  useEffect(() => {
+    officialDirectoryRef.current?.setLightStates(lightPendingStates);
+  });
   // Only workspace membership is needed so background workspaces with unarchived
   // agents stay visible even when `showBackgroundWorkspaces` is off. Background
   // helper agents are excluded: a background workspace whose only agents are its

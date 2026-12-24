@@ -40,9 +40,11 @@ export interface OfficialAgentSnapshot {
   readonly background?: boolean;
   readonly archivedAt?: string | null;
   /**
-   * R50: plugin-owned metadata carried verbatim by the complete `PaseoAgent`
-   * snapshot (not present on the light `PluginAgentSnapshot` projection).
-   * The sidebar only reads `SESSION_WORKBENCH_CHOICES_METADATA_KEY`.
+   * R50/RWS-01: plugin-owned metadata carried verbatim by the complete
+   * `PaseoAgent` snapshot AND by the real Paseo 0.22.4 light
+   * `PluginAgentSnapshot` projection (its public contract carries `metadata`).
+   * The sidebar only reads `SESSION_WORKBENCH_CHOICES_METADATA_KEY`; the light
+   * wire projects that document into a compact read-only pending summary.
    */
   readonly metadata?: Readonly<Record<string, unknown>> | null;
 }
@@ -164,6 +166,17 @@ export interface PendingUserChoicesStatus {
   readonly earliestExpiresAt: number | null;
 }
 
+/**
+ * RWS-01: compact read-only pending-choice summary embedded in the light wire.
+ * It contains only the finite `expiresAt` values of cards that were open
+ * (submission == null && resolved == null) in an eligible, unarchived,
+ * non-closed `PluginAgentSnapshot.metadata["session-workbench-choices"]`
+ * document. No card title/items/note or other host metadata is copied.
+ */
+export interface PendingUserChoicesSummary {
+  readonly expiresAt: readonly number[];
+}
+
 const EMPTY_PENDING_USER_CHOICES: PendingUserChoicesStatus = Object.freeze({
   pending: false,
   count: 0,
@@ -172,6 +185,51 @@ const EMPTY_PENDING_USER_CHOICES: PendingUserChoicesStatus = Object.freeze({
 
 function isChoicesRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Shared extraction behind both the complete-snapshot evaluator and the light
+ * wire summary. Returns the open cards' finite expiry timestamps, or null when
+ * the session is closed/archived or the metadata is malformed (fail-closed).
+ */
+function readPendingChoiceExpiries(complete: unknown): number[] | null {
+  if (!isChoicesRecord(complete)) return null;
+  if (complete.status === "closed") return null;
+  if (complete.archivedAt != null) return null;
+  const metadata = complete.metadata;
+  if (!isChoicesRecord(metadata)) return null;
+  if (!Object.prototype.hasOwnProperty.call(metadata, SESSION_WORKBENCH_CHOICES_METADATA_KEY)) {
+    return null;
+  }
+  const doc = metadata[SESSION_WORKBENCH_CHOICES_METADATA_KEY];
+  if (!isChoicesRecord(doc)) return null;
+  if (doc.archivedAt != null) return null;
+  const cards = doc.cards;
+  if (!isChoicesRecord(cards)) return null;
+  const expiries: number[] = [];
+  for (const card of Object.values(cards)) {
+    if (!isChoicesRecord(card)) continue;
+    if (card.submission != null) continue;
+    if (card.resolved != null) continue;
+    const expiresAt = card.expiresAt;
+    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) continue;
+    expiries.push(expiresAt);
+  }
+  return expiries;
+}
+
+/** The one pending-choice predicate over open card expiry timestamps at `now`. */
+function pendingStatusFromExpiries(expiries: readonly number[], now: number): PendingUserChoicesStatus {
+  if (typeof now !== "number" || !Number.isFinite(now)) return EMPTY_PENDING_USER_CHOICES;
+  let count = 0;
+  let earliestExpiresAt: number | null = null;
+  for (const expiresAt of expiries) {
+    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || !(expiresAt > now)) continue;
+    count += 1;
+    if (earliestExpiresAt === null || expiresAt < earliestExpiresAt) earliestExpiresAt = expiresAt;
+  }
+  if (count === 0) return EMPTY_PENDING_USER_CHOICES;
+  return { pending: true, count, earliestExpiresAt };
 }
 
 /**
@@ -187,37 +245,40 @@ function isChoicesRecord(value: unknown): value is Record<string, unknown> {
  */
 export function pendingUserChoicesStatus(complete: unknown, now: number): PendingUserChoicesStatus {
   try {
-    if (!isChoicesRecord(complete)) return EMPTY_PENDING_USER_CHOICES;
-    if (complete.status === "closed") return EMPTY_PENDING_USER_CHOICES;
-    if (complete.archivedAt != null) return EMPTY_PENDING_USER_CHOICES;
-    const metadata = complete.metadata;
-    if (!isChoicesRecord(metadata)) return EMPTY_PENDING_USER_CHOICES;
-    if (!Object.prototype.hasOwnProperty.call(metadata, SESSION_WORKBENCH_CHOICES_METADATA_KEY)) {
-      return EMPTY_PENDING_USER_CHOICES;
-    }
-    const doc = metadata[SESSION_WORKBENCH_CHOICES_METADATA_KEY];
-    if (!isChoicesRecord(doc)) return EMPTY_PENDING_USER_CHOICES;
-    if (doc.archivedAt != null) return EMPTY_PENDING_USER_CHOICES;
-    const cards = doc.cards;
-    if (!isChoicesRecord(cards)) return EMPTY_PENDING_USER_CHOICES;
-    if (typeof now !== "number" || !Number.isFinite(now)) return EMPTY_PENDING_USER_CHOICES;
-    let count = 0;
-    let earliestExpiresAt: number | null = null;
-    for (const card of Object.values(cards)) {
-      if (!isChoicesRecord(card)) continue;
-      if (card.submission != null) continue;
-      if (card.resolved != null) continue;
-      const expiresAt = card.expiresAt;
-      if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || !(expiresAt > now)) continue;
-      count += 1;
-      if (earliestExpiresAt === null || expiresAt < earliestExpiresAt) earliestExpiresAt = expiresAt;
-    }
-    if (count === 0) return EMPTY_PENDING_USER_CHOICES;
-    return { pending: true, count, earliestExpiresAt };
+    const expiries = readPendingChoiceExpiries(complete);
+    if (!expiries) return EMPTY_PENDING_USER_CHOICES;
+    return pendingStatusFromExpiries(expiries, now);
   } catch {
     // Damaged/hostile metadata must never crash the sidebar or invent a state.
     return EMPTY_PENDING_USER_CHOICES;
   }
+}
+
+/**
+ * RWS-01: derive the compact read-only pending summary from the real light
+ * `PluginAgentSnapshot` (its `metadata` is part of the public 0.22.4
+ * projection). Uses the same extraction/predicate as the complete evaluator;
+ * returns null when nothing can ever be pending (no open finite-expiry card).
+ */
+export function summarizePendingUserChoices(source: unknown): PendingUserChoicesSummary | null {
+  try {
+    const expiries = readPendingChoiceExpiries(source);
+    if (!expiries || expiries.length === 0) return null;
+    return Object.freeze({ expiresAt: Object.freeze(expiries) });
+  } catch {
+    return null;
+  }
+}
+
+/** RWS-01: evaluate a decoded light wire summary with the same predicate at `now`. */
+export function pendingUserChoicesStatusFromSummary(summary: unknown, now: number): PendingUserChoicesStatus {
+  if (!isChoicesRecord(summary) || !Array.isArray(summary.expiresAt)) return EMPTY_PENDING_USER_CHOICES;
+  const expiries: number[] = [];
+  for (const expiresAt of summary.expiresAt) {
+    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return EMPTY_PENDING_USER_CHOICES;
+    expiries.push(expiresAt);
+  }
+  return pendingStatusFromExpiries(expiries, now);
 }
 
 /** True iff the top-level session still awaits user confirmation at `now`. */
@@ -228,6 +289,11 @@ export function hasPendingUserChoices(complete: unknown, now: number): boolean {
 /** Earliest expiry among active pending cards, or null when none is pending. */
 export function earliestPendingUserChoicesExpiresAt(complete: unknown, now: number): number | null {
   return pendingUserChoicesStatus(complete, now).earliestExpiresAt;
+}
+
+/** RWS-01: earliest light-summary expiry at `now`, or null when absent/expired. */
+export function earliestPendingUserChoicesExpiresFromSummary(summary: unknown, now: number): number | null {
+  return pendingUserChoicesStatusFromSummary(summary, now).earliestExpiresAt;
 }
 
 /**
@@ -247,6 +313,35 @@ function updatedAtMs(value: string | null | undefined): number {
   if (!value) return 0;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * RWS-01: the ONE complete-vs-light authority decision shared by the official
+ * base bucket, the R50 pending-choice promotion and the directory expiry timer.
+ *
+ * - while the host's complete subscription is live, the complete snapshot is
+ *   authoritative even if the light projection carries a newer timestamp;
+ * - once the connection is invalid/failed, the retained complete snapshot is
+ *   authoritative only when it is not older than the light row's updatedAt;
+ * - a strictly newer light row (or a missing complete snapshot) is authoritative.
+ */
+export function isCompleteSnapshotAuthoritative(
+  completeUpdatedAt: string | null | undefined,
+  lightUpdatedAt: string | null | undefined,
+  connectionLive: boolean,
+): boolean {
+  if (connectionLive) return true;
+  const completeMs = updatedAtMs(completeUpdatedAt);
+  const reducedMs = updatedAtMs(lightUpdatedAt);
+  return !(reducedMs > 0 && reducedMs > completeMs);
+}
+
+/** RWS-01: the light projection's pending-relevant state tracked by the directory timer. */
+export interface LightSessionPendingState {
+  /** Effective light timestamp compared with the complete snapshot (`updatedAt ?? lastActivityAt`). */
+  readonly updatedAt?: string | null;
+  /** Compact summary decoded from the light wire; null/undefined means no pending card. */
+  readonly pendingChoices?: PendingUserChoicesSummary | null;
 }
 
 export interface OfficialAgentStateDirectoryOptions {
@@ -322,7 +417,9 @@ export class OfficialAgentStateDirectory {
   /** Consecutive failed attempts for each desired host; cleared only by a complete successful rebuild. */
   private readonly consecutiveFailures = new Map<string, number>();
   private readonly fullStates = new Map<string, OfficialAgentSnapshot>();
-  /** R50: the single lightweight re-evaluation timer for the earliest pending-choice expiry. */
+  /** RWS-01: light pending summaries (keyed like fullStates) so the one expiry timer can track them too. */
+  private readonly lightStates = new Map<string, LightSessionPendingState>();
+  /** R50/RWS-01: the single lightweight re-evaluation timer for the earliest pending-choice expiry across both sources. */
   private pendingChoicesTimer: unknown = null;
   private disposed = false;
 
@@ -357,6 +454,21 @@ export class OfficialAgentStateDirectory {
   /** True only while a live subscription is held for this desired online host. */
   hasSubscription(hostId: string): boolean {
     return this.isHostLive(hostId);
+  }
+
+  /**
+   * RWS-01: publish the current light rows' pending-relevant state for the
+   * single expiry timer. Called from the sidebar render/commit with decoded
+   * `useAgents` rows; no RPC, no extra subscription, no polling. Mutates only
+   * the timer schedule (never notifies synchronously during render).
+   */
+  setLightStates(states: ReadonlyMap<string, LightSessionPendingState>): void {
+    if (this.disposed) return;
+    this.lightStates.clear();
+    for (const [key, state] of states) {
+      if (state) this.lightStates.set(key, state);
+    }
+    this.refreshPendingChoicesTimer();
   }
 
   /** Whether complete snapshots for this host are authoritative right now. */
@@ -394,12 +506,26 @@ export class OfficialAgentStateDirectory {
 
   private refreshPendingChoicesTimer(): void {
     this.clearPendingChoicesTimer();
-    if (this.disposed || this.fullStates.size === 0) return;
+    if (this.disposed || (this.fullStates.size === 0 && this.lightStates.size === 0)) return;
     const now = this.now();
     if (typeof now !== "number" || !Number.isFinite(now)) return;
     let earliest: number | null = null;
-    for (const snapshot of this.fullStates.values()) {
-      const expiresAt = earliestPendingUserChoicesExpiresAt(snapshot, now);
+    const keys = new Set<string>([...this.fullStates.keys(), ...this.lightStates.keys()]);
+    for (const key of keys) {
+      const complete = this.fullStates.get(key);
+      const light = this.lightStates.get(key);
+      const separator = key.indexOf("\u0000");
+      const hostId = separator >= 0 ? key.slice(0, separator) : "";
+      const connectionLive = hostId.length > 0 ? this.isHostLive(hostId) : false;
+      // RWS-01: same authority source as decorateSessionStates. Without any
+      // light row (directory-only tests or agents not yet projected) the
+      // retained complete snapshot remains the only source, as before.
+      const useComplete = Boolean(complete) && (
+        !light || isCompleteSnapshotAuthoritative(complete!.updatedAt, light.updatedAt, connectionLive)
+      );
+      const expiresAt = useComplete
+        ? earliestPendingUserChoicesExpiresAt(complete, now)
+        : earliestPendingUserChoicesExpiresFromSummary(light?.pendingChoices, now);
       if (expiresAt !== null && (earliest === null || expiresAt < earliest)) earliest = expiresAt;
     }
     if (earliest === null) return;
@@ -693,6 +819,7 @@ export class OfficialAgentStateDirectory {
     for (const connection of [...this.hosts.values()]) this.stopConnection(connection, false);
     this.hosts.clear();
     this.fullStates.clear();
+    this.lightStates.clear();
     this.listeners.clear();
   }
 }

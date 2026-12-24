@@ -50,6 +50,10 @@ const DISPLAY_REDACTION = {
   placeholder: PATH_PLACEHOLDER,
   homePlaceholder: PATH_PLACEHOLDER,
   credentialPlaceholder: CREDENTIAL_PLACEHOLDER,
+  // RWS-03 / 207-B email sweep: every ordinary e-mail address in free-form
+  // diagnostic/display text must be masked here too (no plain-mail leak).
+  redactEmails: true,
+  emailPlaceholder: '[邮箱已隐藏]',
 } as const;
 
 function fsErrorMessage(raw: string): string | null {
@@ -86,8 +90,8 @@ export function formatUiError(error: unknown, maxChars: number = MAX_UI_ERROR_CH
   } else {
     const singleLine = stripTransportWrapping(raw.replace(/[\r\n\t]+/g, ' '));
     const localized = /^[\u4e00-\u9fff]/.test(singleLine.trimStart());
-    // Shared authority: path → credential → optional email (off for RWS display)
-    // before this repo's whitespace compaction, Chinese prefix and strict cap.
+    // Shared authority: path → credential → email → whitespace compaction,
+    // Chinese prefix and strict cap (redaction precedes truncation).
     let cleaned = redactPrivateText(singleLine, DISPLAY_REDACTION)
       .replace(/\s{2,}/g, ' ')
       .trim();

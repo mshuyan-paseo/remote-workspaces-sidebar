@@ -14,8 +14,11 @@
  *         after normalising that placeholder to the generic `[REDACTED]`.
  *   - vectors carrying explicit `options` target the shared module's optional
  *     modes (homeDirs / mode home / redactEmails), so they run against
- *     `redactPrivateText` with exactly those options; the RWS display funnel
- *     deliberately does not turn on email masking.
+ *     `redactPrivateText` with exactly those options.
+ *   - RWS-03 / 207-B: the RWS display funnel now opts into email masking too, so
+ *     the shared-default `email-default-kept` vector is verified against the
+ *     shared module's default (email masking off unless opted in) while the RWS
+ *     funnel is separately asserted to hide that ordinary address.
  * Long prefixes use neutral repeated words rather than one >=32-char alphanumeric
  * run, so the 300-char boundary is genuinely crossed after redaction and no path
  * fragment leaks (redaction precedes truncation). Full-width punctuation
@@ -73,6 +76,20 @@ for (const v of vectors) {
       for (const f of v.mustNotContain) assert.ok(!out.includes(f), `${v.id}: must not contain ${f}: ${out}`);
       for (const c of v.mustContain) assert.ok(out.includes(c), `${v.id}: must contain ${c}: ${out}`);
       assert.equal(redactPrivateText(out, v.options), out, `${v.id}: idempotent with its options`);
+      return;
+    }
+    if (v.id === "email-default-kept") {
+      // Shared module default (no redactEmails option) keeps the address by design.
+      const sharedDefault = redactPrivateText(v.input);
+      for (const f of v.mustNotContain) assert.ok(!sharedDefault.includes(f), `${v.id}: shared default must not contain ${f}: ${sharedDefault}`);
+      for (const c of v.mustContain) assert.ok(sharedDefault.includes(c), `${v.id}: shared default must contain ${c}: ${sharedDefault}`);
+      // RWS display funnel opts into email masking, so the ordinary address never leaks there.
+      const out = funnel(v.input);
+      for (const f of v.mustNotContain) assert.ok(!out.includes(f), `${v.id}: RWS funnel must not contain ${f}: ${out}`);
+      assert.ok(out.includes("[邮箱已隐藏]"), `${v.id}: RWS funnel masks the ordinary email: ${out}`);
+      assert.ok(!out.includes("sentinel.person@example.invalid"), `${v.id}: RWS funnel never keeps a plain email: ${out}`);
+      assert.equal(funnel(out), out, `${v.id}: RWS funnel idempotent`);
+      assert.ok(out.length <= CAP, `${v.id}: capped (${out.length})`);
       return;
     }
     const out = funnel(v.input);

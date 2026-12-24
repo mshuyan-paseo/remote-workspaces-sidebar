@@ -21,14 +21,20 @@ import {
   deriveOfficialAgentBucket,
   deriveReducedSessionBucket,
   hasPendingUserChoices,
+  isCompleteSnapshotAuthoritative,
+  pendingUserChoicesStatusFromSummary,
+  summarizePendingUserChoices,
   type OfficialAgentSnapshot,
   type OfficialAgentStateBucket,
+  type PendingUserChoicesSummary,
 } from "./official-agent-state.ts";
 export {
   SESSION_WORKBENCH_CHOICES_METADATA_KEY,
   earliestPendingUserChoicesExpiresAt,
   hasPendingUserChoices,
   pendingUserChoicesStatus,
+  pendingUserChoicesStatusFromSummary,
+  summarizePendingUserChoices,
 } from "./official-agent-state.ts";
 
 export const UNTITLED_SESSION_LABEL = "未命名会话";
@@ -67,6 +73,13 @@ export interface SessionRowSnapshot {
   readonly requiresAttention: boolean;
   readonly attentionReason: SessionAttentionReason | null;
   /**
+   * RWS-01: compact read-only pending-user-choices summary derived at encode
+   * time from the real light `PluginAgentSnapshot.metadata
+   * ["session-workbench-choices"]`. Absent/null when no card can be pending.
+   * Evaluated at read time with the same predicate as the complete snapshot.
+   */
+  readonly pendingChoices?: PendingUserChoicesSummary | null;
+  /**
    * R160 addendum 4: the official `WorkspaceStateBucket` for this row, attached
    * by `decorateSessionStates` from `deriveAgentStateBucket` (complete snapshot
    * when known, otherwise reduced fields). Every consumer goes through
@@ -98,6 +111,7 @@ interface EncodedSessionWire {
   readonly updatedAt: string;
   readonly requiresAttention: boolean;
   readonly attentionReason: string | null;
+  readonly pendingChoices?: PendingUserChoicesSummary | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -159,6 +173,9 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
   const key = `session:${sessionKey(agent.hostId, agent.id)}`;
   let title = encodedTitleCache.get(agent);
   if (title === undefined) {
+    // RWS-01: real 0.22.4 light snapshots carry plugin metadata; project only
+    // the read-only pending-choice summary (no raw metadata/card payload).
+    const pendingChoices = summarizePendingUserChoices(agent);
     const wire: EncodedSessionWire = {
       v: 1,
       ref: {
@@ -194,6 +211,7 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
       updatedAt: typeof agent.updatedAt === "string" ? agent.updatedAt : "",
       requiresAttention: Boolean(agent.requiresAttention),
       attentionReason: agent.attentionReason ?? null,
+      ...(pendingChoices ? { pendingChoices } : {}),
     };
     title = JSON.stringify(wire);
     encodedTitleCache.set(agent, title);
@@ -233,6 +251,18 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
   ) {
     return null;
   }
+  let pendingChoices: PendingUserChoicesSummary | undefined;
+  if (parsed.pendingChoices !== undefined && parsed.pendingChoices !== null) {
+    const rawPending = parsed.pendingChoices;
+    if (
+      isRecord(rawPending) &&
+      Array.isArray(rawPending.expiresAt) &&
+      rawPending.expiresAt.every((value) => typeof value === "number" && Number.isFinite(value))
+    ) {
+      pendingChoices = Object.freeze({ expiresAt: Object.freeze([...rawPending.expiresAt as number[]]) });
+    }
+    // Malformed summaries fail closed to "no pending summary"; the row itself stays usable.
+  }
   return {
     ref: { kind: "agent", key: ref.key, hostId: ref.hostId, id: ref.id },
     hostId: parsed.hostId,
@@ -255,6 +285,7 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined,
     requiresAttention: parsed.requiresAttention,
     attentionReason: parsed.attentionReason as SessionAttentionReason | null,
+    ...(pendingChoices ? { pendingChoices } : {}),
   };
 }
 
@@ -317,36 +348,40 @@ export function decorateSessionStates(
   if (rows.length === 0) return rows;
   return rows.map((row) => {
     const complete = fullStates?.get(agentStateKey(row.hostId, row.id));
+    // RWS-01: ONE authority decision drives both the official base bucket and
+    // the R50 pending promotion. While the complete connection is live it wins;
+    // once invalid, a strictly newer light row (or missing complete data)
+    // replaces the retained complete snapshot for BOTH decisions. A stale
+    // complete snapshot can therefore never re-promote a submitted/resolved
+    // light row, and a pending card visible only on the light row still lights.
+    const connectionLive = liveHostIds ? liveHostIds.has(row.hostId) : true;
+    const useComplete = Boolean(complete) && isCompleteSnapshotAuthoritative(
+      complete!.updatedAt,
+      row.updatedAt ?? row.lastActivityAt,
+      connectionLive,
+    );
     let bucket: SessionStatusKind;
-    if (complete) {
-      const connectionLive = liveHostIds ? liveHostIds.has(row.hostId) : true;
-      const completeMs = timestampMs(complete.updatedAt);
-      const reducedMs = timestampMs(row.updatedAt ?? row.lastActivityAt);
-      const completeIsOlder = reducedMs > 0 && reducedMs > completeMs;
-      bucket = !connectionLive && completeIsOlder
-        ? deriveReducedSessionBucket(row)
-        : deriveOfficialAgentBucket(complete);
+    let pending: boolean;
+    if (useComplete) {
+      bucket = deriveOfficialAgentBucket(complete!);
+      pending = hasPendingUserChoices(complete, nowMs);
     } else {
       bucket = deriveReducedSessionBucket(row);
+      pending = pendingUserChoicesStatusFromSummary(row.pendingChoices, nowMs).pending;
     }
     // R50: pending user choices reuse the official highest orange bucket
-    // `needs_input`; no seventh state is invented. The complete snapshot is the
-    // only metadata source; archived/closed snapshots never promote (the pure
-    // predicate enforces that) and expiry is evaluated at read time so a timer
+    // `needs_input`; no seventh state is invented. The metadata source is the
+    // same authority-selected one as the base bucket (complete while live/not
+    // older, otherwise the light wire's read-only summary); archived/closed
+    // snapshots never promote and expiry is evaluated at read time so a timer
     // notification alone restores the base official bucket computed above.
-    if (complete && hasPendingUserChoices(complete, nowMs)) bucket = "needs_input";
+    if (pending) bucket = "needs_input";
     const previous = decoratedRowCache.get(row);
     if (previous && previous.bucket === bucket) return previous.row;
     const decorated = Object.freeze({ ...row, stateBucket: bucket });
     decoratedRowCache.set(row, { bucket, row: decorated });
     return decorated;
   });
-}
-
-function timestampMs(value: string | null | undefined): number {
-  if (typeof value !== "string" || value.length === 0) return 0;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {

@@ -65,6 +65,14 @@ export const controls = window.fixture = {
   // double. null = synthesize complete snapshots from controls.agents; an
   // explicit array lets tests withhold/advance complete data independently.
   fullAgents: null,
+  // RWS-01: the complete directory subscription and the light useAgents
+  // projection are independent host channels. `failFullAgents()` invalidates
+  // live complete subscriptions and makes later list/retry calls fail while
+  // the directory retains its last complete snapshots; `updateLightAgents()`
+  // advances ONLY the light projection without touching that stale complete
+  // data. Together they faithfully reproduce "complete directory degraded +
+  // retained old snapshot, light rows already updated/new" worst-case timing.
+  fullAgentsError: null,
   agentApi: { calls: [], subscriptions: [], released: 0 },
   // r9-fix: optional selected workspace for real computed-style checks.
   activeWorkspace: null,
@@ -88,6 +96,7 @@ function notifyFullAgentSubscriptions() {
   }
 }
 const bump = () => { controls.revision++; notifyFullAgentSubscriptions(); controls.listeners.forEach((listener) => listener()); };
+const bumpLightOnly = () => { controls.revision++; controls.listeners.forEach((listener) => listener()); };
 const useFixtureRevision = () => useSyncExternalStore(
   (listener) => { controls.listeners.add(listener); return () => controls.listeners.delete(listener); },
   () => controls.revision,
@@ -102,6 +111,19 @@ controls.seed = (data) => {
   bump();
 };
 controls.setArchiveWarnings = (warnings) => { controls.archiveWarnings = warnings; };
+controls.updateLightAgents = (agents) => { controls.agents = agents; bumpLightOnly(); };
+controls.failFullAgents = (message = 'Paseo complete agent directory degraded') => {
+  controls.fullAgentsError = message;
+  for (const record of [...fullAgentSubscriptions]) {
+    if (record.released || !record.observer) continue;
+    try {
+      record.observer.error?.(new Error(message));
+    } catch {
+      // The real directory treats a throwing observer error as a failed connection too.
+    }
+  }
+};
+controls.recoverFullAgents = () => { controls.fullAgentsError = null; };
 controls.archiveImpl = async (ref, options) => {
   if (!options?.force) {
     return {
@@ -293,6 +315,7 @@ export function getPaseoClient(serverId) {
         controls.agentApi.calls.push({ serverId, options: JSON.parse(JSON.stringify(options)) });
         const host = controls.hosts.find((candidate) => candidate.serverId === serverId);
         if (!host || host.status !== 'online') throw new Error(`Paseo host is disconnected: ${serverId}`);
+        if (controls.fullAgentsError) throw new Error(controls.fullAgentsError);
         const includeBackground = Boolean(options.includeBackground || options.filter?.includeBackground);
         const includeArchived = options.filter?.includeArchived === true;
         const all = fullAgentsForHost(serverId, includeBackground).filter((agent) => includeArchived || !agent.archivedAt);

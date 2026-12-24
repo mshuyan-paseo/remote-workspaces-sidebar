@@ -103,6 +103,42 @@ test('ui-error: transport wrapping stripped; normal URLs / MIME / slash prose sa
   assert.ok(!mixed.includes('c.txt'), mixed);
 });
 
+test('ui-error: RWS-03 email sweep masks ordinary email addresses in every display message (unknown, Chinese prose, list, boundary) with no plain address leak', () => {
+  const addresses = [
+    'alice@example.com',
+    'first.last+tag@sub.example.org',
+    'user_name@corp.example.cn',
+    'tiny.tester@b.co',
+  ];
+  for (const address of addresses) {
+    for (const raw of [
+      `request failed for ${address} while syncing`,
+      `同步失败，请联系 ${address} 处理`,
+      `boom (${address})`,
+    ]) {
+      const out = formatUiError(raw);
+      assert.ok(!out.includes(address), `plain address must never leak (${raw}): ${out}`);
+      assert.ok(!out.includes(address.split('@')[0]), `local part must not leak (${raw}): ${out}`);
+      assert.ok(out.includes('[邮箱已隐藏]'), `masked with the shared email placeholder (${raw}): ${out}`);
+      assert.equal(formatUiError(out), out, 'email-masked display text stays idempotent');
+      assert.ok(out.length <= MAX_UI_ERROR_CHARS);
+    }
+  }
+  // Multiple addresses in one diagnostic are all masked.
+  const multi = formatUiError('mail owner@example.com and backup@example.net failed');
+  for (const raw of ['owner@example.com', 'backup@example.net', 'owner', 'backup']) {
+    assert.ok(!multi.includes(raw), `multi-address ${raw}: ${multi}`);
+  }
+  assert.equal(multi.split('[邮箱已隐藏]').length - 1, 2, 'both ordinary addresses are masked');
+  // Path/credential/email funnel composes and remains bounded before truncation.
+  const combined = formatUiError(`open 'C:\\私有 目录\\a.txt' for user@example.com with api_key=mysecret ${'neutral '.repeat(40)}`);
+  for (const leaked of ['私有 目录', 'C:\\', 'a.txt', 'user@example.com', 'user', 'mysecret']) {
+    assert.ok(!combined.includes(leaked), `combined funnel must hide ${leaked}: ${combined}`);
+  }
+  assert.ok(combined.includes('[邮箱已隐藏]') && combined.includes('[redacted]'));
+  assert.ok(combined.length <= MAX_UI_ERROR_CHARS);
+});
+
 test('ui-error: redaction precedes truncation across the 300-char boundary', () => {
   // D144-N: neutral repeated words keep this a real post-redaction truncation case
   // (a single 280-char alphanumeric run is itself masked as a credential-like secret).

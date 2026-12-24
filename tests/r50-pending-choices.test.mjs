@@ -489,6 +489,7 @@ function createFakeHost(serverId, initialAgents) {
   const host = {
     serverId,
     released: () => released,
+    failActive() { activeObserver?.error?.(new Error("complete directory degraded")); },
     pushUpsert(agent) { activeObserver?.update({ type: "agent_update", payload: { kind: "upsert", agent, subscriptionId: "sub" } }); },
     pushRemove(agentId) { activeObserver?.update({ type: "agent_update", payload: { kind: "remove", agentId, subscriptionId: "sub" } }); },
     api: {
@@ -610,4 +611,169 @@ test("R50 directory: very distant finite expiry is clamped to a valid timeout an
   assert.ok(clock.pendingDelays()[0] > 0, "re-armed delay stays positive");
   directory.dispose();
   assert.equal(clock.pendingCount(), 0);
+});
+
+// ---------------------------------------------------------------------------
+// RWS-01 (dispatch 207-B): light wire summary + one shared authority source.
+// ---------------------------------------------------------------------------
+test("RWS-01 model: encodeSessionGroup carries only a read-only pending summary derived from the real light PluginAgentSnapshot metadata", () => {
+  const light = lightAgent("h1", "w1", "a", {
+    status: "running",
+    updatedAt: iso(NOW + 1000),
+    metadata: metadataWith(doc({ cards: { a: card({ expiresAt: NOW + 60_000 }) } })),
+  });
+  const group = sessionModel.encodeSessionGroup(light);
+  const wire = JSON.parse(group.title);
+  assert.deepEqual(wire.pendingChoices, { expiresAt: [NOW + 60_000] }, "the light wire carries the pending-choice expiry summary");
+  assert.equal(wire.metadata, undefined, "the raw host metadata document is not copied into the wire");
+  assert.equal(group.title.includes("确认下一步"), false, "the read-only summary contains no card title/items/actions payload");
+  const row = sessionModel.decodeSessionSnapshot(group.title);
+  assert.deepEqual(row.pendingChoices, { expiresAt: [NOW + 60_000] });
+  assert.equal(official.pendingUserChoicesStatusFromSummary(row.pendingChoices, NOW).pending, true);
+  assert.equal(official.pendingUserChoicesStatusFromSummary(row.pendingChoices, NOW + 60_000).pending, false, "expiry is evaluated at read time");
+
+  const resolved = lightAgent("h1", "w1", "a", {
+    status: "running",
+    updatedAt: iso(NOW + 2000),
+    metadata: metadataWith(doc({ cards: { a: card({ submission: { action: "submit", sendFailed: true } }) } })),
+  });
+  const resolvedRow = toRows([resolved])[0];
+  assert.equal(resolvedRow.pendingChoices, undefined, "submitted/resolved cards leave no pending summary");
+  const expired = lightAgent("h1", "w1", "a", {
+    status: "running",
+    updatedAt: iso(NOW + 2000),
+    metadata: metadataWith(doc({ cards: { a: card({ expiresAt: "not-a-number" }) } })),
+  });
+  assert.equal(toRows([expired])[0].pendingChoices, undefined, "malformed expiry yields no summary");
+  const archivedDoc = lightAgent("h1", "w1", "a", {
+    status: "running",
+    metadata: metadataWith(doc({ archivedAt: NOW })),
+  });
+  assert.equal(toRows([archivedDoc])[0].pendingChoices, undefined, "archived choices doc yields no summary");
+  const closed = lightAgent("h1", "w1", "a", { status: "closed", metadata: metadataWith(doc()) });
+  assert.equal(toRows([closed])[0].pendingChoices, undefined, "closed sessions yield no summary");
+  for (const [name, metadata] of [
+    ["missing metadata", undefined],
+    ["non-record metadata", "garbage"],
+    ["throwing metadata", Object.defineProperty({}, KEY, { enumerable: true, get() { throw new Error("damaged"); } })],
+  ]) {
+    const agent = lightAgent("h1", "w1", "a", { metadata });
+    assert.equal(toRows([agent])[0].pendingChoices, undefined, `${name} fails closed`);
+  }
+  // Malformed summary in a decoded wire is ignored (fail-closed), never crashes or promotes.
+  for (const bogus of [{}, { expiresAt: "soon" }, { expiresAt: [1, "x"] }, { expiresAt: [Number.NaN] }, "garbage", [NOW + 1]]) {
+    const forged = sessionModel.decodeSessionSnapshot(JSON.stringify({ ...wire, pendingChoices: bogus }));
+    assert.equal(forged.pendingChoices, undefined, `malformed pendingChoices ${JSON.stringify(bogus)} is ignored`);
+    assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([forged], null, new Set(), NOW)[0]), "running", "forged summary never invents orange");
+  }
+});
+
+test("RWS-01 model: official bucket and R50 promotion share one useComplete authority — stale complete never overrides newer light state, light-only pending promotes and expires", () => {
+  const key = official.agentStateKey("h1", "s");
+  const live = new Set(["h1"]);
+  const invalid = new Set();
+  const staleComplete = completeAgent("s", {
+    status: "running",
+    updatedAt: iso(NOW),
+    metadata: metadataWith(doc({ cards: { c: card({ expiresAt: NOW + 60_000 }) } })),
+  });
+  const stateMap = new Map([[key, staleComplete]]);
+  const submittedMeta = metadataWith(doc({ cards: { c: card({ expiresAt: NOW + 60_000, submission: { action: "submit", sendFailed: true } }) } }));
+  const resolvedMeta = metadataWith(doc({ cards: { c: card({ expiresAt: NOW + 60_000, resolved: { at: NOW, reason: "withdrawn" } }) } }));
+  const lightWith = (extra = {}) => toRows([lightAgent("h1", "w1", "s", { status: "running", updatedAt: iso(NOW + 1000), metadata: submittedMeta, ...extra })])[0];
+  const decorate = (row, states, liveHostIds, now = NOW + 1000) => sessionModel.decorateSessionStates([row], states, liveHostIds, now)[0];
+
+  // Live complete connection stays authoritative even when light is newer (R9-fix invariant preserved).
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith(), stateMap, live)), "needs_input", "live complete is authoritative for both the base bucket and R50 promotion");
+  // Invalid connection + newer light submitted/resolved: stale complete pending must not re-promote.
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith(), stateMap, invalid)), "running", "newer light submission clears orange instead of being overwritten by stale complete pending");
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ metadata: resolvedMeta }), stateMap, invalid)), "running", "newer light withdrawal clears orange");
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ status: "closed", metadata: resolvedMeta }), stateMap, invalid)), "done", "newer closed light row follows reduced official bucket, never stale pending");
+  // Equal or older light data cannot override the retained complete snapshot.
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ updatedAt: iso(NOW), metadata: submittedMeta }), stateMap, invalid)), "needs_input", "equal updatedAt → complete not older → complete still authoritative");
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ updatedAt: iso(NOW - 500), metadata: submittedMeta }), stateMap, invalid)), "needs_input", "older light cannot override newer complete");
+  // Stale complete without pending + newer light pending: light summary promotes.
+  const staleNonPending = { ...staleComplete, metadata: {} };
+  const pendingLight = lightWith({ metadata: metadataWith(doc({ cards: { c: card({ expiresAt: NOW + 60_000 }) } })) });
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map([[key, staleNonPending]]), invalid, NOW + 1000)), "needs_input", "newer light pending promotes while stale complete has no pending metadata");
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map([[key, staleNonPending]]), invalid, NOW + 60_000)), "running", "light summary expiry restores the reduced official bucket without any complete update");
+  // Missing complete snapshot at all: the light summary still promotes/expires on its own.
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, null, invalid, NOW + 1000)), "needs_input", "light-only pending promotes when complete data is absent");
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map(), invalid, NOW + 1000)), "needs_input", "light-only pending promotes when complete map lacks the agent");
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, null, invalid, NOW + 60_000)), "running", "light-only pending expires at its own expiresAt");
+  // Newer complete without pending stays authoritative over an older light pending row.
+  const freshNonPending = { ...staleNonPending, updatedAt: iso(NOW + 5000) };
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map([[key, freshNonPending]]), invalid, NOW + 1000)), "running", "newer complete non-pending wins over older light pending");
+});
+
+test("RWS-01 directory: the single expiry timer tracks light pending summaries and the same useComplete authority, without extra RPC or polling", async () => {
+  assert.equal(typeof official.summarizePendingUserChoices, "function");
+  const clock = createFakeClock(NOW);
+  const completeA = completeAgent("a", {
+    updatedAt: iso(NOW - 5000),
+    metadata: metadataWith(doc({ cards: { a: card({ cardId: "a", expiresAt: NOW + 5000 }) } })),
+  });
+  const host = createFakeHost("h1", [completeA]);
+  const directory = new official.OfficialAgentStateDirectory({
+    getClient: () => host.api,
+    scheduler: clock.scheduler,
+    now: clock.now,
+  });
+  let notifications = 0;
+  directory.subscribe(() => { notifications += 1; });
+  directory.setOnlineHosts(["h1"]);
+  await flush();
+  assert.equal(directory.isHostLive("h1"), true);
+  assert.deepEqual(clock.pendingDelays(), [5000], "live complete pending drives the single timer");
+
+  const lightRow = (id, extra = {}) => toRows([lightAgent("h1", "w1", id, { status: "running", ...extra })])[0];
+  const lightState = (row) => ({ updatedAt: row.updatedAt ?? row.lastActivityAt, pendingChoices: row.pendingChoices });
+  const rowB = lightRow("b", { updatedAt: iso(NOW), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 3000 }) } })) });
+  directory.setLightStates(new Map([[official.agentStateKey("h1", "b"), lightState(rowB)]]));
+  assert.deepEqual(clock.pendingDelays(), [3000], "the same single timer follows an earlier light-only pending summary");
+  assert.equal(clock.pendingCount(), 1);
+
+  // Complete directory degrades; complete A stays retained but stale. Light A is newer and resolved.
+  // (Taking the host offline invalidates the connection without scheduling retry timers in this fake clock.)
+  directory.setOnlineHosts([]);
+  await flush();
+  assert.equal(directory.isHostLive("h1"), false);
+  const rowAResolved = lightRow("a", { updatedAt: iso(NOW + 1000), metadata: metadataWith(doc({ cards: { a: card({ cardId: "a", expiresAt: NOW + 5000, submission: { action: "submit", sendFailed: true } }) } })) });
+  directory.setLightStates(new Map([
+    [official.agentStateKey("h1", "a"), lightState(rowAResolved)],
+    [official.agentStateKey("h1", "b"), lightState(rowB)],
+  ]));
+  assert.deepEqual(clock.pendingDelays(), [3000], "stale complete pending expiry (5000) is ignored once newer light A is resolved; only light B (3000) remains");
+
+  // Resolving light B as well clears the timer entirely while complete A still looks pending.
+  const rowBResolved = lightRow("b", { updatedAt: iso(NOW + 2000), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 3000, resolved: { at: NOW + 2000, reason: "withdrawn" } }) } })) });
+  directory.setLightStates(new Map([
+    [official.agentStateKey("h1", "a"), lightState(rowAResolved)],
+    [official.agentStateKey("h1", "b"), lightState(rowBResolved)],
+  ]));
+  assert.equal(clock.pendingCount(), 0, "no timer is armed for stale complete pending when light is newer and resolved");
+
+  // A new light-only pending card arms the single timer; expiry fires and notifies without any request.
+  const rowB2 = lightRow("b", { updatedAt: iso(NOW + 2500), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 2500 }) } })) });
+  directory.setLightStates(new Map([
+    [official.agentStateKey("h1", "a"), lightState(rowAResolved)],
+    [official.agentStateKey("h1", "b"), lightState(rowB2)],
+  ]));
+  assert.deepEqual(clock.pendingDelays(), [2500], "light-only pending summary arms the one timer at its earliest expiry");
+  const before = notifications;
+  clock.advance(2500);
+  assert.equal(await clock.runNext(), 2500, "timer fires exactly at the light summary's expiresAt");
+  assert.ok(notifications > before, "light-summary expiry notifies subscribers so the sidebar re-evaluates with no update");
+  // At NOW+2500 complete A still has expiry NOW+5000. Light A is OLDER than complete A, so complete remains authoritative.
+  const rowAOlder = lightRow("a", { updatedAt: iso(NOW - 10_000), metadata: {} });
+  directory.setLightStates(new Map([
+    [official.agentStateKey("h1", "a"), lightState(rowAOlder)],
+    [official.agentStateKey("h1", "b"), lightState(lightRow("b", { updatedAt: iso(NOW + 3000), metadata: {} }))],
+  ]));
+  assert.deepEqual(clock.pendingDelays(), [2500], "when light is older than retained complete while invalid, complete remains authoritative and its remaining expiry drives the one timer");
+  const clearedBeforeDispose = clock.pendingCount();
+  assert.equal(clearedBeforeDispose, 1);
+  directory.dispose();
+  assert.equal(clock.pendingCount(), 0, "dispose clears the light-summary timer");
+  assert.equal(host.released(), 1);
 });

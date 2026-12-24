@@ -5376,6 +5376,154 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
   await page.close();
 });
 
+// RWS-01 (dispatch 207-B): the complete directory subscription can degrade
+// while the light useAgents projection keeps updating. The browser double now
+// separates those two real host channels so the worst-case ordering is
+// reproducible: retained complete snapshot is stale, light row is newer or new.
+test('RWS-01 degraded directory: a newer light submission/resolution clears orange even though the retained complete snapshot still looks pending', { timeout: 60000 }, async () => {
+  const warning = 'rgb(217, 119, 6)';
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  const staleAt = iso(now - 60_000);
+  const freshAt = iso(now - 1_000);
+  const project = makeProject('p-rws01-a', '降级恢复项目');
+  const ws = makeWorkspace(project, 'w-rws01-a', 'running', { title: '降级恢复工作区', lastPromptAt: iso(now - 120_000) });
+  const pendingMeta = r50PendingMeta(now + 3_600_000);
+  const completeA = makeAgent(ws, 'rws01-a', {
+    title: '降级恢复会话', status: 'running', updatedAt: staleAt, lastActivityAt: staleAt, metadata: pendingMeta,
+  });
+  const submittedMeta = r50PendingMeta(now + 3_600_000, {
+    submission: { action: 'submit', selectedIds: ['yes'], messageId: 'msg-rws01', submittedAt: now, sendFailed: true },
+  });
+  const lightSubmitted = { ...completeA, updatedAt: freshAt, lastActivityAt: freshAt, metadata: submittedMeta };
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [{ ...completeA }],
+      // The complete directory deliberately stays on the old pending snapshot.
+      fullAgents: [completeA],
+    },
+  });
+  await page.getByRole('button', { name: /^打开会话 降级恢复会话，需处理，/ }).waitFor({ state: 'visible' });
+  let wsVisual = await readR50WorkspaceVisual(page, '降级恢复工作区');
+  assert.equal(wsVisual.glyph, 'AlertCircle');
+  assert.equal(wsVisual.glyphColor, warning);
+
+  // Complete directory degrades: live subscription errors, retained snapshot stays old, retries fail.
+  await page.evaluate(() => window.fixture.failFullAgents());
+  await page.waitForFunction(() => window.fixture.agentApi.subscriptions.every((record) => record.released));
+  const degraded = await page.evaluate(() => ({
+    error: window.fixture.fullAgentsError,
+    completeMetadata: window.fixture.fullAgents[0].metadata['session-workbench-choices'].cards['card-1'].submission,
+  }));
+  assert.ok(degraded.error, 'complete directory is in degraded/retry state');
+  assert.equal(degraded.completeMetadata, null, 'retained complete snapshot still has the old unsubmitted pending card');
+
+  // Only the light projection advances with the real host metadata after submit (sendFailed:true).
+  await page.evaluate((agents) => window.fixture.updateLightAgents(agents), [lightSubmitted]);
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 降级恢复会话，运行中，')), null, { timeout: 4000 });
+  assert.equal(await page.getByRole('button', { name: /^打开会话 降级恢复会话，需处理，/ }).count(), 0, 'stale complete pending metadata must never re-promote an already submitted light row');
+  const restored = await readSessionVisual(page, '降级恢复会话');
+  assert.ok(restored.aria.startsWith('打开会话 降级恢复会话，运行中，'), `restored native running aria: ${restored.aria}`);
+  assert.equal(restored.alertColor, null, 'orange warning glyph is gone after the light submission');
+  assert.equal(restored.icons.includes('AlertCircle'), false);
+  assert.equal(restored.spinner, 1, 'native running spinner is restored');
+  wsVisual = await readR50WorkspaceVisual(page, '降级恢复工作区');
+  assert.ok(wsVisual.aria.startsWith('打开工作区 降级恢复工作区，运行中，1 个活跃，共 1 个会话'), `workspace returns to native running: ${wsVisual.aria}`);
+  assert.equal(wsVisual.glyph, null, 'workspace warning glyph is gone');
+  assert.equal(wsVisual.spinner, true, 'workspace native running spinner is restored');
+  assert.equal(wsVisual.glyphColor === warning, false);
+  // The complete snapshot was never refreshed: only the shared authority decision changed the outcome.
+  const stillDegraded = await page.evaluate(() => ({
+    error: window.fixture.fullAgentsError,
+    completeMetadata: window.fixture.fullAgents[0].metadata['session-workbench-choices'].cards['card-1'].submission,
+  }));
+  assert.deepEqual(stillDegraded, degraded, 'worst-case ordering is preserved: complete is still the retained old pending snapshot');
+  assert.deepEqual(errors, [], 'no page errors in RWS-01 stale-complete recovery');
+  await page.close();
+});
+
+test('RWS-01 degraded directory: a new pending card that exists only in the light projection lights orange and auto-expires by the single directory timer without any refreshed complete snapshot', { timeout: 60000 }, async () => {
+  const warning = 'rgb(217, 119, 6)';
+  const runningColor = 'rgb(37, 99, 235)';
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  const expiresAt = now + 6000;
+  const project = makeProject('p-rws01-b', '降级新增项目');
+  const ws = makeWorkspace(project, 'w-rws01-b', 'running', { title: '降级新增工作区', lastPromptAt: iso(now - 120_000) });
+  const newPending = makeAgent(ws, 'rws01-new', {
+    title: '降级新建待确认', status: 'running', updatedAt: iso(now - 500), lastActivityAt: iso(now - 500), metadata: r50PendingMeta(expiresAt),
+  });
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [],
+      // The complete directory is empty and will stay stale/empty through the whole flow.
+      fullAgents: [],
+    },
+  });
+  await page.waitForFunction(() => window.fixture.agentApi.subscriptions.length === 1 && Boolean(window.fixture.agentApi.subscriptions[0].observer));
+  await page.evaluate(() => window.fixture.failFullAgents());
+  await page.waitForFunction(() => window.fixture.agentApi.subscriptions.every((record) => record.released));
+  const before = await page.evaluate(() => ({
+    error: window.fixture.fullAgentsError,
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    fullAgents: window.fixture.fullAgents.length,
+  }));
+  assert.ok(before.error);
+  assert.equal(before.fullAgents, 0, 'complete directory never saw the new agent');
+
+  // The light projection learns about a brand-new pending top-level session while complete is degraded.
+  await page.evaluate((agents) => window.fixture.updateLightAgents(agents), [newPending]);
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 降级新建待确认，需处理，')), null, { timeout: 4000 });
+  let pendingRow = await readSessionVisual(page, '降级新建待确认');
+  assert.ok(pendingRow.aria.startsWith('打开会话 降级新建待确认，需处理，'), `light-only pending card is orange needs_input: ${pendingRow.aria}`);
+  assert.equal(pendingRow.alertColor, warning, 'light-only pending card uses the official orange warning glyph');
+  assert.equal(pendingRow.icons.includes('AlertCircle'), true);
+  let wsVisual = await readR50WorkspaceVisual(page, '降级新增工作区');
+  assert.ok(wsVisual.aria.startsWith('打开工作区 降级新增工作区，等待输入，1 个活跃，共 1 个会话'), `workspace rolls up light-only pending: ${wsVisual.aria}`);
+  assert.equal(wsVisual.glyph, 'AlertCircle');
+  assert.equal(wsVisual.glyphColor, warning);
+
+  // No complete snapshot/update ever arrives; the single directory timer must still expire the light summary.
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 降级新建待确认，运行中，')), null, { timeout: 15000 });
+  const elapsedAtExpiry = Date.now();
+  assert.ok(elapsedAtExpiry >= expiresAt - 50, `light-summary auto-expiry did not fire before expiresAt (${elapsedAtExpiry - expiresAt}ms offset)`);
+  pendingRow = await readSessionVisual(page, '降级新建待确认');
+  assert.ok(pendingRow.aria.startsWith('打开会话 降级新建待确认，运行中，'), `expired light-only pending restores native running: ${pendingRow.aria}`);
+  assert.equal(pendingRow.alertColor, null, 'orange warning glyph is gone after light-summary expiry');
+  assert.equal(pendingRow.icons.includes('AlertCircle'), false);
+  assert.equal(pendingRow.spinner, 1, 'native running spinner is restored after expiry');
+  assert.equal(pendingRow.spinnerColor, runningColor);
+  wsVisual = await readR50WorkspaceVisual(page, '降级新增工作区');
+  assert.ok(wsVisual.aria.startsWith('打开工作区 降级新增工作区，运行中，1 个活跃，共 1 个会话'), `workspace restores native running after light-summary expiry: ${wsVisual.aria}`);
+  assert.equal(wsVisual.glyph, null);
+  assert.equal(wsVisual.spinner, true);
+  assert.equal(wsVisual.spinnerColor, runningColor);
+  const after = await page.evaluate(() => ({
+    error: window.fixture.fullAgentsError,
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    fullAgents: window.fixture.fullAgents.length,
+  }));
+  assert.ok(after.error, 'complete directory stayed degraded through the whole flow');
+  assert.equal(after.fullAgents, 0, 'complete directory still never saw the agent');
+  assert.equal(after.subscriptions, before.subscriptions, 'expiry timer alone never opened another complete subscription');
+  assert.deepEqual(errors, [], 'no page errors in RWS-01 light-only pending lifecycle');
+  await page.close();
+});
+
 function agentRefFor(hostId, id) {
   return { kind: 'agent', key: JSON.stringify([hostId, id]), hostId, id };
 }

@@ -1,7 +1,11 @@
 /** R67: rename one session exclusively through this host's official public `paseo agent update` CLI. */
 import { existsSync } from "node:fs";
 import { posix, win32 } from "node:path";
-import { execCommand as sdkExecCommand } from "@getpaseo/plugin/server";
+import type { ChildProcess } from "node:child_process";
+import {
+  spawnProcess as sdkSpawnProcess,
+  terminateProcess as sdkTerminateProcess,
+} from "@getpaseo/plugin/server";
 import { isValidSessionAgentId, normalizeSessionRenameTitle, type RenameSessionRpcOutput } from "../shared/session-rename.ts";
 
 export const SESSION_RENAME_TIMEOUT_MS = 12_000;
@@ -13,6 +17,170 @@ export type RenameCommandExecutor = (
   args: string[],
   options: { timeout: number; maxBuffer: number; shell: false; windowsHide: true },
 ) => Promise<RenameCommandExecutorResult>;
+
+export interface RenameProcessRuntime {
+  readonly spawnProcess?: typeof sdkSpawnProcess;
+  readonly terminateProcess?: typeof sdkTerminateProcess;
+}
+
+function renameAbortError(reason: "timeout" | "maxBuffer"): Error {
+  return Object.assign(
+    new Error(reason === "timeout" ? "paseo agent update timed out" : "paseo agent update exceeded the output buffer"),
+    {
+      killed: true,
+      signal: "SIGKILL",
+      code: reason === "timeout" ? "ETIMEDOUT" : "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+    },
+  );
+}
+
+/**
+ * RWS-02 / dispatch 207-B: own the child process lifecycle instead of SDK
+ * `execCommand` (Node execFile only kills the direct `cmd.exe` on Windows and
+ * leaves the real `Paseo.exe` grandchild running). Launch through the SDK
+ * `spawnProcess` wrapper so Windows `.cmd` shims still use the official
+ * `cmd.exe /d /s /c` quoting path, enforce our own stdout/stderr 1 MiB cap and
+ * 12 s timeout, and on either limit terminate the ENTIRE process tree through
+ * the SDK `terminateProcess` (Windows `taskkill /PID <pid> /T /F`), wait for
+ * the child to actually exit, then reject with a killed/timeout error. A late
+ * grandchild can therefore never finish the rename after the UI already said
+ * "timeout, result unknown".
+ */
+export async function runRenameCommand(
+  command: string,
+  args: string[],
+  options: { timeout: number; maxBuffer: number; shell: false; windowsHide: true },
+  runtime: RenameProcessRuntime = {},
+): Promise<RenameCommandExecutorResult> {
+  const spawn = runtime.spawnProcess ?? sdkSpawnProcess;
+  const terminate = runtime.terminateProcess ?? sdkTerminateProcess;
+  const maxBuffer = options.maxBuffer;
+  return await new Promise<RenameCommandExecutorResult>((resolve, reject) => {
+    let child: ChildProcess;
+    try {
+      child = spawn(command, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let aborting: "timeout" | "maxBuffer" | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const onStdout = (chunk: Buffer): void => {
+      if (settled || aborting) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxBuffer) {
+        abort("maxBuffer");
+        return;
+      }
+      stdoutChunks.push(chunk);
+    };
+    const onStderr = (chunk: Buffer): void => {
+      if (settled || aborting) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > maxBuffer) {
+        abort("maxBuffer");
+        return;
+      }
+      stderrChunks.push(chunk);
+    };
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      child.stdout?.removeListener("data", onStdout);
+      child.stderr?.removeListener("data", onStderr);
+    };
+    const settleResolve = (value: RenameCommandExecutorResult): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const settleReject = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const waitForExit = (): Promise<void> => {
+      if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+      return new Promise<void>((done) => {
+        let guard: ReturnType<typeof setTimeout> | null = null;
+        const finish = (): void => {
+          if (guard !== null) {
+            clearTimeout(guard);
+            guard = null;
+          }
+          child.removeListener("exit", finish);
+          child.removeListener("close", finish);
+          done();
+        };
+        child.once("exit", finish);
+        child.once("close", finish);
+        // taskkill /T /F normally settles the exit event within milliseconds;
+        // this bounded guard only prevents an unkillable OS handle from hanging forever.
+        guard = setTimeout(finish, 5000);
+      });
+    };
+    const abort = (reason: "timeout" | "maxBuffer"): void => {
+      if (settled || aborting) return;
+      aborting = reason;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      void (async () => {
+        try {
+          await terminate(child, "SIGKILL");
+        } catch {
+          // Last-resort direct kill if taskkill itself failed; still wait below.
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // The process may already have exited between the check and kill.
+          }
+        }
+        await waitForExit();
+        settleReject(renameAbortError(reason));
+      })();
+    };
+
+    child.stdout?.on("data", onStdout);
+    child.stderr?.on("data", onStderr);
+    child.once("error", (error) => {
+      if (aborting) return;
+      settleReject(error);
+    });
+    child.once("close", (code, signal) => {
+      if (settled || aborting) return;
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (code === 0) {
+        settleResolve({ stdout, stderr });
+        return;
+      }
+      settleReject(Object.assign(new Error(`paseo agent update exited with code ${String(code)}`), {
+        code,
+        killed: false,
+        signal,
+        stdout,
+        stderr,
+      }));
+    });
+    timer = setTimeout(() => abort("timeout"), options.timeout);
+  });
+}
 
 export interface ResolvePaseoCliOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -156,7 +324,7 @@ export async function renameSessionOnHost(options: RenameSessionOnHostOptions): 
   if (isWindowsCmdInvocation(command, platform) && normalized.title.includes('"')) {
     return fail("windows_cmd_quote", WINDOWS_CMD_QUOTE_MESSAGE);
   }
-  const exec = options.exec ?? (sdkExecCommand as unknown as RenameCommandExecutor);
+  const exec: RenameCommandExecutor = options.exec ?? runRenameCommand;
   const args = buildOfficialAgentUpdateArgs(options.agentId, normalized.title);
   try {
     const result = await exec(command, args, {

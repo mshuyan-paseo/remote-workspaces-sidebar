@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MAX_SESSION_TITLE_CHARS, isValidSessionAgentId, normalizeSessionRenameTitle, sessionRenameDraftState } from "../shared/session-rename.ts";
 import { buildOfficialAgentUpdateArgs, classifyRenameFailure, renameSessionOnHost, resolvePaseoCliPath, SESSION_RENAME_TIMEOUT_MS } from "../server/session-rename.ts";
 import { executeSessionRename, getRenameRpcPoolEntries, registerRenameRpcExecutor } from "../client/rename-rpc-pool.ts";
@@ -127,4 +130,119 @@ test("R67 session-rename: target-host-only routing uses exact executor, no relay
   assert.equal(unknownRpc.code, "unsupported");
   assert.equal(HAS_RENAME.test("Unknown plugin rpc"), true);
   reg1.unregister(); reg2.unregister(); assert.equal(getRenameRpcPoolEntries(root).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// RWS-02 (dispatch 207-B): real Windows .cmd -> grandchild process tree.
+// No fake exec: a real temp paseo.cmd launches a real node.exe child that writes
+// its own PID and plans a delayed side effect. The default production runner
+// must terminate the WHOLE tree through taskkill /T /F, wait for exit, and only
+// then report timeout/unknown; the grandchild must be dead and its delayed
+// marker must never appear.
+// ---------------------------------------------------------------------------
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const windowsRealTree = { skip: process.platform !== "win32", timeout: 40000 };
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function makeRenameTreeFixture(t, { flood = false } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "rws-207b-rename-tree-"));
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort test temp cleanup */ } });
+  const pidFile = join(dir, "grandchild.pid");
+  const markFile = join(dir, "late-side-effect.marker");
+  const scriptPath = join(dir, flood ? "grandchild-flood.mjs" : "grandchild.mjs");
+  const body = flood
+    ? [
+        "import { writeFileSync } from 'node:fs';",
+        "writeFileSync(process.env.RWS_TEST_PID_FILE, String(process.pid));",
+        "setTimeout(() => { writeFileSync(process.env.RWS_TEST_MARK_FILE, 'late'); }, 3500);",
+        "const chunk = 'x'.repeat(65536);",
+        "for (let i = 0; i < 48; i += 1) process.stdout.write(chunk);",
+        "setInterval(() => {}, 1000);",
+      ].join("\n")
+    : [
+        "import { writeFileSync } from 'node:fs';",
+        "writeFileSync(process.env.RWS_TEST_PID_FILE, String(process.pid));",
+        "setTimeout(() => { writeFileSync(process.env.RWS_TEST_MARK_FILE, 'late'); }, 3500);",
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
+  writeFileSync(scriptPath, body, "utf8");
+  // Real Windows batch shim shaped like the installed resources/bin/paseo.cmd:
+  // cmd.exe stays the direct child and the actual CLI runs as a node.exe grandchild.
+  const cmdPath = join(dir, "paseo.cmd");
+  writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}"\r\n`, "utf8");
+  return { dir, pidFile, markFile, cmdPath };
+}
+
+async function withTreeEnv(fixture, run) {
+  const previousPid = process.env.RWS_TEST_PID_FILE;
+  const previousMark = process.env.RWS_TEST_MARK_FILE;
+  process.env.RWS_TEST_PID_FILE = fixture.pidFile;
+  process.env.RWS_TEST_MARK_FILE = fixture.markFile;
+  try {
+    return await run();
+  } finally {
+    if (previousPid === undefined) delete process.env.RWS_TEST_PID_FILE;
+    else process.env.RWS_TEST_PID_FILE = previousPid;
+    if (previousMark === undefined) delete process.env.RWS_TEST_MARK_FILE;
+    else process.env.RWS_TEST_MARK_FILE = previousMark;
+  }
+}
+
+test("RWS-02 real Windows process tree: rename timeout kills cmd.exe AND its node.exe grandchild, waits for exit and returns timeout/unknown with no delayed side effect", windowsRealTree, async (t) => {
+  const fixture = makeRenameTreeFixture(t);
+  const startedAt = Date.now();
+  const result = await withTreeEnv(fixture, () => renameSessionOnHost({
+    agentId: ID,
+    title: "整树终止回归",
+    env: { PASEO_CLI: fixture.cmdPath },
+    exists: () => true,
+    timeoutMs: 1500,
+  }));
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "timeout", `timeout returns structured timeout result: ${JSON.stringify(result)}`);
+  assert.equal(result.outcomeUnknown, true, "timeout never claims the rename failed cleanly; result is unknown");
+  assert.match(result.message, /结果未知.*未自动重发/);
+  assert.ok(elapsedMs >= 1400 && elapsedMs < 8000, `timeout fired at the configured budget and returned promptly after tree kill (${elapsedMs}ms)`);
+  assert.ok(existsSync(fixture.pidFile), "the real node.exe grandchild started and wrote its PID through the .cmd shim");
+  const grandchildPid = Number.parseInt(readFileSync(fixture.pidFile, "utf8"), 10);
+  assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, `valid grandchild PID (${grandchildPid})`);
+  assert.notEqual(grandchildPid, process.pid);
+  assert.equal(processAlive(grandchildPid), false, `grandchild PID ${grandchildPid} must already be dead when the timeout result returns (whole-tree termination waited for exit)`);
+  const waitUntil = startedAt + 4200;
+  if (Date.now() < waitUntil) await sleep(waitUntil - Date.now());
+  assert.equal(existsSync(fixture.markFile), false, "the orphaned grandchild's delayed side effect never ran after timeout");
+  assert.equal(processAlive(grandchildPid), false, "grandchild stays dead after the delayed-side-effect window");
+});
+
+test("RWS-02 real Windows process tree: stdout exceeding the 1 MiB cap terminates the whole tree, waits for exit and returns timeout/unknown before the 8s timeout", windowsRealTree, async (t) => {
+  const fixture = makeRenameTreeFixture(t, { flood: true });
+  const startedAt = Date.now();
+  const result = await withTreeEnv(fixture, () => renameSessionOnHost({
+    agentId: ID,
+    title: "超缓冲整树终止",
+    env: { PASEO_CLI: fixture.cmdPath },
+    exists: () => true,
+    timeoutMs: 8000,
+  }));
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "timeout", `buffer overflow maps to timeout/unknown: ${JSON.stringify(result)}`);
+  assert.equal(result.outcomeUnknown, true);
+  assert.ok(elapsedMs < 6000, `buffer overflow aborted long before the 8s timeout budget (${elapsedMs}ms)`);
+  assert.ok(existsSync(fixture.pidFile), "the flooding node.exe grandchild wrote its PID");
+  const grandchildPid = Number.parseInt(readFileSync(fixture.pidFile, "utf8"), 10);
+  assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+  assert.equal(processAlive(grandchildPid), false, `grandchild PID ${grandchildPid} must be dead after buffer-overflow tree termination`);
+  const waitUntil = startedAt + 4200;
+  if (Date.now() < waitUntil) await sleep(waitUntil - Date.now());
+  assert.equal(existsSync(fixture.markFile), false, "flooding grandchild's delayed side effect never ran");
 });
