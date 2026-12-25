@@ -998,6 +998,160 @@ test("R101 silent reconnect: server updates buffered immediately behind the re-d
   directory.dispose();
 });
 
+// R101 r3 (dispatch 240-I): synchronous reentrancy. A subscriber / onChange may
+// call dispose() inside notify(); every step after a possible notify must stop
+// writing to the destroyed directory, private bookkeeping included.
+test("R101 dispose reentrancy: disposing synchronously from the first-load live notification leaves states empty and never notifies or writes again", async () => {
+  const { host, api } = createOwnedSubscriptionHost("h1", [
+    agent("fresh-1", { status: "running", updatedAt: at(5) }),
+    agent("fresh-2", { status: "running", updatedAt: at(5) }),
+    agent("fresh-3", { status: "running", updatedAt: at(5) }),
+  ]);
+  const clock = createFakeScheduler();
+  let directory;
+  let notifications = 0;
+  directory = new OfficialAgentStateDirectory({
+    getClient: () => api,
+    pageLimit: 2,
+    scheduler: clock.scheduler,
+    onChange: () => {
+      notifications += 1;
+      if (notifications === 1) directory.dispose();
+    },
+  });
+  directory.setOnlineHosts(["h1"]);
+  await flush();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  assert.equal(notifications, 1, "dispose inside the first-load live notification stops the baseline: no second notify from applying the snapshot");
+  assert.equal(host.records.length, 1);
+  assert.equal(host.records[0].released, true, "the retained subscription was released synchronously");
+  assert.equal(host.releases, 1);
+  assert.equal(host.calls.length, 1, "no cursor page was requested after disposal");
+  assert.equal(directory.isHostLive("h1"), false);
+  assert.equal(directory.states.size, 0, "runBaseline must not write the first snapshot into fullStates after synchronous dispose");
+  assert.equal(directory.fullStates.size, 0);
+  assert.equal(directory.liveHostIds.size, 0);
+  assert.equal(directory.completeBaselineHostIds.size, 0);
+  assert.equal(directory.consecutiveFailures.size, 0);
+  assert.equal(directory.desiredHostIds.size, 0);
+  assert.equal(directory.hosts.size, 0);
+  assert.equal(directory.retryTimers.size, 0);
+  assert.equal(directory.lightStates.size, 0);
+  assert.deepEqual(clock.pendingDelays(), []);
+  assert.equal(clock.pendingCount(), 0);
+  directory.dispose();
+});
+
+test("R101 dispose reentrancy: disposing synchronously from the atomic commit notification leaves every private set and public state empty", async () => {
+  const { host, api } = createOwnedSubscriptionHost("h1", [
+    agent("a", { status: "running", updatedAt: at(10) }),
+    agent("b", { status: "running", updatedAt: at(10) }),
+  ]);
+  const clock = createFakeScheduler();
+  let directory;
+  let notifications = 0;
+  let disposeOnNotify = false;
+  directory = new OfficialAgentStateDirectory({
+    getClient: () => api,
+    pageLimit: 2,
+    scheduler: clock.scheduler,
+    onChange: () => {
+      notifications += 1;
+      if (disposeOnNotify) {
+        disposeOnNotify = false;
+        directory.dispose();
+      }
+    },
+  });
+  directory.setOnlineHosts(["h1"]);
+  await flush();
+  assert.deepEqual(stateIds(directory), ["a", "b"]);
+  assert.equal(directory.completeBaselineHostIds.has("h1"), true, "initial load completed a full baseline");
+  const record = host.activeRecord;
+  assert.ok(record);
+  assert.equal(host.releases, 0);
+
+  notifications = 0;
+  disposeOnNotify = true;
+  host.disconnect(record);
+  host.setAgents([
+    agent("a", { status: "running", updatedAt: at(1) }),
+    agent("c", { status: "running", updatedAt: at(1) }),
+  ]);
+  host.reconnect(record);
+  await flush();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  assert.equal(notifications, 1, "the atomic commit notified once; dispose inside it suppressed every later publication");
+  assert.equal(directory.states.size, 0, "public states are empty after dispose");
+  assert.equal(directory.fullStates.size, 0);
+  assert.equal(directory.liveHostIds.size, 0);
+  assert.equal(directory.isHostLive("h1"), false);
+  assert.equal(directory.hasSubscription("h1"), false);
+  assert.equal(directory.completeBaselineHostIds.size, 0, "runBaseline must not re-add the host to completeBaselineHostIds after dispose cleared it inside commit notify");
+  assert.equal(directory.consecutiveFailures.size, 0);
+  assert.equal(directory.desiredHostIds.size, 0);
+  assert.equal(directory.hosts.size, 0);
+  assert.equal(directory.retryTimers.size, 0);
+  assert.equal(directory.lightStates.size, 0);
+  assert.equal(host.records.length, 1, "no new connection or retry was opened after dispose");
+  assert.equal(host.releases, 1);
+  assert.equal(record.released, true);
+  assert.deepEqual(clock.pendingDelays(), []);
+  assert.equal(clock.pendingCount(), 0);
+});
+
+test("R101 dispose reentrancy: disposing synchronously from the offline invalidation notification leaves no stale desired host or timer", async () => {
+  const first = createOwnedSubscriptionHost("h1", [agent("a", { status: "running", updatedAt: at(5) })]);
+  const second = createOwnedSubscriptionHost("h2", [agent("b", { status: "running", updatedAt: at(5) })]);
+  const clock = createFakeScheduler();
+  let directory;
+  let notifications = 0;
+  let disposeOnNotify = false;
+  directory = new OfficialAgentStateDirectory({
+    getClient: (serverId) => (serverId === "h1" ? first.api : second.api),
+    scheduler: clock.scheduler,
+    onChange: () => {
+      notifications += 1;
+      if (disposeOnNotify) {
+        disposeOnNotify = false;
+        directory.dispose();
+      }
+    },
+  });
+  directory.setOnlineHosts(["h1", "h2"]);
+  await flush();
+  assert.equal(directory.isHostLive("h1"), true);
+  assert.equal(directory.isHostLive("h2"), true);
+  assert.equal(first.host.releases, 0);
+  assert.equal(second.host.releases, 0);
+
+  notifications = 0;
+  disposeOnNotify = true;
+  // h1 leaves the desired set, h2 stays. The offline invalidation notify synchronously disposes the directory.
+  directory.setOnlineHosts(["h2"]);
+  await flush();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  assert.equal(notifications, 1, "the batch offline invalidation notified once before synchronous dispose");
+  assert.equal(first.host.releases, 1, "the offline host was released");
+  assert.equal(second.host.releases, 1, "dispose released the still-desired host synchronously");
+  assert.equal(first.host.records.length, 1);
+  assert.equal(second.host.records.length, 1);
+  assert.equal(directory.states.size, 0);
+  assert.equal(directory.fullStates.size, 0);
+  assert.equal(directory.desiredHostIds.size, 0, "setOnlineHosts must not re-add h2 to desiredHostIds after dispose cleared the set inside notify");
+  assert.equal(directory.hosts.size, 0);
+  assert.equal(directory.retryTimers.size, 0);
+  assert.equal(directory.consecutiveFailures.size, 0);
+  assert.equal(directory.completeBaselineHostIds.size, 0);
+  assert.equal(directory.isHostLive("h1"), false);
+  assert.equal(directory.isHostLive("h2"), false);
+  assert.deepEqual(clock.pendingDelays(), []);
+  assert.equal(clock.pendingCount(), 0);
+});
+
 test("R101 silent reconnect: a directory change that moves a later row ahead of the updated_at keyset cursor is omitted by pagination and filled by the realtime update", async () => {
   const h = harness([
     agent("old-1", { status: "running", updatedAt: at(10) }),

@@ -531,7 +531,11 @@ export class OfficialAgentStateDirectory {
       this.lastSubscriberClockRefreshAtMs = notifiedNow;
     }
     this.onChange?.();
-    for (const listener of [...this.listeners]) listener();
+    for (const listener of [...this.listeners]) {
+      // A synchronous listener may dispose the directory for later listeners.
+      if (this.disposed) break;
+      listener();
+    }
   }
 
   private clearPendingChoicesTimer(): void {
@@ -675,13 +679,20 @@ export class OfficialAgentStateDirectory {
   setOnlineHosts(hostIds: readonly string[]): void {
     if (this.disposed) return;
     const desired = new Set(hostIds.filter((id) => typeof id === "string" && id.length > 0));
+    let stoppedLive = false;
     for (const hostId of [...this.desiredHostIds]) {
       if (desired.has(hostId)) continue;
       this.desiredHostIds.delete(hostId);
       this.clearRetryTimer(hostId);
       this.consecutiveFailures.delete(hostId);
       const connection = this.hosts.get(hostId);
-      if (connection) this.stopConnection(connection);
+      if (connection) {
+        // R101 r3: defer the invalidation notify until the whole desired-set
+        // transition is consistent, so a synchronous dispose()/setOnlineHosts()
+        // inside notify cannot race the remaining loop iterations above.
+        const wasLive = this.stopConnection(connection, false);
+        if (wasLive) stoppedLive = true;
+      }
     }
     for (const hostId of desired) {
       if (!this.desiredHostIds.has(hostId)) {
@@ -690,6 +701,7 @@ export class OfficialAgentStateDirectory {
       }
       if (!this.hosts.has(hostId) && !this.retryTimers.has(hostId)) this.connectHost(hostId);
     }
+    if (stoppedLive && !this.disposed) this.notify();
   }
 
   /** Releases transport resources for one actual connection; does not touch desired online state. */
@@ -745,12 +757,12 @@ export class OfficialAgentStateDirectory {
 
   private async startConnection(connection: HostConnection): Promise<void> {
     const generation = (connection.generation += 1);
-      const initialToken = {};
-      connection.baselineToken = initialToken;
-      const hostId = connection.hostId;
-      // R101 r2: only a host that already owns a complete baseline stages atomically.
-      // The very first load (never completed) keeps page-by-page incremental display.
-      const staged = this.completeBaselineHostIds.has(hostId);
+    const initialToken = {};
+    connection.baselineToken = initialToken;
+    const hostId = connection.hostId;
+    // R101 r2: only a host that already owns a complete baseline stages atomically.
+    // The very first load (never completed) keeps page-by-page incremental display.
+    const staged = this.completeBaselineHostIds.has(hostId);
     try {
       const client = this.getClient(hostId);
       const first = await client.agents.list(this.listOptions(true));
@@ -803,6 +815,9 @@ export class OfficialAgentStateDirectory {
       connection.unsubscribe = unsubscribe;
       // Validity changed (false→true) even if a snapshot happens to be empty.
       this.notify();
+      // R101 r3: a synchronous onChange/listener may have disposed this directory
+      // or replaced/stopped this connection inside notify().
+      if (!this.isCurrentBaseline(connection, generation, initialToken)) return;
       await this.runBaseline(connection, generation, initialToken, first.entries, first.pageInfo, staged);
     } catch {
       // A page rejection from a superseded baseline generation is stale noise:
@@ -887,6 +902,9 @@ export class OfficialAgentStateDirectory {
     const hostId = connection.hostId;
     const stagedEntries = staged ? new Map<string, OfficialAgentSnapshot>() : null;
     try {
+      // R101 r3: never write to a disposed/superseded generation, even if called
+      // synchronously after a notify() that re-entered dispose() or setOnlineHosts().
+      if (!this.isCurrentBaseline(connection, generation, token)) return;
       if (!Array.isArray(entries)) throw new Error(`agents.list snapshot entries missing for ${hostId}`);
       const snapshotEntries: readonly OfficialAgentListEntry[] = entries;
       connection.sawBaseline = true;
@@ -899,6 +917,8 @@ export class OfficialAgentStateDirectory {
         }
       } else {
         this.applySnapshotEntries(connection, snapshotEntries);
+        // applySnapshotEntries() may notify synchronously; re-check before touching anything else.
+        if (!this.isCurrentBaseline(connection, generation, token)) return;
       }
       let pageInfo = initialPageInfo;
       let pages = 1;
@@ -911,7 +931,11 @@ export class OfficialAgentStateDirectory {
         if (!this.isCurrentBaseline(connection, generation, token)) return;
         if (!Array.isArray(page.entries)) throw new Error(`agents.list page entries missing for ${hostId}`);
         if (stagedEntries) this.stagePageEntries(connection, stagedEntries, page.entries);
-        else this.applyPageEntries(connection, page.entries);
+        else {
+          this.applyPageEntries(connection, page.entries);
+          // applyPageEntries() may notify synchronously; stop if the directory/connection changed underneath us.
+          if (!this.isCurrentBaseline(connection, generation, token)) return;
+        }
         pageInfo = page.pageInfo;
         pages += 1;
       }
@@ -923,6 +947,10 @@ export class OfficialAgentStateDirectory {
         // First complete baseline success: only now remove rows absent from the new directory.
         this.cleanupAbsentSnapshots(hostId, connection.observedAgentIds);
       }
+      // commitRebaseline()/cleanupAbsentSnapshots() may notify synchronously and the
+      // callback may dispose() or offline/replace this host. Only a still-current
+      // generation may record completion bookkeeping.
+      if (!this.isCurrentBaseline(connection, generation, token)) return;
       this.completeBaselineHostIds.add(hostId);
       this.consecutiveFailures.delete(hostId);
     } catch {
