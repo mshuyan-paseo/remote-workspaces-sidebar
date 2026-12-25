@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.12.8（2026-12-25）
 
 > 发布说明：以下 R101（r1 静默重连 + r2/r3 复审收口）随 `v0.12.8` 正式发布。各 r2/r3 条目中的“dev 本地提交/只推 `origin/dev`/版本保持 `0.12.7`/不推送、不发版”均为发布前的时点状态；2026-12-25 由 `Release v0.12.8` 发布提交正式发布并同步 `dev`、`main` 与附注标签 `v0.12.8`。
 
