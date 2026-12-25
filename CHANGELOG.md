@@ -2,7 +2,9 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased（2026-12-25，dev 本地提交，版本号保持已发布 `0.12.7`；不推送、不发版）
+## Unreleased
+
+> 发布说明：以下 R101（r1 静默重连 + r2/r3 复审收口）随 `v0.12.8` 正式发布。各 r2/r3 条目中的“dev 本地提交/只推 `origin/dev`/版本保持 `0.12.7`/不推送、不发版”均为发布前的时点状态；2026-12-25 由 `Release v0.12.8` 发布提交正式发布并同步 `dev`、`main` 与附注标签 `v0.12.8`。
 
 ### 派单 240-I（R101 + r2 复审收口）：静默重连后同一订阅再次投递快照——新一代权威基线与统一原子重建
 
@@ -11,7 +13,7 @@
 - **测试与先红后绿**：`tests/r101-silent-reconnect.test.mjs` 扩至 13 条（OwnedSubscriptions 形状替身：无 error 静默断线、同一 observer 再投递快照；重连轮换服务端 `subscriptionId`；`updated_at DESC` 键集游标；快照后立即投递的服务端缓冲更新）。r2 在 `5ada4b6` 旧生产代码上先跑：R101 新回归“失败重试再次失败不得混入 n1/n2”失败（实测 `n1,n2,o1,o2,o3`，期望仅 `o1,o2,o3`），既有 `r9-reconnect` 改写后的 error 后重建用例同时失败（实测 `new-1,new-2,old-1,old-2,old-3`），联合 20 条中 18 通过、2 失败；修复后 R101 定向 13/13 绿、联合 `r101+r9+status-rollup+r50-pending-choices` 39/39 绿。r2 新增用例覆盖：失败重试仍原子不混数据；从未有完整基线时首次加载逐页显示与中途失败重试行为；旧代迟到分页拒绝不得释放当前连接/通知/重排重试；新代已提交后旧代才成功被丢弃；快照后缓冲更新立即生效并压过暂存旧页；目录变化使后页行移到键集游标前方而被分页漏掉、由实时更新补齐。**变异验证**：删除 `catch` 中旧代 token 校验 → 迟到拒绝用例 1/1 红（当前连接被误失效）；删除成功路径两处旧代 token 校验 → 旧代成功后到用例 1/1 红（旧代覆盖新代状态）；强制新建连 `staged=false` → 原子重建两用例 2 失败（复现混入 `n1,n2,o1,o2,o3`），恢复源文件后全部转绿。`tests/browser/host.jsx` 同步改为真实键集游标、重连轮换 `subscriptionId`、支持快照后缓冲更新并记录 `cursorPages`；`tests/browser/ui.test.mjs` R101 真实 Chromium 用例扩至 7 条（新增缓冲更新即时生效、键集漏项由实时补齐两例，原 5 条同步适配轮换 ID 与键集游标），定向 7/7 绿。
 - **文档与证据**：`OVERVIEW.md` 现时态补充统一原子重建与首次加载例外；`REQUIREMENTS.md` 顶栏最后更新、REQ-07 第 4 条、REQ-14 与绑定同步 r2 行为，REQ-14 绑定扩至 20 条（13 条单测 + 7 条真实浏览器）并同步更新 r9 1 条绑定标题，明确“失败保留旧完整基线、首次无完整基线时增量重试”的边界。r2 红/绿/变异日志见 `artifacts/self-check-240/rws-240i-r2/`，r1 证据见 `artifacts/self-check-240/rws-240i/`（均不入 Git）。
 
-### 派单 240-I-r3（R101 复审收口）：同步重入 `dispose()` 后停止一切陈旧写入（基于 `512f9af`，`dev` 追加提交只推 `origin/dev`，版本保持 `0.12.7`）
+### 派单 240-I-r3（R101 复审收口）：同步重入 `dispose()` 后停止一切陈旧写入（基于 `512f9af`；发布前在 `dev` 本地提交，已随 `v0.12.8` 正式发布）
 
 - **修复引入缺陷**：r2 引入的共享 `runBaseline` 在 `notify()` 后缺少重入校验。场景 A：首次加载 `staged=false` 在写入首快照前 `notify()`，若同步 `onChange`/订阅者在回调内 `dispose()`，返回后仍进入 `runBaseline` 把首快照写入已清空的 `fullStates` 并二次通知；场景 B：原子 `commitRebaseline` 通知时同步 `dispose()` 清空 `completeBaselineHostIds`，返回后仍无条件 `add(hostId)` 残留已销毁实例的私有标记。同类横扫发现 `setOnlineHosts` 循环内同步 `stopConnection` 通知若重入 `dispose()`，外层循环后续仍可能把保留主机重新加入 `desiredHostIds`。
 - **修复（`client/official-agent-state.ts`）**：`runBaseline` 入口与每个可能同步 `notify()` 的步骤（`applySnapshotEntries`、`applyPageEntries`、`commitRebaseline`、`cleanupAbsentSnapshots`）之后以及写入 `completeBaselineHostIds`/`consecutiveFailures` 之前统一以 `isCurrentBaseline(connection,generation,token)` 校验（其内部 `isCurrent` 已隐含 `!this.disposed`）；`startConnection` 在 live `notify()` 后、`await runBaseline` 前校验同一 token 并修正缩进；`setOnlineHosts` 批量停用在线主机的失效通知合并到期望集合与连接全部更新完成后单次 `notify()`，通知后无任何写入；`notify()` 的订阅者循环在同步回调 `dispose()` 后不再调用剩余 listener。其余 `notify()` 出口（`setLightStates`、到期定时器、`applyUpdate`、`commitRebaseline`/`applySnapshotEntries`/`applyPageEntries`/`cleanupAbsentSnapshots` 方法尾、`failConnection`、`stopConnection` 调用方）逐一审计，调用后无继续写已销毁/已切换实例的代码行。
