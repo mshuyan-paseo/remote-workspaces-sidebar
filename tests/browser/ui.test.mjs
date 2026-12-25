@@ -5610,6 +5610,494 @@ test('RWS-207-T01 degraded directory: a hidden background pending card expires w
   await page.close();
 });
 
+// R101 (dispatch 240-I): the host's OwnedSubscriptions survives a silent transport
+// drop and re-delivers a fresh full snapshot to the SAME observer without error.
+// The browser double's disconnectFullAgents()/reconnectFullAgents() reproduce
+// that exact shape; the real sidebar must treat the second snapshot as a new
+// authoritative baseline generation: re-paginate everything, let realtime
+// updates/removes during pagination win over stale pages, keep the old DOM and
+// complete states until the atomic commit, and delete absent sessions.
+test('R101 silent reconnect: no-error re-delivery on the same subscription turns a realtime-touched running session idle, drops deleted/archived sessions, and a second reconnect rebuilds again', { timeout: 60000 }, async () => {
+  const now = Date.now();
+  const iso = (agoMs) => new Date(now - agoMs).toISOString();
+  const t10 = iso(60_000);
+  const t9 = iso(54_000);
+  const t1 = iso(1_000);
+  const project = makeProject('p-r101-a', '重连项目');
+  const ws = makeWorkspace(project, 'w-r101-a', 'running', { title: '重连工作区', lastPromptAt: iso(120_000) });
+  const s1 = makeAgent(ws, 'r101-s1', { title: '重连变空闲', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const s2 = makeAgent(ws, 'r101-s2', { title: '断线被归档', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const s3 = makeAgent(ws, 'r101-s3', { title: '重连保持运行', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [{ ...s1 }, { ...s2 }, { ...s3 }],
+      fullAgents: [{ ...s1 }, { ...s2 }, { ...s3 }],
+    },
+  });
+  for (const title of ['重连变空闲', '断线被归档', '重连保持运行']) {
+    await page.getByRole('button', { name: new RegExp(`^打开会话 ${title}，运行中，`) }).waitFor({ state: 'visible' });
+  }
+  await page.waitForFunction(() => window.fixture.agentApi.subscriptions.length === 1 && Boolean(window.fixture.agentApi.subscriptions[0].observer));
+  const initialCalls = await page.evaluate(() => window.fixture.agentApi.calls.length);
+
+  // Realtime upsert on the first connection: s1 enters the old generation's realtime id set.
+  await page.evaluate((updatedAt) => {
+    window.fixture.seed({
+      fullAgents: window.fixture.fullAgents.map((agent) => agent.id === 'r101-s1' ? { ...agent, updatedAt, lastActivityAt: updatedAt } : agent),
+    });
+  }, t9);
+  await page.getByRole('button', { name: /^打开会话 重连变空闲，运行中，/ }).waitFor({ state: 'visible' });
+  const touched = await page.evaluate(() => window.fixture.fullAgents.find((agent) => agent.id === 'r101-s1').updatedAt);
+  assert.equal(touched, t9, 's1 was delivered as a realtime upsert while the first subscription was live');
+
+  // Transport silently drops (no error). During the outage s1 becomes idle, s2 is deleted from
+  // the complete directory (light projection already reports it closed) and s3 stays running.
+  const nextLight = [
+    { ...s1, status: 'idle', updatedAt: t1, lastActivityAt: t1 },
+    { ...s2, status: 'closed', updatedAt: t1, lastActivityAt: t1 },
+    { ...s3, status: 'running', updatedAt: t1, lastActivityAt: t1 },
+  ];
+  const nextFull = [nextLight[0], nextLight[2]];
+  const disconnected = await page.evaluate(({ light, full }) => {
+    const f = window.fixture;
+    f.disconnectFullAgents('h1');
+    f.seed({ agents: light, fullAgents: full });
+    return {
+      disconnects: f.agentApi.subscriptions[0].disconnects,
+      released: f.agentApi.released,
+      subscriptions: f.agentApi.subscriptions.length,
+    };
+  }, { light: nextLight, full: nextFull });
+  assert.deepEqual(disconnected, { disconnects: 1, released: 0, subscriptions: 1 }, 'the outage produced no error/release/new subscription');
+  await page.waitForTimeout(80);
+  // No observer.error was delivered: the retained complete snapshot is still treated as live/authoritative.
+  await page.getByRole('button', { name: /^打开会话 重连变空闲，运行中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 断线被归档，运行中，/ }).waitFor({ state: 'visible' });
+
+  // OwnedSubscriptions.restore(): same subscription observer receives the fresh full snapshot.
+  const reconnected = await page.evaluate(() => {
+    const f = window.fixture;
+    const count = f.reconnectFullAgents('h1');
+    const record = f.agentApi.subscriptions[0];
+    return {
+      count,
+      subscriptions: f.agentApi.subscriptions.length,
+      released: f.agentApi.released,
+      calls: f.agentApi.calls.length,
+      snapshots: record.snapshots,
+      reconnects: record.reconnects,
+      recordReleased: record.released,
+    };
+  });
+  assert.deepEqual(reconnected, { count: 1, subscriptions: 1, released: 0, calls: initialCalls, snapshots: 2, reconnects: 1, recordReleased: false }, 'the second snapshot reused the same live subscription; a single-page baseline needs no extra list call');
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 重连变空闲，')), null, { timeout: 4000 });
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 断线被归档，')), null, { timeout: 4000 });
+  const kept = await readSessionVisual(page, '重连保持运行');
+  assert.ok(kept.aria.startsWith('打开会话 重连保持运行，运行中，'), `the still-running session stays listed as official running: ${kept.aria}`);
+  assert.equal(await page.getByRole('button', { name: /^打开会话 重连变空闲，/ }).count(), 0, 'idle official bucket removes the formerly realtime-touched running row');
+  assert.equal(await page.getByRole('button', { name: /^打开会话 断线被归档，/ }).count(), 0, 'the deleted/archived session is not shown from a retained stale complete snapshot');
+  const wsAfterFirst = await readR50WorkspaceVisual(page, '重连工作区');
+  assert.ok(wsAfterFirst.aria.startsWith('打开工作区 重连工作区，运行中，1 个活跃，共 3 个会话'), `workspace summary reflects 1 running of 3: ${wsAfterFirst.aria}`);
+  assert.equal(wsAfterFirst.countText, '1/3');
+
+  // A second consecutive silent reconnect on the very same subscription.
+  const s3Done = { ...s3, status: 'idle', updatedAt: t1, lastActivityAt: t1 };
+  const s4Waiting = makeAgent(ws, 'r101-s4', { title: '二次重连新增等待', status: 'idle', waitingOn: 1, updatedAt: t1, lastActivityAt: t1 });
+  const second = await page.evaluate(({ light, full }) => {
+    const f = window.fixture;
+    f.disconnectFullAgents('h1');
+    f.seed({ agents: light, fullAgents: full });
+    const count = f.reconnectFullAgents('h1');
+    const record = f.agentApi.subscriptions[0];
+    return { count, subscriptions: f.agentApi.subscriptions.length, released: f.agentApi.released, snapshots: record.snapshots, reconnects: record.reconnects, calls: f.agentApi.calls.length };
+  }, { light: [s3Done, s4Waiting], full: [{ ...s3Done }, { ...s4Waiting }] });
+  assert.deepEqual(second, { count: 1, subscriptions: 1, released: 0, snapshots: 3, reconnects: 2, calls: initialCalls }, 'the second reconnect reused the same subscription once more');
+  await page.getByRole('button', { name: /^打开会话 二次重连新增等待，等待中，/ }).waitFor({ state: 'visible', timeout: 4000 });
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 重连保持运行，')), null, { timeout: 4000 });
+  assert.equal(await page.getByRole('button', { name: /^打开会话 二次重连新增等待，等待中，/ }).count(), 1, 'the new waiting session comes from the second authoritative baseline (complete waitingOn>0; the reduced light idle row alone would be done)');
+  assert.equal(await page.getByRole('button', { name: /^打开会话 重连保持运行，/ }).count(), 0, 's3 is done in the newest baseline');
+  const wsAfterSecond = await readR50WorkspaceVisual(page, '重连工作区');
+  assert.ok(wsAfterSecond.aria.startsWith('打开工作区 重连工作区，运行中，1 个活跃，共 2 个会话'), `workspace summary after the second reconnect (native workspace indicator stays running; session counts come from official buckets): ${wsAfterSecond.aria}`);
+  assert.equal(wsAfterSecond.countText, '1/2');
+  assert.deepEqual(errors, [], 'no page errors across both silent reconnects');
+  await page.close();
+});
+
+test('R101 silent reconnect: a multi-page baseline is re-fetched completely and replaces state atomically without flashing empty', { timeout: 60000 }, async () => {
+  const now = Date.now();
+  const iso = (agoMs) => new Date(now - agoMs).toISOString();
+  const t10 = iso(60_000);
+  const t1 = iso(1_000);
+  const project = makeProject('p-r101-b', '分页重连项目');
+  const ws = makeWorkspace(project, 'w-r101-b', 'running', { title: '分页重连工作区', lastPromptAt: iso(120_000) });
+  const o1 = makeAgent(ws, 'r101-o1', { title: '旧等待会话一', status: 'idle', waitingOn: 2, updatedAt: t10, lastActivityAt: t10 });
+  const o2 = makeAgent(ws, 'r101-o2', { title: '旧等待会话二', status: 'idle', waitingOn: 1, updatedAt: t10, lastActivityAt: t10 });
+  const o3 = makeAgent(ws, 'r101-o3', { title: '旧运行会话', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await page.evaluate(() => { window.fixture.fullAgentsPageLimit = 2; });
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [{ ...o1 }, { ...o2 }, { ...o3 }],
+      fullAgents: [{ ...o1 }, { ...o2 }, { ...o3 }],
+    },
+  });
+  // The two old idle rows can only be listed as official waiting through complete waitingOn data (page 1 + cursor page).
+  await page.getByRole('button', { name: /^打开会话 旧等待会话一，等待中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 旧等待会话二，等待中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 旧运行会话，运行中，/ }).waitFor({ state: 'visible' });
+  const initial = await page.evaluate(() => ({
+    calls: window.fixture.agentApi.calls.map((call) => ({ subscribe: Boolean(call.options.subscribe), cursor: call.options.page?.cursor ?? null })),
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+  }));
+  assert.deepEqual(initial.calls, [{ subscribe: true, cursor: null }, { subscribe: false, cursor: '2' }], 'initial multi-page baseline: subscribed first page + one plain cursor page');
+  assert.equal(initial.subscriptions, 1);
+  assert.equal(initial.released, 0);
+
+  const newLight = [
+    makeAgent(ws, 'r101-n1', { title: '新首行运行', status: 'running', updatedAt: t1, lastActivityAt: t1 }),
+    makeAgent(ws, 'r101-n2', { title: '新次行等待', status: 'idle', waitingOn: 2, updatedAt: t1, lastActivityAt: t1 }),
+    makeAgent(ws, 'r101-n3', { title: '第三次页等待', status: 'idle', waitingOn: 1, updatedAt: t1, lastActivityAt: t1 }),
+    makeAgent(ws, 'r101-n4', { title: '第四次页运行', status: 'running', updatedAt: t1, lastActivityAt: t1 }),
+    makeAgent(ws, 'r101-n5', { title: '末页等待', status: 'idle', waitingOn: 3, updatedAt: t1, lastActivityAt: t1 }),
+  ];
+  // Silent outage: only the complete directory's server state advances; the light projection lags behind for now.
+  await page.evaluate((full) => {
+    const f = window.fixture;
+    f.disconnectFullAgents('h1');
+    f.seed({ fullAgents: full });
+  }, newLight.map((agent) => ({ ...agent })));
+
+  await page.evaluate(() => window.fixture.holdFullAgentPages());
+  const reconnectStart = await page.evaluate(() => {
+    const f = window.fixture;
+    const callsBefore = f.agentApi.calls.length;
+    const count = f.reconnectFullAgents('h1');
+    return { count, callsBefore, callsNow: f.agentApi.calls.length, subscriptions: f.agentApi.subscriptions.length };
+  });
+  assert.deepEqual(reconnectStart, { count: 1, callsBefore: 2, callsNow: 3, subscriptions: 1 }, 'the re-delivered snapshot starts a new cursor-pagination pass on the same subscription');
+  await page.waitForFunction(() => window.fixture.fullAgentsPageGate.waiting.length === 1, null, { timeout: 2000 });
+  await page.waitForTimeout(80);
+  // Before the new generation commits, the old complete rows remain visible and nothing flashes empty.
+  await page.getByRole('button', { name: /^打开会话 旧等待会话一，等待中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 旧等待会话二，等待中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 旧运行会话，运行中，/ }).waitFor({ state: 'visible' });
+  const mid = await page.evaluate(() => ({
+    waitingPages: window.fixture.fullAgentsPageGate.waiting.length,
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+  }));
+  assert.deepEqual(mid, { waitingPages: 1, subscriptions: 1, released: 0 });
+
+  const released = await page.evaluate(() => window.fixture.releaseFullAgentPages());
+  assert.equal(released, 1, 'the held cursor page was the in-flight second page of the new generation');
+  await page.waitForFunction(() => window.fixture.agentApi.calls.length >= 4, null, { timeout: 2000 });
+  // Let the new complete baseline commit, then the light projection catches up with the same reconnect.
+  await page.evaluate((light) => window.fixture.updateLightAgents(light), newLight);
+  await page.getByRole('button', { name: /^打开会话 末页等待，等待中，/ }).waitFor({ state: 'visible', timeout: 4000 });
+  for (const [title, label] of [['新首行运行', '运行中'], ['新次行等待', '等待中'], ['第三次页等待', '等待中'], ['第四次页运行', '运行中'], ['末页等待', '等待中']]) {
+    const row = await readSessionVisual(page, title);
+    assert.ok(row && row.aria.startsWith(`打开会话 ${title}，${label}，`), `${title} should be listed as ${label}: ${row?.aria}`);
+  }
+  for (const oldTitle of ['旧等待会话一', '旧等待会话二', '旧运行会话']) {
+    assert.equal(await page.getByRole('button', { name: new RegExp(`^打开会话 ${oldTitle}，`) }).count(), 0, `${oldTitle} is absent from the committed new baseline`);
+  }
+  const final = await page.evaluate(() => ({
+    calls: window.fixture.agentApi.calls.map((call) => ({ subscribe: Boolean(call.options.subscribe), cursor: call.options.page?.cursor ?? null })),
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+    snapshots: window.fixture.agentApi.subscriptions[0].snapshots,
+    reconnects: window.fixture.agentApi.subscriptions[0].reconnects,
+    recordReleased: window.fixture.agentApi.subscriptions[0].released,
+    waitingPages: window.fixture.fullAgentsPageGate.waiting.length,
+  }));
+  assert.deepEqual(final.calls, [
+    { subscribe: true, cursor: null }, { subscribe: false, cursor: '2' },
+    { subscribe: false, cursor: '2' }, { subscribe: false, cursor: '4' },
+  ], 'the reconnect generation re-fetched cursor pages 2 and 4 of its 5-agent baseline on the same subscription');
+  assert.deepEqual({ subscriptions: final.subscriptions, released: final.released, snapshots: final.snapshots, reconnects: final.reconnects, recordReleased: final.recordReleased, waitingPages: final.waitingPages },
+    { subscriptions: 1, released: 0, snapshots: 2, reconnects: 1, recordReleased: false, waitingPages: 0 });
+  const wsVisual = await readR50WorkspaceVisual(page, '分页重连工作区');
+  assert.ok(wsVisual.aria.startsWith('打开工作区 分页重连工作区，运行中，5 个活跃，共 5 个会话'), `all five new sessions are active through complete data: ${wsVisual.aria}`);
+  assert.equal(wsVisual.countText, '5/5');
+  assert.deepEqual(errors, [], 'no page errors in multi-page silent reconnect');
+  await page.close();
+});
+
+test('R101 silent reconnect: realtime update and removal arriving while a later page is still in flight stay authoritative over the stale page', { timeout: 60000 }, async () => {
+  const now = Date.now();
+  const iso = (agoMs) => new Date(now - agoMs).toISOString();
+  const t10 = iso(60_000);
+  const t5 = iso(5_000);
+  const t4 = iso(4_000);
+  const project = makeProject('p-r101-c', '翻页实时项目');
+  const ws = makeWorkspace(project, 'w-r101-c', 'running', { title: '翻页实时工作区', lastPromptAt: iso(120_000) });
+  const old = makeAgent(ws, 'r101-old', { title: '翻页旧会话', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const zOld = makeAgent(ws, 'r101-z', { title: '翻页中删除会话', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await page.evaluate(() => { window.fixture.fullAgentsPageLimit = 2; });
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [{ ...old }, { ...zOld }],
+      fullAgents: [{ ...old }, { ...zOld }],
+    },
+  });
+  await page.getByRole('button', { name: /^打开会话 翻页旧会话，运行中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 翻页中删除会话，运行中，/ }).waitFor({ state: 'visible' });
+  assert.equal(await page.evaluate(() => window.fixture.agentApi.calls.length), 1, 'initial 2-agent baseline fits the capped first page');
+
+  const a1 = makeAgent(ws, 'r101-a1', { title: '翻页首行运行', status: 'running', updatedAt: t5, lastActivityAt: t5 });
+  const a2 = makeAgent(ws, 'r101-a2', { title: '翻页次行运行', status: 'running', updatedAt: t5, lastActivityAt: t5 });
+  // Stale page-2 body captured by the host before the realtime update: y looks like unread attention, z like running.
+  const yStale = makeAgent(ws, 'r101-y', { title: '翻页中更新会话', status: 'idle', requiresAttention: true, attentionReason: 'finished', waitingOn: 0, updatedAt: t4, lastActivityAt: t4 });
+  const zStale = makeAgent(ws, 'r101-z', { title: '翻页中删除会话', status: 'running', updatedAt: t4, lastActivityAt: t4 });
+  // Realtime upsert while page 2 is in flight: same updatedAt as the stale page but waitingOn=2 and no attention.
+  const yRealtime = makeAgent(ws, 'r101-y', { title: '翻页中更新会话', status: 'idle', requiresAttention: false, attentionReason: null, waitingOn: 2, updatedAt: t4, lastActivityAt: t4 });
+  const zClosedLight = { ...zStale, status: 'closed', updatedAt: t4, lastActivityAt: t4 };
+  await page.evaluate(({ full, light }) => {
+    const f = window.fixture;
+    f.disconnectFullAgents('h1');
+    f.seed({ fullAgents: full, agents: light });
+  }, { full: [{ ...a1 }, { ...a2 }, { ...yStale }, { ...zStale }], light: [{ ...a1 }, { ...a2 }, { ...yStale }, { ...zClosedLight }] });
+  // The light projection's y still looks like attention; z is closed. Wait until the retained old complete z shows as a ghost running row.
+  await page.getByRole('button', { name: /^打开会话 翻页中删除会话，运行中，/ }).waitFor({ state: 'visible' });
+
+  await page.evaluate(() => window.fixture.holdFullAgentPages());
+  const start = await page.evaluate(() => {
+    const f = window.fixture;
+    return { count: f.reconnectFullAgents('h1'), calls: f.agentApi.calls.length };
+  });
+  assert.deepEqual(start, { count: 1, calls: 2 }, 'reconnect snapshot first page + one in-flight cursor page');
+  await page.waitForFunction(() => window.fixture.fullAgentsPageGate.waiting.length === 1, null, { timeout: 2000 });
+  await page.getByRole('button', { name: /^打开会话 翻页中更新会话，有新结果，/ }).waitFor({ state: 'visible' });
+  const held = await page.evaluate(() => {
+    const record = window.fixture.agentApi.subscriptions[0];
+    return { reconnects: record.reconnects, snapshots: record.snapshots, released: record.released };
+  });
+  assert.deepEqual(held, { reconnects: 1, snapshots: 2, released: false });
+
+  // Realtime upsert during pagination: y is the complete waiting bump, applied immediately even though page 2 is still held.
+  await page.evaluate((realtime) => {
+    const f = window.fixture;
+    f.seed({ fullAgents: f.fullAgents.map((agent) => agent.id === 'r101-y' ? realtime : agent) });
+  }, { ...yRealtime });
+  await page.getByRole('button', { name: /^打开会话 翻页中更新会话，等待中，/ }).waitFor({ state: 'visible', timeout: 4000 });
+  // Realtime remove during pagination: z is deleted on the host while the stale page 2 still contains it as running.
+  const removed = await page.evaluate(() => {
+    const f = window.fixture;
+    f.seed({ fullAgents: f.fullAgents.filter((agent) => agent.id !== 'r101-z') });
+    return {
+      fullLeft: f.fullAgents.map((agent) => agent.id),
+      waitingPages: f.fullAgentsPageGate.waiting.length,
+    };
+  });
+  assert.deepEqual(removed, { fullLeft: ['r101-a1', 'r101-a2', 'r101-y'], waitingPages: 1 }, 'the stale page is still in flight when the realtime removal is applied');
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 翻页中删除会话，')), null, { timeout: 4000 });
+  // The light row catches up with the realtime value; its reduced idle would be done, only the complete realtime waitingOn>0 keeps it listed.
+  await page.evaluate((light) => window.fixture.updateLightAgents(light), [{ ...a1 }, { ...a2 }, { ...yRealtime }, { ...zClosedLight }]);
+  for (const title of ['翻页首行运行', '翻页次行运行', '翻页中更新会话']) {
+    await page.getByRole('button', { name: new RegExp(`^打开会话 ${title}，`) }).waitFor({ state: 'visible' });
+  }
+
+  const released = await page.evaluate(() => window.fixture.releaseFullAgentPages());
+  assert.equal(released, 1);
+  await page.waitForTimeout(120);
+  const rows = {};
+  for (const title of ['翻页首行运行', '翻页次行运行', '翻页中更新会话']) rows[title] = (await readSessionVisual(page, title)).aria;
+  assert.ok(rows['翻页首行运行'].startsWith('打开会话 翻页首行运行，运行中，'), rows['翻页首行运行']);
+  assert.ok(rows['翻页次行运行'].startsWith('打开会话 翻页次行运行，运行中，'), rows['翻页次行运行']);
+  assert.ok(rows['翻页中更新会话'].startsWith('打开会话 翻页中更新会话，等待中，'), `realtime waiting update stays authoritative over the stale attention page: ${rows['翻页中更新会话']}`);
+  assert.equal(await page.getByRole('button', { name: /^打开会话 翻页中删除会话，/ }).count(), 0, 'the realtime-removed session is not revived by the stale page body');
+  assert.equal(await page.getByRole('button', { name: /^打开会话 翻页旧会话，/ }).count(), 0, 'old-only rows absent from the committed baseline are gone');
+  const final = await page.evaluate(() => ({
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+    waitingPages: window.fixture.fullAgentsPageGate.waiting.length,
+    recordReleased: window.fixture.agentApi.subscriptions[0].released,
+  }));
+  assert.deepEqual(final, { subscriptions: 1, released: 0, waitingPages: 0, recordReleased: false });
+  assert.deepEqual(errors, [], 'no page errors in realtime-vs-pagination ordering');
+  await page.close();
+});
+
+test('R101 silent reconnect: a failed reconnect pagination keeps old complete state, retries by backoff and recovers everyone including later-page complete rows', { timeout: 60000 }, async () => {
+  const now = Date.now();
+  const iso = (agoMs) => new Date(now - agoMs).toISOString();
+  const t10 = iso(60_000);
+  const t5 = iso(5_000);
+  const project = makeProject('p-r101-d', '分页失败恢复项目');
+  const ws = makeWorkspace(project, 'w-r101-d', 'running', { title: '分页失败恢复工作区', lastPromptAt: iso(120_000) });
+  const old = ['恢复旧会话一', '恢复旧会话二', '恢复旧会话三'].map((title, index) => makeAgent(ws, `r101-old-${index + 1}`, { title, status: 'running', updatedAt: t10, lastActivityAt: t10 }));
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await page.evaluate(() => { window.fixture.fullAgentsPageLimit = 2; });
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: old.map((agent) => ({ ...agent })),
+      fullAgents: old.map((agent) => ({ ...agent })),
+    },
+  });
+  for (const title of ['恢复旧会话一', '恢复旧会话二', '恢复旧会话三']) {
+    await page.getByRole('button', { name: new RegExp(`^打开会话 ${title}，运行中，`) }).waitFor({ state: 'visible' });
+  }
+  assert.equal(await page.evaluate(() => window.fixture.agentApi.calls.length), 2, 'initial 3-agent baseline uses the subscribed first page + cursor page 2');
+
+  const newLight = [
+    makeAgent(ws, 'r101-f1', { title: '恢复新首行一', status: 'running', updatedAt: t5, lastActivityAt: t5 }),
+    makeAgent(ws, 'r101-f2', { title: '恢复新首行二', status: 'running', updatedAt: t5, lastActivityAt: t5 }),
+    makeAgent(ws, 'r101-f3', { title: '恢复次页等待', status: 'idle', waitingOn: 2, updatedAt: t5, lastActivityAt: t5 }),
+    makeAgent(ws, 'r101-f4', { title: '恢复次页运行', status: 'running', updatedAt: t5, lastActivityAt: t5 }),
+  ];
+  await page.evaluate((full) => {
+    const f = window.fixture;
+    f.disconnectFullAgents('h1');
+    f.fullAgentsPageError = 'reconnect page 2 fetch failed';
+    f.seed({ fullAgents: full, agents: full.map((agent) => ({ ...agent })) });
+    f.reconnectFullAgents('h1');
+  }, newLight.map((agent) => ({ ...agent })));
+  // A failed reconnect page invalidates the connection and schedules the existing 1s retry; no partial baseline is published.
+  await page.waitForFunction(() => window.fixture.agentApi.released === 1 && window.fixture.agentApi.subscriptions[0].released === true, null, { timeout: 4000 });
+  await page.waitForTimeout(100);
+  const failed = await page.evaluate(() => ({
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+    calls: window.fixture.agentApi.calls.length,
+    pageError: window.fixture.fullAgentsPageError,
+  }));
+  assert.deepEqual(failed, { subscriptions: 1, released: 1, calls: 3, pageError: 'reconnect page 2 fetch failed' });
+  for (const title of ['恢复新首行一', '恢复新首行二', '恢复次页运行']) {
+    await page.getByRole('button', { name: new RegExp(`^打开会话 ${title}，运行中，`) }).waitFor({ state: 'visible' });
+  }
+  assert.equal(await page.getByRole('button', { name: /^打开会话 恢复次页等待，/ }).count(), 0, 'after the failed baseline the degraded light projection alone classifies the later-page idle row as done');
+
+  // Clear the server error; the directory itself retries without any online-host list change.
+  await page.evaluate(() => { window.fixture.fullAgentsPageError = null; });
+  await page.waitForFunction(() => window.fixture.agentApi.subscriptions.length === 2 && Boolean(window.fixture.agentApi.subscriptions[1].observer), null, { timeout: 5000 });
+  await page.getByRole('button', { name: /^打开会话 恢复次页等待，等待中，/ }).waitFor({ state: 'visible', timeout: 5000 });
+  for (const [title, label] of [['恢复新首行一', '运行中'], ['恢复新首行二', '运行中'], ['恢复次页等待', '等待中'], ['恢复次页运行', '运行中']]) {
+    const row = await readSessionVisual(page, title);
+    assert.ok(row && row.aria.startsWith(`打开会话 ${title}，${label}，`), `${title}: ${row?.aria}`);
+  }
+  for (const title of ['恢复旧会话一', '恢复旧会话二', '恢复旧会话三']) {
+    assert.equal(await page.getByRole('button', { name: new RegExp(`^打开会话 ${title}，`) }).count(), 0, `${title} removed after complete retry rebuild`);
+  }
+  const recovered = await page.evaluate(() => ({
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+    firstReleased: window.fixture.agentApi.subscriptions[0].released,
+    secondReleased: window.fixture.agentApi.subscriptions[1].released,
+    calls: window.fixture.agentApi.calls.length,
+    pageError: window.fixture.fullAgentsPageError,
+  }));
+  assert.deepEqual(recovered, { subscriptions: 2, released: 1, firstReleased: true, secondReleased: false, calls: 5, pageError: null });
+  // Recovery cleared the retry ladder: no third connection appears.
+  await page.waitForTimeout(1300);
+  const settled = await page.evaluate(() => ({ subscriptions: window.fixture.agentApi.subscriptions.length, calls: window.fixture.agentApi.calls.length }));
+  assert.deepEqual(settled, { subscriptions: 2, calls: 5 }, 'a successful complete rebuild leaves no pending reconnect timer');
+  await page.getByRole('button', { name: /^打开会话 恢复次页等待，等待中，/ }).waitFor({ state: 'visible' });
+  assert.deepEqual(errors, [], 'no page errors in pagination failure recovery');
+  await page.close();
+});
+
+test('R101 silent reconnect: unmounting during an in-flight reconnect pagination releases the subscription and late pages cannot resurrect state or retry timers', { timeout: 60000 }, async () => {
+  const now = Date.now();
+  const iso = (agoMs) => new Date(now - agoMs).toISOString();
+  const t10 = iso(60_000);
+  const t5 = iso(5_000);
+  const project = makeProject('p-r101-e', '卸载分页项目');
+  const ws = makeWorkspace(project, 'w-r101-e', 'running', { title: '卸载分页工作区', lastPromptAt: iso(120_000) });
+  const old = [
+    makeAgent(ws, 'r101-u1', { title: '卸载旧会话一', status: 'running', updatedAt: t10, lastActivityAt: t10 }),
+    makeAgent(ws, 'r101-u2', { title: '卸载旧会话二', status: 'running', updatedAt: t10, lastActivityAt: t10 }),
+  ];
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await page.evaluate(() => { window.fixture.fullAgentsPageLimit = 2; });
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: old.map((agent) => ({ ...agent })),
+      fullAgents: old.map((agent) => ({ ...agent })),
+    },
+  });
+  await page.getByRole('button', { name: /^打开会话 卸载旧会话一，运行中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 卸载旧会话二，运行中，/ }).waitFor({ state: 'visible' });
+  assert.equal(await page.evaluate(() => window.fixture.agentApi.calls.length), 1);
+
+  const next = ['卸载新会话一', '卸载新会话二', '卸载新会话三', '卸载新会话四'].map((title, index) => makeAgent(ws, `r101-un${index + 1}`, { title, status: 'running', updatedAt: t5, lastActivityAt: t5 }));
+  await page.evaluate((full) => {
+    const f = window.fixture;
+    f.disconnectFullAgents('h1');
+    f.seed({ fullAgents: full });
+    f.holdFullAgentPages();
+    f.reconnectFullAgents('h1');
+  }, next.map((agent) => ({ ...agent })));
+  await page.waitForFunction(() => window.fixture.fullAgentsPageGate.waiting.length === 1, null, { timeout: 2000 });
+  const during = await page.evaluate(() => ({
+    calls: window.fixture.agentApi.calls.length,
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+    waitingPages: window.fixture.fullAgentsPageGate.waiting.length,
+  }));
+  assert.deepEqual(during, { calls: 2, subscriptions: 1, released: 0, waitingPages: 1 });
+  // Old complete rows stay visible while the new generation is still paginating.
+  await page.getByRole('button', { name: /^打开会话 卸载旧会话一，运行中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 卸载旧会话二，运行中，/ }).waitFor({ state: 'visible' });
+
+  await page.evaluate(() => window.fixture.unmount());
+  await page.waitForFunction(() => window.fixture.agentApi.released === 1 && window.fixture.agentApi.subscriptions[0].released === true, null, { timeout: 3000 });
+  const unmounted = await page.evaluate(() => ({
+    rootFrames: document.querySelectorAll('[data-testid="sidebar-view-frame"]').length,
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+    observer: window.fixture.agentApi.subscriptions[0].observer,
+    calls: window.fixture.agentApi.calls.length,
+  }));
+  assert.deepEqual(unmounted, { rootFrames: 0, subscriptions: 1, released: 1, observer: null, calls: 2 }, 'unmount released the one subscription and detached its observer');
+
+  const released = await page.evaluate(() => window.fixture.releaseFullAgentPages());
+  assert.equal(released, 1, 'the late cursor page resolves after the component is gone');
+  await page.waitForTimeout(1300);
+  const afterLate = await page.evaluate(() => ({
+    rootFrames: document.querySelectorAll('[data-testid="sidebar-view-frame"]').length,
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+    calls: window.fixture.agentApi.calls.length,
+    waitingPages: window.fixture.fullAgentsPageGate.waiting.length,
+  }));
+  assert.deepEqual(afterLate, { rootFrames: 0, subscriptions: 1, released: 1, calls: 2, waitingPages: 0 }, 'a late page after unmount never commits state, opens another connection or arms a retry timer');
+  assert.deepEqual(errors, [], 'no page errors when unmounting during reconnect pagination');
+  await page.close();
+});
+
 function agentRefFor(hostId, id) {
   return { kind: 'agent', key: JSON.stringify([hostId, id]), hostId, id };
 }

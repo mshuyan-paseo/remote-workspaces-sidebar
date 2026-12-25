@@ -74,13 +74,19 @@ export const controls = window.fixture = {
   // retained old snapshot, light rows already updated/new" worst-case timing.
   fullAgentsError: null,
   agentApi: { calls: [], subscriptions: [], released: 0 },
+  // R101: faithful silent transport drop/reconnect for the complete agent
+  // subscription plus controllable cursor pages (hold/fail) and a server-side
+  // page-size cap so multi-page baselines are reproducible with few agents.
+  fullAgentsPageLimit: null,
+  fullAgentsPageError: null,
+  fullAgentsPageGate: { holding: false, waiting: [] },
   // r9-fix: optional selected workspace for real computed-style checks.
   activeWorkspace: null,
 };
 const fullAgentSubscriptions = new Set();
 function notifyFullAgentSubscriptions() {
   for (const record of [...fullAgentSubscriptions]) {
-    if (record.released || !record.observer) continue;
+    if (record.released || !record.observer || !record.transportConnected) continue;
     const next = new Map(fullAgentsForHost(record.serverId, record.includeBackground).map((agent) => [agent.id, agent]));
     for (const [id, previous] of record.sent) {
       if (!next.has(id)) record.observer.update({ type: 'agent_update', payload: { kind: 'remove', agentId: id, subscriptionId: record.subscriptionId } });
@@ -124,6 +130,47 @@ controls.failFullAgents = (message = 'Paseo complete agent directory degraded') 
   }
 };
 controls.recoverFullAgents = () => { controls.fullAgentsError = null; };
+// R101: OwnedSubscriptions.disconnected() clears routes without notifying observers.
+controls.disconnectFullAgents = (serverId) => {
+  for (const record of [...fullAgentSubscriptions]) {
+    if (record.released || !record.observer || !record.transportConnected) continue;
+    if (serverId !== undefined && record.serverId !== serverId) continue;
+    record.transportConnected = false;
+    record.disconnects += 1;
+  }
+};
+// R101: OwnedSubscriptions.restore() restarts the same registration and the server
+// answers with a fresh full snapshot delivered to the SAME observer. No error,
+// no release, no new subscription object.
+controls.reconnectFullAgents = (serverId) => {
+  let reconnected = 0;
+  for (const record of [...fullAgentSubscriptions]) {
+    if (record.released || !record.observer || record.transportConnected) continue;
+    if (serverId !== undefined && record.serverId !== serverId) continue;
+    const { entries, pageInfo } = buildFullAgentsResponse(record.serverId, record.includeBackground, false, null, record.listenLimit);
+    const all = fullAgentsForHost(record.serverId, record.includeBackground).filter((agent) => !agent.archivedAt);
+    record.transportConnected = true;
+    record.snapshots += 1;
+    record.reconnects += 1;
+    record.sent = new Map(all.map((agent) => [agent.id, agent]));
+    record.observer.snapshot({
+      requestId: `full-agents-reconnect-${record.serverId}-${record.reconnects}`,
+      subscriptionId: record.subscriptionId,
+      entries,
+      pageInfo,
+    });
+    reconnected += 1;
+  }
+  return reconnected;
+};
+controls.holdFullAgentPages = () => { controls.fullAgentsPageGate = { holding: true, waiting: [] }; };
+controls.releaseFullAgentPages = () => {
+  const gate = controls.fullAgentsPageGate;
+  gate.holding = false;
+  const waiting = gate.waiting.splice(0);
+  for (const entry of waiting) entry.resolve(entry.response);
+  return waiting.length;
+};
 controls.archiveImpl = async (ref, options) => {
   if (!options?.force) {
     return {
@@ -317,24 +364,23 @@ export function getPaseoClient(serverId) {
         if (!host || host.status !== 'online') throw new Error(`Paseo host is disconnected: ${serverId}`);
         if (controls.fullAgentsError) throw new Error(controls.fullAgentsError);
         const includeBackground = Boolean(options.includeBackground || options.filter?.includeBackground);
-        const includeArchived = options.filter?.includeArchived === true;
-        const all = fullAgentsForHost(serverId, includeBackground).filter((agent) => includeArchived || !agent.archivedAt);
-        const limit = options.page?.limit ?? 200;
-        const offset = Number(options.page?.cursor ?? 0) || 0;
-        const slice = all.slice(offset, offset + limit);
-        const nextOffset = offset + slice.length;
-        const pageInfo = {
-          hasMore: nextOffset < all.length,
-          nextCursor: nextOffset < all.length ? String(nextOffset) : null,
-          prevCursor: offset > 0 ? String(offset) : null,
-          totalCount: all.length,
-        };
-        const entries = slice.map((agent) => ({ agent, project: null }));
         const requestId = `full-agents-${controls.agentApi.calls.length}`;
-        if (!options.subscribe) return { requestId, entries, pageInfo };
+        const cursor = options.page?.cursor ?? null;
+        if (!options.subscribe && cursor !== null && controls.fullAgentsPageError) throw new Error(controls.fullAgentsPageError);
+        const includeArchived = options.filter?.includeArchived === true;
+        const limit = effectiveFullAgentLimit(options.page?.limit);
+        const { entries, pageInfo } = buildFullAgentsResponse(serverId, includeBackground, includeArchived, cursor, limit);
+        if (!options.subscribe) {
+          const response = { requestId, entries, pageInfo };
+          if (cursor !== null && controls.fullAgentsPageGate.holding) {
+            return await new Promise((resolve) => { controls.fullAgentsPageGate.waiting.push({ resolve, response }); });
+          }
+          return response;
+        }
         const subscriptionId = `full-section-${serverId}-${controls.agentApi.subscriptions.length + 1}`;
         const record = {
           serverId, subscriptionId, includeBackground, released: false, observer: null,
+          transportConnected: true, disconnects: 0, reconnects: 0, snapshots: 1, listenLimit: limit,
           sent: new Map(entries.map((entry) => [entry.agent.id, entry.agent])),
         };
         const subscription = {
@@ -347,6 +393,7 @@ export function getPaseoClient(serverId) {
           release: async () => {
             if (record.released) return;
             record.released = true;
+            record.transportConnected = false;
             record.observer = null;
             fullAgentSubscriptions.delete(record);
             controls.agentApi.released += 1;
@@ -357,6 +404,28 @@ export function getPaseoClient(serverId) {
         controls.agentApi.subscriptions.push(record);
         return { requestId, subscriptionId, entries, pageInfo, subscription };
       },
+    },
+  };
+}
+
+function effectiveFullAgentLimit(requested) {
+  const base = typeof requested === 'number' && Number.isFinite(requested) ? requested : 200;
+  const cap = controls.fullAgentsPageLimit;
+  return typeof cap === 'number' && cap > 0 ? Math.min(base, cap) : base;
+}
+
+function buildFullAgentsResponse(serverId, includeBackground, includeArchived, cursor, limit) {
+  const all = fullAgentsForHost(serverId, includeBackground).filter((agent) => includeArchived || !agent.archivedAt);
+  const offset = Number(cursor ?? 0) || 0;
+  const slice = all.slice(offset, offset + limit);
+  const nextOffset = offset + slice.length;
+  return {
+    entries: slice.map((agent) => ({ agent, project: null })),
+    pageInfo: {
+      hasMore: nextOffset < all.length,
+      nextCursor: nextOffset < all.length ? String(nextOffset) : null,
+      prevCursor: offset > 0 ? String(offset) : null,
+      totalCount: all.length,
     },
   };
 }

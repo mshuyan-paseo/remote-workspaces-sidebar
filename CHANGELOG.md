@@ -2,9 +2,20 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased（2026-12-25，dev 本地提交，版本号保持已发布 `0.12.7`；不推送、不发版）
+
+### 派单 240-I（R101）：静默重连后同一订阅再次投递快照——新一代权威基线与原子替换
+
+- **根因**：宿主 `@getpaseo/client` 0.22.4 `dist/connection/owned.js` 在传输静默中断后保留同一订阅与 observer，重连 `restore()` 时经同一 `observer.snapshot(...)` 再次投递完整快照且不触发 `error`；旧 `OfficialAgentStateDirectory` 把第二次及以后快照当增量：命中旧代 `realtimeAgentIds` 的会话被跳过、快照缺席会话不删除、也不按快照 `pageInfo` 翻后续 cursor 页，导致重连后状态陈旧。
+- **修复（`client/official-agent-state.ts`）**：`HostConnection` 增加 `baselineToken`/`receivedInitialSnapshot`，首个快照维持原增量建连路径；同一订阅后续快照（`entries` 缺失仍整体忽略）进入 `beginAuthoritativeRebaseline`/`completeRebaseline`/`commitRebaseline`：重置本代实时集与已见集，把快照首页与全部后续 cursor 页暂存到私有 map；翻页期间实时 upsert/remove 立即作用于 `fullStates` 并记入本代实时集，暂存页跳过实时触及的 id，提交时实时值优先；全部页成功后在单次 `notify` 内原子替换该主机状态并删除缺席会话，分页中途失败则保留旧快照、连接失效并按 1/2/5/10/30s 既有梯级自动重建；旧代迟到的成功/失败分页由 `baselineToken` 丢弃；离线/卸载释放订阅并清理计时，无定时全量刷新。
+- **测试先红后绿**：新增 `tests/r101-silent-reconnect.test.mjs`（OwnedSubscriptions 形状替身：无 error 静默断线、同一 observer 再投递快照）8 条，旧生产代码上 8/8 红（running 仍为 running、缺席会话未删、未发分页请求、分页失败未失效无重试、卸载时无在途分页）；修复后定向 8/8 绿，既有 `r9-reconnect` 7/7、`status-rollup` 6/6、`r50-pending-choices` 13/13 不回归。`tests/browser/host.jsx` 扩充 `disconnectFullAgents`/`reconnectFullAgents`/`holdFullAgentPages`/`releaseFullAgentPages`/`fullAgentsPageError`/`fullAgentsPageLimit` 忠实复现同一订阅重投与翻页时序；`tests/browser/ui.test.mjs` 新增 5 条真实 Chromium 用例，旧生产代码上 5/5 红（状态陈旧残留/未重翻页/未释放无重试/卸载仍无在途页），修复后 5/5 绿，覆盖运行→空闲、缺席会话清理、多页原子替换不闪空、翻页中实时更新与删除优先、连续两次重连、分页失败退避恢复与卸载。
+- **文档**：更正 `OVERVIEW.md` 现时态版本/母版描述并补充 R101 目录契约；`CHANGELOG.md` 更正 `v0.12.7` 发布后的事实并标注 v0.12.7 段内各条为发布前 dev 历史时点；`REQUIREMENTS.md` 更正顶栏最后更新/母版/向量/版本现时态，历史记录标明时点，新增 REQ-14 并绑定 8 条单测与 5 条真实浏览器用例。证据日志见 `artifacts/self-check-240/rws-240i/`（不入 Git）。
+
 ## v0.12.7（2026-12-25）
 
-### 派单 258-B（R76 终审共享脱敏母版同步；仅推 `origin/dev`，版本号保持已发布 `0.12.6`）
+> 时点说明：以下 258-B、R73 测试加固、228-C、224-C、220-B、218-B、207-B 各条均为 `v0.12.7` 发布前在 `dev` 上的历史记录，其中“版本号保持已发布 `0.12.6`、仅推 `origin/dev`”等仅描述当时状态；2026-12-25 发布提交 `0b4e9e7`（tag `v0.12.7`）已将版本升至 `0.12.7` 并正式发布，上列各条修复均已包含在 `v0.12.7` 中。
+
+### 派单 258-B（R76 终审共享脱敏母版同步；当时仅推 `origin/dev`、版本号当时保持已发布 `0.12.6`；随后已随发布提交 `0b4e9e7` 正式发布为 `v0.12.7`）
 
 - 仅对 `remote-workspaces-sidebar` 执行 `node scripts/sync-gates.mjs --apply --repos` 同步终审母版 `shared/private-text-redaction.ts`（SHA-256 `8d87cd8229261e8ac6f418ca1302c677956d0cc1e108b0af4896ad2806face6a`，140098 字节），向量夹具 `tests/path-redaction-vectors.json` 保持 560 条、SHA-256 `dcb110af…` 不变；终审母版修复 PIR JSON 转义 Windows 路径与 CCE `PGPASSWORD=` 截断两处回归。本仓仅共享模块变更（`+1429/-138`），生产代码与测试零改动，`typecheck`、`build:check`、定向脱敏/向量测试与三项静态门禁均通过。
 
