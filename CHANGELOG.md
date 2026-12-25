@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.12.9（2026-12-25）
 
 ### 派单 240-H / R98 共享脱敏母版同步与契约适配（目标版本 v0.12.9，2026-12-25）
 
