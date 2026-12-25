@@ -3,8 +3,12 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.22.4`（共享母版 `REQUIRED_PASEO` 统一底线；派单 207-B / X-01 由 `>=0.22.2` 抬升至 `>=0.22.4`，四机已稳定 0.22.4）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.4`（`package-lock.json` 同步锁定 `@getpaseo/relay` `0.22.4`；真实 0.22.4 轻量 `PluginAgentSnapshot` 公开契约已携带 `metadata`，旧“轻量投影没有 metadata”注释已修正）；插件当前版本 `0.12.8` 已正式发布（tag `v0.12.8`，发布提交 `Release v0.12.8`，2026-12-25）；派单 186 的 R50/R73 已随 `v0.12.6`（`97d0234`）发布，`dev` 上 207-B 等修复已随 `v0.12.7` 进入发布。派单 240-I / R101（含 r2/r3 复审收口）静默重连基线与统一原子重建修复已随 `v0.12.8` 正式发布，`CHANGELOG.md` 顶部为 `## v0.12.8`（发版前为 `## Unreleased`）。共享脱敏母版现时态：`shared/private-text-redaction.ts` 对齐 R76 终审母版（SHA-256 `8d87cd82…`，140098 字节，派单 258-B 于 2026-12-25 同步），`tests/path-redaction-vectors.json` 560 条（SHA-256 `dcb110af…`）。
+- 最低 Paseo 版本：`>=0.22.4`（共享母版 `REQUIRED_PASEO` 统一底线；派单 207-B / X-01 由 `>=0.22.2` 抬升至 `>=0.22.4`，四机已稳定 0.22.4）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.4`（`package-lock.json` 同步锁定 `@getpaseo/relay` `0.22.4`；真实 0.22.4 轻量 `PluginAgentSnapshot` 公开契约已携带 `metadata`，旧“轻量投影没有 metadata”注释已修正）；插件当前版本 `0.12.9` 已正式发布（tag `v0.12.9`，发布提交 `Release v0.12.9`，2026-12-25；R98 共享脱敏母版同步随本版发布，开发阶段包版本为 `0.12.8`，由零绕过 `release.mjs 0.12.9` 晋级）；派单 186 的 R50/R73 已随 `v0.12.6`（`97d0234`）发布，`dev` 上 207-B 等修复已随 `v0.12.7` 进入发布。派单 240-I / R101（含 r2/r3 复审收口）静默重连基线与统一原子重建修复已随 `v0.12.8` 正式发布，`CHANGELOG.md` 顶部为 `## v0.12.9`（发版前为 `## Unreleased`）。共享脱敏母版现时态：`shared/private-text-redaction.ts` 对齐 R98 权威共享脱敏母版（SHA-256 `28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`，190,312 字节，派单 240-H 于 2026-12-25 同步），`tests/path-redaction-vectors.json` 560 条（SHA-256 `dcb110af…`）不变。
 - 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
+
+### R98 共享脱敏母版同步（派单 240-H，2026-12-25，随 v0.12.9 发布）
+
+本仓是组 B 独立仓：`shared/private-text-redaction.ts`（190,312 字节，SHA-256 `28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`）已对齐经 R90 原子晋升的 R98 母版，向量夹具保持 560 条（`dcb110af…`）。R98 按隐私优先允许分号续接的空格路径：`tests/redaction-regression.test.mjs:16`（D144-N）中原样例的 `; custom failure at ` 紧夹在两条空格路径之间，随路径跨度整体遮为 `[路径已隐藏]`；仍保留 `操作失败：failed to launch`、`PGPASSWORD=[redacted]`、`rejected`、`[路径已隐藏]`、零泄露、≤300 限长与幂等断言，并新增独立非邻近诊断正控。`tests/redaction-regression.test.mjs:335`（228-M SDK logger）对象参数模式 `{"probe":"~"}` 断言不变；纯消息模式因 R98 将 `{}` 纳入合法路径字符，`{}` 并入前面的路径归一/隐藏跨度，期望同步为 `[sdk:error] diagnostic probe ${expected}`，全部路径零泄露断言保持。业务源码零改动，版本历史见根目录 `CHANGELOG.md`（本仓唯一版本历史源）。
 
 ## 功能
 

@@ -2,6 +2,15 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased
+
+### 派单 240-H / R98 共享脱敏母版同步与契约适配（目标版本 v0.12.9，2026-12-25）
+
+- **权威母版与向量**：`shared/private-text-redaction.ts` 同步为 R98 权威共享脱敏母版（SHA-256 `28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`，190,312 字节）；`tests/path-redaction-vectors.json` 保持 560 条、SHA-256 `dcb110af…` 不变。本仓仅母版、真实出口回归与文档变更，业务源码零改动。
+- **D144-N 显示漏斗（`tests/redaction-regression.test.mjs:16`，`formatUiError`）**：R98 按隐私优先允许分号续接的空格路径，原混合诊断中紧夹在两条路径之间的 `; custom failure at ` 被并入 `[路径已隐藏]`，实际输出 `操作失败：failed to launch [路径已隐藏] '[路径已隐藏]'; PGPASSWORD=[redacted] rejected`。测试保留全部隐私零泄露、`[路径已隐藏]`、`操作失败：failed to launch`、`PGPASSWORD=[redacted]`、`rejected`、`formatUiError` ≤300 限长与二次显示幂等断言；新增断言夹在路径跨度内的短语不再单独出现，并加入独立非邻近诊断 `custom failure at step 4; rejected` 的逐字保留/首尾/限长/幂等正控。
+- **228-M SDK logger 纯消息模式（`tests/redaction-regression.test.mjs:335`）**：对象参数模式仍精确断言 `[sdk:error] diagnostic probe {"probe":"~"}` 等 JSON 对象输出不变。R98 将 `{}` 纳入合法路径字符，纯消息模式下 `{}` 与前面路径的归一 `~` 或隐藏跨度 `[路径已隐藏]` 合并，尾段期望同步为 `[sdk:error] diagnostic probe ${expected}`（不再带独立 ` {}` 尾缀）；home/POSIX/ProgramData/自定义盘符/UNC 等全部原始路径零泄露断言不变。
+- **验证口径**：三条相关单测定向全绿，完整 `release.mjs 0.12.9` 零绕过门禁与全套测试结果见发布记录；旧 R76 母版与旧断言仅作为版本历史保留，现行以本条 R98 口径为准。
+
 ## v0.12.8（2026-12-25）
 
 > 发布说明：以下 R101（r1 静默重连 + r2/r3 复审收口）随 `v0.12.8` 正式发布。各 r2/r3 条目中的“dev 本地提交/只推 `origin/dev`/版本保持 `0.12.7`/不推送、不发版”均为发布前的时点状态；2026-12-25 由 `Release v0.12.8` 发布提交正式发布并同步 `dev`、`main` 与附注标签 `v0.12.8`。

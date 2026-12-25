@@ -16,14 +16,25 @@ import { createSanitizedSdkLogger, redactAndCapLog } from '../server/local-daemo
 test('D144-N: formatUiError hides spaced/apostrophe paths and prefixed credentials, keeping the reason (idempotent, capped)', () => {
   const raw = "failed to launch C:\\Program Files (x86)\\Secret App\\bin\\run.exe now; custom failure at 'C:\\Users\\O'Brien\\My Docs\\annual report.txt'; PGPASSWORD=syntheticPGPASS123 rejected";
   const out = formatUiError(new Error(raw));
-  for (const marker of ['操作失败：failed to launch', 'custom failure at', 'rejected', 'PGPASSWORD=[redacted]', '[路径已隐藏]']) {
+  // R98 母版按隐私优先把分号续接的空格路径并入同一脱敏跨度：本样例中紧夹在两条路径之间的
+  // "custom failure at " 随跨度一起遮为 [路径已隐藏]，不再作为独立诊断字面量保留。
+  // 不属于路径跨度的独立诊断正文仍原样保留（本用例末尾正控）。
+  for (const marker of ['操作失败：failed to launch', 'rejected', 'PGPASSWORD=[redacted]', '[路径已隐藏]']) {
     assert.ok(out.includes(marker), `display keeps ${marker}: ${out}`);
   }
+  assert.ok(!out.includes('custom failure at'), `display R98 absorbs the path-sandwiched continuation into [路径已隐藏]: ${out}`);
   for (const secret of ['Program Files', 'x86', 'Secret App', 'run.exe', "O'Brien", 'My Docs', 'annual report.txt', 'syntheticPGPASS123', 'C:\\', 'PGPASSWORD=syntheticPGPASS123']) {
     assert.ok(!out.includes(secret), `display must not leak ${secret}: ${out}`);
   }
   assert.ok(out.length <= MAX_UI_ERROR_CHARS, `capped: ${out.length}`);
   assert.equal(formatUiError(out), out, 'idempotent on the second display pass');
+
+  // R98 对照：未夹在路径跨度之间的独立诊断保持字面量、首尾与幂等性。
+  const standalone = 'custom failure at step 4; rejected';
+  const standaloneShown = formatUiError(standalone);
+  assert.equal(standaloneShown, `操作失败：${standalone}`, 'R98 keeps standalone diagnostic text verbatim');
+  assert.ok(standaloneShown.length <= MAX_UI_ERROR_CHARS);
+  assert.equal(formatUiError(standaloneShown), standaloneShown, 'standalone display is idempotent');
 });
 
 test('D144-N: redactAndCapLog hides home paths, emails and prefixed credentials in the final log line', () => {
@@ -340,7 +351,9 @@ test('228-M RWS: shared SDK logger hides non-home absolute paths by default whil
     assert.deepEqual(objectLines, [`[sdk:error] diagnostic probe {"probe":${JSON.stringify(expected)}}`], `228-M ${label}: object value path hidden by default`);
     const messageLines = [];
     createSanitizedSdkLogger({ ...options, sink: (line) => messageLines.push(line) }).error({}, `diagnostic probe ${rawPath} tail-marker`);
-    assert.deepEqual(messageLines, [`[sdk:error] diagnostic probe ${expected} {}`], `228-M ${label}: message raw path hidden by default`);
+    // R98 将 {} 纳入合法路径字符：纯消息模式末尾的 {} 与前面的路径归一/隐藏跨度合并，
+    // 不再保留独立的对象占位尾缀；对象参数模式（上方 objectLines）仍精确保留 JSON 对象。
+    assert.deepEqual(messageLines, [`[sdk:error] diagnostic probe ${expected}`], `228-M ${label}: R98 message-mode {} merges into the preceding path span while the raw path is hidden by default`);
     for (const line of [...objectLines, ...messageLines]) {
       for (const marker of forbidden) {
         assert.ok(!line.toLowerCase().includes(marker.toLowerCase()), `228-M ${label}: must not leak ${marker}: ${line}`);
