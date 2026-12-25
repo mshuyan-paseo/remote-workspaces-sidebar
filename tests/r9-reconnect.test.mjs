@@ -240,7 +240,7 @@ test("reconnect-red: first list failure while host stays online retries automati
   directory.dispose();
 });
 
-test("reconnect-red: second-page failure retries, keeps old snapshots during partial rebuild, cleans absent only after every page succeeds, and resets backoff", async () => {
+test("reconnect-red: a failed error-rebuild keeps the complete old baseline intact until every page succeeds, advances backoff and then replaces atomically", async () => {
   const oldAgents = ["old-1", "old-2", "old-3"].map((id) => agent(id, { status: "running", updatedAt: at(10) }));
   const newAgents = [
     agent("new-1", { status: "running", updatedAt: at(1) }),
@@ -272,7 +272,8 @@ test("reconnect-red: second-page failure retries, keeps old snapshots during par
   assert.deepEqual(clock.pendingDelays(), [1000]);
   assert.equal(directory.states.size, 3, "invalid connection retains last complete snapshots until recovery");
 
-  // First rebuild: page1 succeeds (new-1/new-2 applied), page2 fails. No cleanup, backoff advances to 2s.
+  // First rebuild: the host already has a complete baseline, so the first page is staged, page 2 fails,
+  // the staged generation is discarded, the complete old baseline stays untouched and backoff advances to 2s.
   failSecondPage = true;
   await clock.runNext();
   await flush();
@@ -280,8 +281,10 @@ test("reconnect-red: second-page failure retries, keeps old snapshots during par
   assert.deepEqual(clock.pendingDelays(), [2000], "page failure is a failed rebuild and advances backoff");
   assert.equal(directory.states.has(agentStateKey("h1", "old-1")), true);
   assert.equal(directory.states.has(agentStateKey("h1", "old-2")), true);
-  assert.equal(directory.states.has(agentStateKey("h1", "old-3")), true, "old snapshots are not cleaned mid-pages after failure");
-  assert.equal(deriveOfficialAgentBucket(directory.states.get(agentStateKey("h1", "new-1"))), "running");
+  assert.equal(directory.states.has(agentStateKey("h1", "old-3")), true, "the old complete baseline is not cleaned mid-pages after failure");
+  assert.deepEqual([...directory.states.keys()].sort(), [agentStateKey("h1", "old-1"), agentStateKey("h1", "old-2"), agentStateKey("h1", "old-3")].sort(), "the failed rebuild publishes no staged first-page row over or beside the old baseline");
+  assert.equal(directory.states.has(agentStateKey("h1", "new-1")), false, "staged new-1 is discarded with the failed rebuild");
+  assert.equal(directory.states.has(agentStateKey("h1", "new-2")), false, "staged new-2 is discarded with the failed rebuild");
   assert.equal(directory.states.has(agentStateKey("h1", "new-3")), false, "unfetched page 2 row is not invented");
   assert.equal(host.calls.at(-1).cursor, "2");
 

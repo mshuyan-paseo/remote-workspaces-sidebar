@@ -73,10 +73,13 @@ export const controls = window.fixture = {
   // data. Together they faithfully reproduce "complete directory degraded +
   // retained old snapshot, light rows already updated/new" worst-case timing.
   fullAgentsError: null,
-  agentApi: { calls: [], subscriptions: [], released: 0 },
+  agentApi: { calls: [], subscriptions: [], released: 0, cursorPages: [] },
   // R101: faithful silent transport drop/reconnect for the complete agent
   // subscription plus controllable cursor pages (hold/fail) and a server-side
   // page-size cap so multi-page baselines are reproducible with few agents.
+  // Cursor pages use the real updated_at keyset (updatedAt DESC, id ASC,
+  // opaque cursor = last row key); reconnect rotates the server subscriptionId
+  // and can deliver buffered agent_updates right behind the fresh snapshot.
   fullAgentsPageLimit: null,
   fullAgentsPageError: null,
   fullAgentsPageGate: { holding: false, waiting: [] },
@@ -141,8 +144,9 @@ controls.disconnectFullAgents = (serverId) => {
 };
 // R101: OwnedSubscriptions.restore() restarts the same registration and the server
 // answers with a fresh full snapshot delivered to the SAME observer. No error,
-// no release, no new subscription object.
-controls.reconnectFullAgents = (serverId) => {
+// no release, no new client subscription object; the server rotates subscriptionId.
+// `bufferedUpdates` mimic server frames delivered immediately after the snapshot.
+controls.reconnectFullAgents = (serverId, bufferedUpdates = []) => {
   let reconnected = 0;
   for (const record of [...fullAgentSubscriptions]) {
     if (record.released || !record.observer || record.transportConnected) continue;
@@ -152,17 +156,50 @@ controls.reconnectFullAgents = (serverId) => {
     record.transportConnected = true;
     record.snapshots += 1;
     record.reconnects += 1;
+    const nextSubscriptionId = `full-section-${record.serverId}-${record.index}-r${record.reconnects}`;
+    record.subscriptionId = nextSubscriptionId;
+    if (record.subscription) record.subscription.subscriptionId = nextSubscriptionId;
+    record.subscriptionIds.push(nextSubscriptionId);
     record.sent = new Map(all.map((agent) => [agent.id, agent]));
     record.observer.snapshot({
       requestId: `full-agents-reconnect-${record.serverId}-${record.reconnects}`,
-      subscriptionId: record.subscriptionId,
+      subscriptionId: nextSubscriptionId,
       entries,
       pageInfo,
     });
+    for (const update of Array.isArray(bufferedUpdates) ? bufferedUpdates : []) {
+      if (update?.kind === 'upsert' && update.agent?.id) {
+        applyFullAgentServerUpdate(record, update);
+        const delivered = fullAgentsForHost(record.serverId, record.includeBackground).find((agent) => agent.id === update.agent.id);
+        if (delivered && !record.released && record.observer) {
+          record.observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: delivered, subscriptionId: nextSubscriptionId } });
+        }
+      } else if (update?.kind === 'remove' && update.agentId) {
+        applyFullAgentServerUpdate(record, update);
+        if (!record.released && record.observer) {
+          record.observer.update({ type: 'agent_update', payload: { kind: 'remove', agentId: update.agentId, subscriptionId: nextSubscriptionId } });
+        }
+      }
+    }
     reconnected += 1;
   }
   return reconnected;
 };
+function applyFullAgentServerUpdate(record, update) {
+  const explicit = Array.isArray(controls.fullAgents);
+  const source = explicit ? controls.fullAgents : controls.agents;
+  const belongs = (agent) => (agent.hostId ?? agent.ref?.hostId ?? controls.selfServerId) === record.serverId;
+  let next = source.slice();
+  if (update.kind === 'upsert') {
+    next = next.filter((agent) => !(agent.id === update.agent.id && belongs(agent)));
+    next.push({ ...update.agent, hostId: update.agent.hostId ?? update.agent.ref?.hostId ?? record.serverId });
+  } else if (update.kind === 'remove') {
+    next = next.filter((agent) => !(agent.id === update.agentId && belongs(agent)));
+  }
+  if (explicit) controls.fullAgents = next; else controls.agents = next;
+  const all = fullAgentsForHost(record.serverId, record.includeBackground).filter((agent) => !agent.archivedAt);
+  record.sent = new Map(all.map((agent) => [agent.id, agent]));
+}
 controls.holdFullAgentPages = () => { controls.fullAgentsPageGate = { holding: true, waiting: [] }; };
 controls.releaseFullAgentPages = () => {
   const gate = controls.fullAgentsPageGate;
@@ -362,15 +399,20 @@ export function getPaseoClient(serverId) {
         controls.agentApi.calls.push({ serverId, options: JSON.parse(JSON.stringify(options)) });
         const host = controls.hosts.find((candidate) => candidate.serverId === serverId);
         if (!host || host.status !== 'online') throw new Error(`Paseo host is disconnected: ${serverId}`);
+        const cursor = options.page?.cursor ?? null;
+        // Real cursor pages are a network round trip: buffered frames delivered right
+        // after the snapshot (same turn) can update the directory before the server
+        // materialises the updated_at keyset page.
+        if (!options.subscribe && cursor !== null) await Promise.resolve();
         if (controls.fullAgentsError) throw new Error(controls.fullAgentsError);
         const includeBackground = Boolean(options.includeBackground || options.filter?.includeBackground);
         const requestId = `full-agents-${controls.agentApi.calls.length}`;
-        const cursor = options.page?.cursor ?? null;
         if (!options.subscribe && cursor !== null && controls.fullAgentsPageError) throw new Error(controls.fullAgentsPageError);
         const includeArchived = options.filter?.includeArchived === true;
         const limit = effectiveFullAgentLimit(options.page?.limit);
         const { entries, pageInfo } = buildFullAgentsResponse(serverId, includeBackground, includeArchived, cursor, limit);
         if (!options.subscribe) {
+          if (cursor !== null) controls.agentApi.cursorPages.push({ serverId, cursor, entryIds: entries.map((entry) => entry.agent.id) });
           const response = { requestId, entries, pageInfo };
           if (cursor !== null && controls.fullAgentsPageGate.holding) {
             return await new Promise((resolve) => { controls.fullAgentsPageGate.waiting.push({ resolve, response }); });
@@ -381,6 +423,7 @@ export function getPaseoClient(serverId) {
         const record = {
           serverId, subscriptionId, includeBackground, released: false, observer: null,
           transportConnected: true, disconnects: 0, reconnects: 0, snapshots: 1, listenLimit: limit,
+          index: controls.agentApi.subscriptions.length + 1, subscriptionIds: [subscriptionId],
           sent: new Map(entries.map((entry) => [entry.agent.id, entry.agent])),
         };
         const subscription = {
@@ -414,17 +457,52 @@ function effectiveFullAgentLimit(requested) {
   return typeof cap === 'number' && cap > 0 ? Math.min(base, cap) : base;
 }
 
+function fullAgentUpdatedMs(agent) {
+  const parsed = Date.parse(agent?.updatedAt ?? '');
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** Real host updated_at keyset order: newest first, id ascending on equal timestamps. */
+function compareFullAgentKeys(leftMs, leftId, rightMs, rightId) {
+  if (leftMs !== rightMs) return rightMs - leftMs;
+  if (leftId === rightId) return 0;
+  return leftId < rightId ? -1 : 1;
+}
+
+function encodeFullAgentCursor(agent) {
+  return btoa(JSON.stringify([agent.updatedAt ?? '', agent.id]));
+}
+
+function decodeFullAgentCursor(cursor) {
+  try {
+    const parsed = JSON.parse(atob(String(cursor)));
+    if (Array.isArray(parsed) && typeof parsed[0] === 'string' && typeof parsed[1] === 'string') {
+      const parsedMs = Date.parse(parsed[0]);
+      return { id: parsed[1], ms: Number.isFinite(parsedMs) ? parsedMs : 0 };
+    }
+  } catch {
+    // fall through to the explicit invalid-cursor error
+  }
+  throw new Error(`invalid updated_at keyset cursor: ${String(cursor)}`);
+}
+
 function buildFullAgentsResponse(serverId, includeBackground, includeArchived, cursor, limit) {
   const all = fullAgentsForHost(serverId, includeBackground).filter((agent) => includeArchived || !agent.archivedAt);
-  const offset = Number(cursor ?? 0) || 0;
-  const slice = all.slice(offset, offset + limit);
-  const nextOffset = offset + slice.length;
+  const sorted = all.slice().sort((left, right) => compareFullAgentKeys(fullAgentUpdatedMs(left), left.id, fullAgentUpdatedMs(right), right.id));
+  let candidates = sorted;
+  if (cursor !== null && cursor !== undefined) {
+    const boundary = decodeFullAgentCursor(cursor);
+    candidates = sorted.filter((agent) => compareFullAgentKeys(fullAgentUpdatedMs(agent), agent.id, boundary.ms, boundary.id) > 0);
+  }
+  const slice = candidates.slice(0, limit);
+  const last = slice[slice.length - 1];
+  const hasMore = candidates.length > slice.length;
   return {
     entries: slice.map((agent) => ({ agent, project: null })),
     pageInfo: {
-      hasMore: nextOffset < all.length,
-      nextCursor: nextOffset < all.length ? String(nextOffset) : null,
-      prevCursor: offset > 0 ? String(offset) : null,
+      hasMore,
+      nextCursor: hasMore && last ? encodeFullAgentCursor(last) : null,
+      prevCursor: cursor ?? null,
       totalCount: all.length,
     },
   };

@@ -10,8 +10,21 @@
  *     fresh full snapshot and lines 61-73 call `deliver(observer)` →
  *     `observer.snapshot(value)` again through the same observer object.
  * The directory never sees an `error`, a `release` or a new `agents.list`
- * subscription for this reconnect. Every later snapshot is a new authoritative
- * baseline generation that must be paginated completely and committed atomically.
+ * subscription request for this reconnect. Every later snapshot is a new
+ * authoritative baseline generation that must be paginated completely.
+ *
+ * Fidelity additions (dispatch 240-I r2):
+ *   - the server rotates `subscriptionId` on every reconnect (owned.js updates
+ *     `id = value.subscriptionId` from the fresh fetch_agents_response);
+ *   - `agents.list` pagination is an updated_at keyset: rows are ordered by
+ *     updatedAt DESC then id ASC and the opaque cursor is the last row's
+ *     (updatedAt, id). An agent updated mid-pagination moves ahead of the
+ *     cursor and is therefore omitted by later cursor pages — exactly the gap
+ *     the live `agent_update` stream must fill;
+ *   - `reconnect(record, bufferedUpdates)` can deliver server buffered updates
+ *     synchronously right after the snapshot through the same observer
+ *     (owned.js deliver(snapshot) then buffered/received updates), while the
+ *     first cursor response is still pending.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -48,6 +61,35 @@ function agent(id, extra = {}) {
     title: id,
     ...extra,
   };
+}
+
+function updatedAtMs(agentValue) {
+  const parsed = Date.parse(agentValue?.updatedAt ?? "");
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** updated_at keyset order used by the real host: newest first, id ascending on ties. */
+function compareAgentKeys(leftMs, leftId, rightMs, rightId) {
+  if (leftMs !== rightMs) return rightMs - leftMs;
+  if (leftId === rightId) return 0;
+  return leftId < rightId ? -1 : 1;
+}
+
+function encodeAgentCursor(agentValue) {
+  return Buffer.from(JSON.stringify([agentValue.updatedAt ?? "", agentValue.id]), "utf8").toString("base64url");
+}
+
+function decodeAgentCursor(cursor) {
+  try {
+    const parsed = JSON.parse(Buffer.from(String(cursor), "base64url").toString("utf8"));
+    if (Array.isArray(parsed) && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      const ms = Date.parse(parsed[0]);
+      return { updatedAt: parsed[0], id: parsed[1], ms: Number.isFinite(ms) ? ms : 0 };
+    }
+  } catch {
+    // fall through to the explicit invalid-cursor error below
+  }
+  throw new Error(`invalid updated_at keyset cursor: ${String(cursor)}`);
 }
 
 function createFakeScheduler() {
@@ -102,17 +144,24 @@ function createOwnedSubscriptionHost(serverId, initialAgents) {
     const includeBackground = Boolean(options.includeBackground || options.filter?.includeBackground);
     const includeArchived = options.filter?.includeArchived === true;
     const all = [...current.values()].filter((entry) => (includeBackground || !entry.background) && (includeArchived || !entry.archivedAt));
+    const sorted = all.slice().sort((left, right) => compareAgentKeys(updatedAtMs(left), left.id, updatedAtMs(right), right.id));
+    let candidates = sorted;
+    const cursor = options.page?.cursor ?? null;
+    if (cursor !== null) {
+      const boundary = decodeAgentCursor(cursor);
+      candidates = sorted.filter((entry) => compareAgentKeys(updatedAtMs(entry), entry.id, boundary.ms, boundary.id) > 0);
+    }
     const limit = options.page?.limit ?? 200;
-    const offset = Number(options.page?.cursor ?? 0) || 0;
-    const slice = all.slice(offset, offset + limit);
-    const nextOffset = offset + slice.length;
+    const slice = candidates.slice(0, limit);
+    const last = slice[slice.length - 1];
+    const hasMore = candidates.length > slice.length;
     return {
       requestId: `req-${++seq}`,
       entries: slice.map((entry) => ({ agent: { ...entry }, project: null })),
       pageInfo: {
-        hasMore: nextOffset < all.length,
-        nextCursor: nextOffset < all.length ? String(nextOffset) : null,
-        prevCursor: offset > 0 ? String(offset) : null,
+        hasMore,
+        nextCursor: hasMore && last ? encodeAgentCursor(last) : null,
+        prevCursor: cursor,
         totalCount: all.length,
       },
     };
@@ -132,11 +181,21 @@ function createOwnedSubscriptionHost(serverId, initialAgents) {
       record.connected = false;
       record.disconnects += 1;
     },
-    /** OwnedSubscriptions.restore(): same subscription/observer, fresh authoritative snapshot, no error. */
-    reconnect(record) {
+    /**
+     * OwnedSubscriptions.restore(): same client handle/observer, server rotates the
+     * subscriptionId and sends a fresh authoritative snapshot; no error callback.
+     * `bufferedUpdates` mimic server updates delivered right after that snapshot
+     * (owned.js deliver(observer) then buffered/received agent_update frames).
+     */
+    reconnect(record, bufferedUpdates = []) {
       assert.ok(record && !record.released && record.rawObserver, "reconnect requires the retained observer");
       record.connected = true;
       record.snapshots += 1;
+      record.reconnects += 1;
+      const nextSubscriptionId = `sub-${serverId}-${records.length + 1}-r${record.reconnects}`;
+      record.subscriptionId = nextSubscriptionId;
+      record.subscription.subscriptionId = nextSubscriptionId;
+      record.subscriptionIds.push(nextSubscriptionId);
       const response = buildPlainResponse({
         includeBackground: true,
         filter: { includeArchived: false, includeBackground: true },
@@ -144,10 +203,19 @@ function createOwnedSubscriptionHost(serverId, initialAgents) {
       });
       record.rawObserver.snapshot({
         requestId: `reconnect-${++seq}`,
-        subscriptionId: record.subscriptionId,
+        subscriptionId: nextSubscriptionId,
         entries: response.entries,
         pageInfo: response.pageInfo,
       });
+      for (const update of bufferedUpdates) {
+        if (update?.kind === "upsert" && update.agent?.id) {
+          current.set(update.agent.id, { ...update.agent });
+          if (!record.released) record.rawObserver?.update({ type: "agent_update", payload: { kind: "upsert", agent: { ...update.agent }, subscriptionId: nextSubscriptionId } });
+        } else if (update?.kind === "remove" && update.agentId) {
+          current.delete(update.agentId);
+          if (!record.released) record.rawObserver?.update({ type: "agent_update", payload: { kind: "remove", agentId: update.agentId, subscriptionId: nextSubscriptionId } });
+        }
+      }
     },
     emitSnapshot(record, snapshot) { record.rawObserver?.snapshot(snapshot); },
     pushUpsert(snapshot) {
@@ -176,12 +244,14 @@ function createOwnedSubscriptionHost(serverId, initialAgents) {
         const subscriptionId = `sub-${serverId}-${records.length + 1}`;
         const record = {
           subscriptionId,
+          subscriptionIds: [subscriptionId],
           observer: null,
           rawObserver: null,
           released: false,
           releases: 0,
           connected: true,
           disconnects: 0,
+          reconnects: 0,
           snapshots: 1,
           listenLimit: options.page?.limit ?? 200,
           initialEntries: response.entries,
@@ -209,6 +279,7 @@ function createOwnedSubscriptionHost(serverId, initialAgents) {
             if (activeRecord === record) activeRecord = null;
           },
         };
+        record.subscription = subscription;
         records.push(record);
         return { ...response, subscriptionId, subscription };
       },
@@ -274,6 +345,9 @@ test("R101 silent reconnect: same subscription re-delivers a snapshot without er
 
   assert.equal(host.records.length, 1, "reconnect reused the same subscription object");
   assert.equal(record.releases, 0);
+  assert.equal(record.subscriptionIds.length, 2, "the server rotated the subscription id on restore");
+  assert.notEqual(record.subscriptionIds[1], record.subscriptionIds[0], "reconnect uses a fresh server-side subscription id");
+  assert.equal(record.subscriptionId, record.subscriptionIds[1], "the retained client handle now routes through the rotated id");
   assert.equal(directory.isHostLive("h1"), true);
   assert.equal(directory.liveHostIds.has("h1"), true);
   assert.deepEqual(clock.pendingDelays(), [], "silent reconnect is recovered from the snapshot, not by a timed refresh");
@@ -353,8 +427,10 @@ test("R101 silent reconnect: every cursor page is re-fetched for the new generat
   await flush();
 
   assert.equal(pendingPages.length, 1, "the second+ snapshot starts a new pagination pass instead of being treated as one increment");
-  assert.equal(pendingPages[0].cursor, "2");
+  assert.equal(typeof pendingPages[0].cursor, "string");
+  assert.ok(pendingPages[0].cursor.length > 0, "the cursor is the opaque updated_at keyset boundary of the last first-page row");
   assert.equal(pendingPages[0].response.entries.length, 2);
+  assert.deepEqual(pendingPages[0].response.entries.map((entry) => entry.agent.id), ["new-3", "new-4"]);
   assert.deepEqual([...directory.states.entries()], [...oldSnapshot.entries()], "while the new baseline is still paginating the old host state stays untouched (no flash of empty)");
   assert.equal(h.notifications, 0, "no partial/empty state is published before the new generation commits");
   assert.equal(directory.isHostLive("h1"), true);
@@ -363,7 +439,10 @@ test("R101 silent reconnect: every cursor page is re-fetched for the new generat
   pendingPages[0].resolve(pendingPages[0].response);
   await flush();
   assert.equal(pendingPages.length, 2, "pagination follows the nextCursor of the re-delivered snapshot to the end");
-  assert.equal(pendingPages[1].cursor, "4");
+  assert.equal(typeof pendingPages[1].cursor, "string");
+  assert.ok(pendingPages[1].cursor.length > 0);
+  assert.notEqual(pendingPages[1].cursor, pendingPages[0].cursor, "each keyset page advances the updated_at boundary");
+  assert.deepEqual(pendingPages[1].response.entries.map((entry) => entry.agent.id), ["new-5"]);
   assert.deepEqual([...directory.states.entries()], [...oldSnapshot.entries()], "first later page is staged, not published mid-rebuild");
   assert.equal(h.notifications, 0);
 
@@ -380,6 +459,8 @@ test("R101 silent reconnect: every cursor page is re-fetched for the new generat
   assert.equal(host.calls.filter((call) => call.subscribe).length, 1, "still one single subscription");
   assert.equal(host.records.length, 1);
   assert.equal(host.releases, 0);
+  assert.equal(record.subscriptionIds.length, 2, "the reconnect rotated the server subscription id once");
+  assert.notEqual(record.subscriptionIds[1], record.subscriptionIds[0]);
   assert.deepEqual(clock.pendingDelays(), [], "no timed full refresh is needed");
   directory.dispose();
 });
@@ -398,8 +479,9 @@ test("R101 silent reconnect: realtime upsert and remove arriving during paginati
   assert.ok(record);
 
   const next = [
-    agent("a", { status: "running", updatedAt: at(6) }),
-    agent("b", { status: "running", updatedAt: at(6) }),
+    // Newest first (updated_at DESC keyset): a,b are the first page; the stale page 2 below holds y,z.
+    agent("a", { status: "running", updatedAt: at(2) }),
+    agent("b", { status: "running", updatedAt: at(2) }),
     // Stale cursor-page body captured by the server before the realtime update.
     agent("y", { status: "idle", requiresAttention: true, attentionReason: "finished", waitingOn: 0, updatedAt: T }),
     agent("z", { status: "running", updatedAt: T }),
@@ -414,7 +496,8 @@ test("R101 silent reconnect: realtime upsert and remove arriving during paginati
   host.reconnect(record);
   await flush();
   assert.equal(pendingPages.length, 1);
-  assert.equal(pendingPages[0].cursor, "2");
+  assert.equal(typeof pendingPages[0].cursor, "string");
+  assert.ok(pendingPages[0].cursor.length > 0, "cursor is the updated_at keyset boundary after the first page");
   assert.equal(pendingPages[0].response.entries[0].agent.id, "y");
   assert.equal(pendingPages[0].response.entries[0].agent.waitingOn, 0);
   assert.equal(pendingPages[0].response.entries[1].agent.id, "z");
@@ -484,6 +567,9 @@ test("R101 silent reconnect: consecutive reconnects each rebuild from the newest
   assert.equal(deriveOfficialAgentBucket(directory.states.get(keyOf("s4"))), "attention");
   assert.equal(directory.states.has(keyOf("s1")), false);
   assert.equal(record.snapshots, 3, "initial snapshot + two re-delivered snapshots on the same observer");
+  assert.equal(record.subscriptionIds.length, 3, "each reconnect rotated the server subscription id");
+  assert.equal(new Set(record.subscriptionIds).size, 3, "every server-side subscription id is distinct while the client observer handle stays the same");
+  assert.equal(record.subscriptionId, record.subscriptionIds[2]);
   assert.equal(host.records.length, 1, "never created another subscription");
   assert.equal(host.releases, 0);
   assert.equal(host.calls.length, 1, "both reconnects were single-page snapshots");
@@ -492,7 +578,7 @@ test("R101 silent reconnect: consecutive reconnects each rebuild from the newest
   directory.dispose();
 });
 
-test("R101 silent reconnect: late pages from an older reconnect generation are discarded", async () => {
+test("R101 silent reconnect: an old generation page that succeeds after the new generation already committed is discarded", async () => {
   const h = harness([agent("i1", { status: "running", updatedAt: at(10) })], 2);
   const { host, directory, clock } = h;
   directory.setOnlineHosts(["h1"]);
@@ -517,7 +603,8 @@ test("R101 silent reconnect: late pages from an older reconnect generation are d
   await flush();
   assert.equal(pendingPages.length, 1, "generation A requested its cursor page");
   const pageA = pendingPages[0];
-  assert.equal(pageA.cursor, "2");
+  assert.equal(typeof pageA.cursor, "string");
+  assert.ok(pageA.cursor.length > 0);
   assert.equal(pageA.response.entries[0].agent.id, "a3");
 
   // Before A's page resolves the transport reconnects again: generation B supersedes A.
@@ -579,7 +666,7 @@ test("R101 silent reconnect: pagination failure keeps the old state, advances ba
   ];
   let failCursorPages = true;
   host.setHook((options, call) => {
-    if (!options.subscribe && call.cursor === "2" && failCursorPages) throw new Error("reconnect page 2 fetch failed");
+    if (!options.subscribe && call.cursor !== null && failCursorPages) throw new Error("reconnect page 2 fetch failed");
     return undefined;
   });
   h.resetNotifications();
@@ -663,4 +750,309 @@ test("R101 silent reconnect: unmount/dispose during pagination releases the subs
   directory.setOnlineHosts(["h1"]);
   await flush();
   assert.equal(host.records.length, 1, "a disposed directory ignores later desired-host updates");
+});
+
+test("R101 rebuild: a failed retry after a reconnect failure keeps the old complete baseline and never mixes staged first-page rows", async () => {
+  const oldAgents = [
+    agent("o1", { status: "running", updatedAt: at(10) }),
+    agent("o2", { status: "idle", waitingOn: 1, updatedAt: at(10) }),
+    agent("o3", { status: "running", updatedAt: at(10) }),
+  ];
+  const h = harness(oldAgents, 2);
+  const { host, directory, clock } = h;
+  directory.setOnlineHosts(["h1"]);
+  await flush();
+  assert.deepEqual(stateIds(directory), ["o1", "o2", "o3"], "initial load completed all pages and established the first complete baseline");
+  assert.equal(host.records.length, 1);
+  assert.equal(host.calls.length, 2);
+  const oldRecord = host.activeRecord;
+  assert.ok(oldRecord);
+  const before = new Map(directory.states);
+
+  const next = [
+    agent("n1", { status: "idle", waitingOn: 2, updatedAt: at(2) }),
+    agent("n2", { status: "running", updatedAt: at(2) }),
+    agent("n3", { status: "running", updatedAt: at(2) }),
+    agent("n4", { status: "running", updatedAt: at(2) }),
+  ];
+  let failCursorPages = true;
+  host.setHook((options, call) => {
+    if (!options.subscribe && call.cursor !== null && failCursorPages) throw new Error("rebuild page 2 fetch failed");
+    return undefined;
+  });
+  // First failure: silent reconnect baseline fails on its later page.
+  host.disconnect(oldRecord);
+  host.setAgents(next);
+  host.reconnect(oldRecord);
+  await flush();
+  assert.equal(directory.isHostLive("h1"), false);
+  assert.deepEqual([...directory.states.entries()], [...before.entries()]);
+  assert.equal(oldRecord.released, true);
+  assert.deepEqual(clock.pendingDelays(), [1000]);
+
+  // Scheduled retry creates a brand-new HostConnection whose first snapshot is n1,n2.
+  // Its later page fails again: the host already had a complete baseline, so the retry
+  // must also stage atomically and never publish n1,n2 over/next to o1,o2,o3.
+  await clock.runNext();
+  await flush();
+  assert.equal(host.records.length, 2, "the scheduled retry established a fresh connection and subscription");
+  const retryRecord = host.records[1];
+  assert.equal(retryRecord.released, true, "the second pagination failure released the retry connection");
+  assert.equal(host.releases, 2);
+  assert.deepEqual(stateIds(directory), ["o1", "o2", "o3"], "the reported mixing n1,n2,o1,o2,o3 must not happen");
+  assert.deepEqual([...directory.states.entries()], [...before.entries()], "the old complete baseline is preserved byte-for-byte while the failed retry is discarded");
+  assert.equal(directory.states.has(keyOf("n1")), false);
+  assert.equal(directory.states.has(keyOf("n2")), false);
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(keyOf("o2"))), "waiting");
+  assert.equal(directory.isHostLive("h1"), false);
+  assert.deepEqual(clock.pendingDelays(), [2000], "a second failed rebuild advances the existing backoff ladder");
+
+  // Third attempt succeeds completely: atomic replacement, absent old rows removed, backoff cleared.
+  failCursorPages = false;
+  host.setHook(null);
+  await clock.runNext();
+  await flush();
+  assert.equal(host.records.length, 3);
+  assert.equal(host.releases, 2, "the third connection stays subscribed");
+  assert.equal(directory.isHostLive("h1"), true);
+  assert.deepEqual(stateIds(directory), ["n1", "n2", "n3", "n4"]);
+  for (const gone of ["o1", "o2", "o3"]) assert.equal(directory.states.has(keyOf(gone)), false, gone);
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(keyOf("n1"))), "waiting");
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(keyOf("n2"))), "running");
+  assert.deepEqual(clock.pendingDelays(), []);
+  directory.dispose();
+});
+
+test("R101 first load without any complete baseline: pages stay incremental and a mid-load failure retries incrementally until the first complete success", async () => {
+  const dataset = [
+    agent("a1", { status: "running", updatedAt: at(10) }),
+    agent("a2", { status: "running", updatedAt: at(10) }),
+    agent("a3", { status: "running", updatedAt: at(10) }),
+    agent("a4", { status: "running", updatedAt: at(10) }),
+    agent("a5", { status: "running", updatedAt: at(10) }),
+  ];
+  const h = harness(dataset, 2);
+  const { host, directory, clock } = h;
+  let failedFirstCursor = false;
+  let holdPages = false;
+  const pendingPages = [];
+  host.setHook((options, call, self) => {
+    if (options.subscribe) return undefined;
+    if (!failedFirstCursor) {
+      failedFirstCursor = true;
+      throw new Error("first load page 2 failed");
+    }
+    if (holdPages) {
+      const response = self.buildPlainResponse(options);
+      return new Promise((resolve) => { pendingPages.push({ cursor: call.cursor, response, resolve }); });
+    }
+    return undefined;
+  });
+  directory.setOnlineHosts(["h1"]);
+  await flush();
+  // Never-completed host: first page is shown immediately (page-by-page incremental display is kept only for first open).
+  assert.deepEqual(stateIds(directory), ["a1", "a2"], "first page is displayed before later pages arrive");
+  assert.equal(host.records.length, 1);
+  assert.equal(host.records[0].released, true);
+  assert.equal(directory.isHostLive("h1"), false);
+  assert.deepEqual(clock.pendingDelays(), [1000], "first-load pagination failure still retries on the backoff ladder");
+
+  // Retry while the host has still never had a complete baseline: it keeps incremental page display.
+  holdPages = true;
+  await clock.runNext();
+  await flush();
+  assert.equal(host.records.length, 2);
+  assert.equal(directory.isHostLive("h1"), true, "the first-load retry is live while showing pages incrementally");
+  assert.deepEqual(stateIds(directory), ["a1", "a2"], "the retry first page is applied immediately; no atomic staging is required before any complete baseline exists");
+  assert.equal(pendingPages.length, 1);
+  assert.ok(pendingPages[0].response.entries.length === 2);
+  pendingPages[0].resolve(pendingPages[0].response);
+  await flush();
+  assert.deepEqual(stateIds(directory), ["a1", "a2", "a3", "a4"], "page 2 becomes visible as soon as it arrives, before page 3 settles");
+  assert.equal(pendingPages.length, 2, "page 3 is now in flight");
+  pendingPages[1].resolve(pendingPages[1].response);
+  await flush();
+  assert.deepEqual(stateIds(directory), ["a1", "a2", "a3", "a4", "a5"], "the first fully completed baseline stores every page");
+  assert.equal(directory.isHostLive("h1"), true);
+  assert.deepEqual(clock.pendingDelays(), []);
+  assert.equal(host.releases, 1, "only the initially failed first-load subscription was released");
+  directory.dispose();
+});
+
+test("R101 silent reconnect: a late page rejection from an older generation never releases the current connection, notifies or schedules retries", async () => {
+  const h = harness([agent("i1", { status: "running", updatedAt: at(10) })], 2);
+  const { host, directory, clock } = h;
+  directory.setOnlineHosts(["h1"]);
+  await flush();
+  const record = host.activeRecord;
+  assert.ok(record);
+  const pendingPages = [];
+  host.setHook((options, call, self) => {
+    const response = self.buildPlainResponse(options);
+    return new Promise((resolve, reject) => { pendingPages.push({ cursor: call.cursor, response, resolve, reject }); });
+  });
+
+  // Generation A: 4 agents → snapshot first page staged + one cursor request still pending.
+  host.disconnect(record);
+  host.setAgents([
+    agent("a1", { status: "running", updatedAt: at(5) }),
+    agent("a2", { status: "running", updatedAt: at(5) }),
+    agent("a3", { status: "running", updatedAt: at(5) }),
+    agent("a4", { status: "running", updatedAt: at(5) }),
+  ]);
+  host.reconnect(record);
+  await flush();
+  assert.equal(pendingPages.length, 1, "generation A has a late-settling cursor page");
+  const pageA = pendingPages[0];
+
+  // Generation B supersedes A and is single-page, so it commits immediately.
+  host.disconnect(record);
+  host.setAgents([
+    agent("b1", { status: "idle", waitingOn: 1, updatedAt: at(3) }),
+    agent("b2", { status: "running", updatedAt: at(3) }),
+  ]);
+  host.reconnect(record);
+  await flush();
+  assert.deepEqual(stateIds(directory), ["b1", "b2"]);
+  const committed = new Map(directory.states);
+  const notificationsBefore = h.notifications;
+  const callsBefore = host.calls.length;
+  assert.equal(record.subscriptionIds.length, 3);
+
+  // Generation A's page now REJECTS late. It must be treated as stale noise only.
+  pageA.reject(new Error("stale generation page fetch failed"));
+  await flush();
+  assert.deepEqual([...directory.states.entries()], [...committed.entries()], "late rejection leaves the committed new generation untouched");
+  assert.equal(directory.isHostLive("h1"), true, "stale rejection must not invalidate the current connection");
+  assert.equal(directory.liveHostIds.has("h1"), true);
+  assert.equal(record.released, false, "stale rejection must not release the rotated current subscription");
+  assert.equal(record.releases, 0);
+  assert.equal(host.releases, 0);
+  assert.equal(host.records.length, 1, "stale rejection never opens another connection");
+  assert.deepEqual(clock.pendingDelays(), [], "stale rejection must not schedule a reconnect timer");
+  assert.equal(clock.pendingCount(), 0);
+  assert.equal(h.notifications, notificationsBefore, "stale rejection emits no subscriber notification");
+  assert.equal(host.calls.length, callsBefore, "stale rejection triggers no extra list call");
+  directory.dispose();
+});
+
+test("R101 silent reconnect: server updates buffered immediately behind the re-delivered snapshot are applied at once and win over the staged baseline", async () => {
+  const h = harness([
+    agent("old-1", { status: "running", updatedAt: at(10) }),
+    agent("old-2", { status: "running", updatedAt: at(10) }),
+  ], 2);
+  const { host, directory, clock } = h;
+  directory.setOnlineHosts(["h1"]);
+  await flush();
+  const record = host.activeRecord;
+  assert.ok(record);
+  const before = new Map(directory.states);
+  const pendingPages = [];
+  host.setHook((options, call, self) => {
+    const response = self.buildPlainResponse(options);
+    return new Promise((resolve) => { pendingPages.push({ cursor: call.cursor, response, resolve }); });
+  });
+  // updated_at DESC keyset: a,b (at 2 min) form the snapshot first page; c (4 min), d (5 min) the stale later page.
+  const next = [
+    agent("a", { status: "running", updatedAt: at(2) }),
+    agent("b", { status: "running", updatedAt: at(2) }),
+    agent("c", { status: "running", updatedAt: at(4) }),
+    agent("d", { status: "running", updatedAt: at(5) }),
+  ];
+  host.disconnect(record);
+  host.setAgents(next);
+  const bufferedB = agent("b", { status: "idle", waitingOn: 2, title: "b-buffered", updatedAt: at(1) });
+  host.reconnect(record, [
+    { kind: "upsert", agent: bufferedB },
+    { kind: "remove", agentId: "a" },
+  ]);
+  await flush();
+  assert.equal(record.subscriptionIds.length, 2);
+  assert.notEqual(record.subscriptionIds[1], record.subscriptionIds[0]);
+  assert.equal(pendingPages.length, 1, "the snapshot started its pagination and the cursor page is in flight");
+  // The buffered frames were delivered synchronously right after the snapshot, before the cursor page settled.
+  const immediateB = directory.states.get(keyOf("b"));
+  assert.equal(immediateB.status, "idle", "buffered upsert is applied immediately, not waiting for the baseline commit");
+  assert.equal(immediateB.waitingOn, 2);
+  assert.equal(immediateB.title, "b-buffered");
+  assert.equal(immediateB.updatedAt, at(1));
+  assert.equal(deriveOfficialAgentBucket(immediateB), "waiting");
+  assert.equal(directory.states.has(keyOf("a")), false, "buffered remove is applied immediately");
+  assert.equal(directory.states.has(keyOf("old-1")), true, "untouched old rows remain until commit");
+  assert.equal(directory.states.has(keyOf("old-2")), true);
+  assert.deepEqual(pendingPages[0].response.entries.map((entry) => entry.agent.id), ["c", "d"], "the cursor page was computed against the pre-buffer snapshot boundary");
+
+  pendingPages[0].resolve(pendingPages[0].response);
+  await flush();
+  assert.deepEqual(stateIds(directory), ["b", "c", "d"], "commit merges staged c/d with the realtime/buffered final view; a stays removed and old rows are deleted");
+  const finalB = directory.states.get(keyOf("b"));
+  assert.equal(finalB.title, "b-buffered", "staged pre-buffer b never overwrites the buffered upsert");
+  assert.equal(finalB.waitingOn, 2);
+  assert.equal(deriveOfficialAgentBucket(finalB), "waiting");
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(keyOf("c"))), "running");
+  assert.equal(deriveOfficialAgentBucket(directory.states.get(keyOf("d"))), "running");
+  assert.equal(directory.states.has(keyOf("a")), false);
+  assert.equal(directory.isHostLive("h1"), true);
+  assert.equal(host.records.length, 1);
+  assert.deepEqual(clock.pendingDelays(), []);
+  directory.dispose();
+});
+
+test("R101 silent reconnect: a directory change that moves a later row ahead of the updated_at keyset cursor is omitted by pagination and filled by the realtime update", async () => {
+  const h = harness([
+    agent("old-1", { status: "running", updatedAt: at(10) }),
+    agent("old-2", { status: "running", updatedAt: at(10) }),
+  ], 2);
+  const { host, directory, clock } = h;
+  directory.setOnlineHosts(["h1"]);
+  await flush();
+  const record = host.activeRecord;
+  assert.ok(record);
+  const pendingPages = [];
+  let movedC = false;
+  host.setHook((options, call, self) => {
+    if (!options.subscribe && call.cursor !== null && !movedC) {
+      movedC = true;
+      // Directory change after the snapshot was taken: c moves to the top (newest updated_at) and is delivered live.
+      host.pushUpsert(agent("c", { status: "idle", waitingOn: 2, title: "moved-c", updatedAt: at(1) }));
+    }
+    const response = self.buildPlainResponse(options);
+    return new Promise((resolve) => { pendingPages.push({ cursor: call.cursor, response, resolve }); });
+  });
+  // Page 1 snapshot: a,b (2 min). c (4 min) and d (5 min) would have been page 2 under the old keyset boundary b@2min.
+  host.disconnect(record);
+  host.setAgents([
+    agent("a", { status: "running", updatedAt: at(2) }),
+    agent("b", { status: "running", updatedAt: at(2) }),
+    agent("c", { status: "running", updatedAt: at(4) }),
+    agent("d", { status: "running", updatedAt: at(5) }),
+  ]);
+  host.reconnect(record);
+  await flush();
+
+  // c was updated to at(1) before the cursor page was materialised: it now sorts AHEAD of the boundary b@2min,
+  // so updated_at keyset pagination does not return it on the cursor page at all.
+  assert.equal(pendingPages.length, 1);
+  assert.deepEqual(pendingPages[0].response.entries.map((entry) => entry.agent.id), ["d"], "keyset pagination skips c after it moved to the top of the directory");
+  const liveC = directory.states.get(keyOf("c"));
+  assert.ok(liveC, "c exists in the directory only because the realtime upsert filled the pagination gap");
+  assert.equal(liveC.title, "moved-c");
+  assert.equal(liveC.waitingOn, 2);
+  assert.equal(liveC.updatedAt, at(1));
+  assert.equal(deriveOfficialAgentBucket(liveC), "waiting");
+  assert.equal(directory.states.has(keyOf("old-1")), true, "old baseline rows are kept until the generation commits");
+
+  pendingPages[0].resolve(pendingPages[0].response);
+  await flush();
+  assert.deepEqual(stateIds(directory), ["a", "b", "c", "d"], "the realtime-filled c survives the atomic commit together with staged a,b,d");
+  const finalC = directory.states.get(keyOf("c"));
+  assert.equal(finalC.title, "moved-c");
+  assert.equal(finalC.waitingOn, 2);
+  assert.equal(deriveOfficialAgentBucket(finalC), "waiting");
+  for (const id of ["a", "b", "d"]) assert.equal(deriveOfficialAgentBucket(directory.states.get(keyOf(id))), "running", id);
+  for (const gone of ["old-1", "old-2"]) assert.equal(directory.states.has(keyOf(gone)), false, gone);
+  assert.equal(directory.isHostLive("h1"), true);
+  assert.equal(host.records.length, 1);
+  assert.deepEqual(clock.pendingDelays(), []);
+  directory.dispose();
 });

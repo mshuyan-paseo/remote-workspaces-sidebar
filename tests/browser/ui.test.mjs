@@ -5694,9 +5694,12 @@ test('R101 silent reconnect: no-error re-delivery on the same subscription turns
       snapshots: record.snapshots,
       reconnects: record.reconnects,
       recordReleased: record.released,
+      subscriptionIdCount: record.subscriptionIds.length,
+      distinctSubscriptionIds: new Set(record.subscriptionIds).size,
+      rotatedSubscriptionId: record.subscriptionId === record.subscriptionIds[1] && record.subscriptionIds[0] !== record.subscriptionIds[1],
     };
   });
-  assert.deepEqual(reconnected, { count: 1, subscriptions: 1, released: 0, calls: initialCalls, snapshots: 2, reconnects: 1, recordReleased: false }, 'the second snapshot reused the same live subscription; a single-page baseline needs no extra list call');
+  assert.deepEqual(reconnected, { count: 1, subscriptions: 1, released: 0, calls: initialCalls, snapshots: 2, reconnects: 1, recordReleased: false, subscriptionIdCount: 2, distinctSubscriptionIds: 2, rotatedSubscriptionId: true }, 'the second snapshot reused the same live subscription while rotating the server subscription id; a single-page baseline needs no extra list call');
   await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 重连变空闲，')), null, { timeout: 4000 });
   await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 断线被归档，')), null, { timeout: 4000 });
   const kept = await readSessionVisual(page, '重连保持运行');
@@ -5716,9 +5719,19 @@ test('R101 silent reconnect: no-error re-delivery on the same subscription turns
     f.seed({ agents: light, fullAgents: full });
     const count = f.reconnectFullAgents('h1');
     const record = f.agentApi.subscriptions[0];
-    return { count, subscriptions: f.agentApi.subscriptions.length, released: f.agentApi.released, snapshots: record.snapshots, reconnects: record.reconnects, calls: f.agentApi.calls.length };
+    return {
+      count,
+      subscriptions: f.agentApi.subscriptions.length,
+      released: f.agentApi.released,
+      snapshots: record.snapshots,
+      reconnects: record.reconnects,
+      calls: f.agentApi.calls.length,
+      subscriptionIdCount: record.subscriptionIds.length,
+      distinctSubscriptionIds: new Set(record.subscriptionIds).size,
+      rotatedSubscriptionId: record.subscriptionId === record.subscriptionIds[2] && record.subscriptionIds[2] !== record.subscriptionIds[1],
+    };
   }, { light: [s3Done, s4Waiting], full: [{ ...s3Done }, { ...s4Waiting }] });
-  assert.deepEqual(second, { count: 1, subscriptions: 1, released: 0, snapshots: 3, reconnects: 2, calls: initialCalls }, 'the second reconnect reused the same subscription once more');
+  assert.deepEqual(second, { count: 1, subscriptions: 1, released: 0, snapshots: 3, reconnects: 2, calls: initialCalls, subscriptionIdCount: 3, distinctSubscriptionIds: 3, rotatedSubscriptionId: true }, 'the second reconnect reused the same client subscription once more and rotated the server subscription id again');
   await page.getByRole('button', { name: /^打开会话 二次重连新增等待，等待中，/ }).waitFor({ state: 'visible', timeout: 4000 });
   await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 重连保持运行，')), null, { timeout: 4000 });
   assert.equal(await page.getByRole('button', { name: /^打开会话 二次重连新增等待，等待中，/ }).count(), 1, 'the new waiting session comes from the second authoritative baseline (complete waitingOn>0; the reduced light idle row alone would be done)');
@@ -5763,7 +5776,11 @@ test('R101 silent reconnect: a multi-page baseline is re-fetched completely and 
     subscriptions: window.fixture.agentApi.subscriptions.length,
     released: window.fixture.agentApi.released,
   }));
-  assert.deepEqual(initial.calls, [{ subscribe: true, cursor: null }, { subscribe: false, cursor: '2' }], 'initial multi-page baseline: subscribed first page + one plain cursor page');
+  assert.equal(initial.calls.length, 2, 'initial multi-page baseline: subscribed first page + one plain updated_at keyset cursor page');
+  assert.deepEqual(initial.calls.map((call) => call.subscribe), [true, false]);
+  assert.equal(initial.calls[0].cursor, null);
+  assert.equal(typeof initial.calls[1].cursor, 'string');
+  assert.ok(initial.calls[1].cursor.length > 0, 'cursor is the opaque updated_at keyset boundary of the last first-page row');
   assert.equal(initial.subscriptions, 1);
   assert.equal(initial.released, 0);
 
@@ -5822,14 +5839,21 @@ test('R101 silent reconnect: a multi-page baseline is re-fetched completely and 
     snapshots: window.fixture.agentApi.subscriptions[0].snapshots,
     reconnects: window.fixture.agentApi.subscriptions[0].reconnects,
     recordReleased: window.fixture.agentApi.subscriptions[0].released,
+    subscriptionIdCount: window.fixture.agentApi.subscriptions[0].subscriptionIds.length,
+    rotatedSubscriptionId: window.fixture.agentApi.subscriptions[0].subscriptionId === window.fixture.agentApi.subscriptions[0].subscriptionIds[1] && window.fixture.agentApi.subscriptions[0].subscriptionIds[0] !== window.fixture.agentApi.subscriptions[0].subscriptionIds[1],
     waitingPages: window.fixture.fullAgentsPageGate.waiting.length,
   }));
-  assert.deepEqual(final.calls, [
-    { subscribe: true, cursor: null }, { subscribe: false, cursor: '2' },
-    { subscribe: false, cursor: '2' }, { subscribe: false, cursor: '4' },
-  ], 'the reconnect generation re-fetched cursor pages 2 and 4 of its 5-agent baseline on the same subscription');
-  assert.deepEqual({ subscriptions: final.subscriptions, released: final.released, snapshots: final.snapshots, reconnects: final.reconnects, recordReleased: final.recordReleased, waitingPages: final.waitingPages },
-    { subscriptions: 1, released: 0, snapshots: 2, reconnects: 1, recordReleased: false, waitingPages: 0 });
+  assert.equal(final.calls.length, 4, 'initial subscribed page + one initial keyset page + two reconnect keyset pages');
+  assert.deepEqual(final.calls.map((call) => call.subscribe), [true, false, false, false], 'only the initial baseline uses agents.list({subscribe}); reconnect re-pages on the same owned subscription');
+  assert.equal(final.calls[0].cursor, null);
+  const pageCursors = final.calls.slice(1).map((call) => call.cursor);
+  for (const cursor of pageCursors) {
+    assert.equal(typeof cursor, 'string');
+    assert.ok(cursor.length > 0, 'every later page is requested with the opaque updated_at keyset boundary of the previous page last row');
+  }
+  assert.equal(new Set(pageCursors).size, 3, 'the initial and reconnect generations advance through distinct updated_at keyset boundaries');
+  assert.deepEqual({ subscriptions: final.subscriptions, released: final.released, snapshots: final.snapshots, reconnects: final.reconnects, recordReleased: final.recordReleased, subscriptionIdCount: final.subscriptionIdCount, rotatedSubscriptionId: final.rotatedSubscriptionId, waitingPages: final.waitingPages },
+    { subscriptions: 1, released: 0, snapshots: 2, reconnects: 1, recordReleased: false, subscriptionIdCount: 2, rotatedSubscriptionId: true, waitingPages: 0 });
   const wsVisual = await readR50WorkspaceVisual(page, '分页重连工作区');
   assert.ok(wsVisual.aria.startsWith('打开工作区 分页重连工作区，运行中，5 个活跃，共 5 个会话'), `all five new sessions are active through complete data: ${wsVisual.aria}`);
   assert.equal(wsVisual.countText, '5/5');
@@ -5841,7 +5865,8 @@ test('R101 silent reconnect: realtime update and removal arriving while a later 
   const now = Date.now();
   const iso = (agoMs) => new Date(now - agoMs).toISOString();
   const t10 = iso(60_000);
-  const t5 = iso(5_000);
+  // a1/a2 must be NEWER (2s ago) than the stale y/z page body (4s ago) under updated_at DESC keyset order.
+  const t5 = iso(2_000);
   const t4 = iso(4_000);
   const project = makeProject('p-r101-c', '翻页实时项目');
   const ws = makeWorkspace(project, 'w-r101-c', 'running', { title: '翻页实时工作区', lastPromptAt: iso(120_000) });
@@ -5891,9 +5916,15 @@ test('R101 silent reconnect: realtime update and removal arriving while a later 
   await page.getByRole('button', { name: /^打开会话 翻页中更新会话，有新结果，/ }).waitFor({ state: 'visible' });
   const held = await page.evaluate(() => {
     const record = window.fixture.agentApi.subscriptions[0];
-    return { reconnects: record.reconnects, snapshots: record.snapshots, released: record.released };
+    return {
+      reconnects: record.reconnects,
+      snapshots: record.snapshots,
+      released: record.released,
+      subscriptionIdCount: record.subscriptionIds.length,
+      rotatedSubscriptionId: record.subscriptionId === record.subscriptionIds[1] && record.subscriptionIds[0] !== record.subscriptionIds[1],
+    };
   });
-  assert.deepEqual(held, { reconnects: 1, snapshots: 2, released: false });
+  assert.deepEqual(held, { reconnects: 1, snapshots: 2, released: false, subscriptionIdCount: 2, rotatedSubscriptionId: true });
 
   // Realtime upsert during pagination: y is the complete waiting bump, applied immediately even though page 2 is still held.
   await page.evaluate((realtime) => {
@@ -6095,6 +6126,180 @@ test('R101 silent reconnect: unmounting during an in-flight reconnect pagination
   }));
   assert.deepEqual(afterLate, { rootFrames: 0, subscriptions: 1, released: 1, calls: 2, waitingPages: 0 }, 'a late page after unmount never commits state, opens another connection or arms a retry timer');
   assert.deepEqual(errors, [], 'no page errors when unmounting during reconnect pagination');
+  await page.close();
+});
+
+// R101 r2 (dispatch 240-I): fidelity of the reconnect double and ordering
+// guarantees that depend on it. The server rotates subscriptionId on restore
+// and delivers buffered agent_updates immediately behind the fresh snapshot;
+// cursor pages are updated_at keyset pages, so a row updated after the snapshot
+// moves ahead of the boundary and is filled by the live update stream instead.
+test('R101 silent reconnect: server updates buffered immediately behind the reconnect snapshot apply at once and stay authoritative in the real sidebar', { timeout: 60000 }, async () => {
+  const now = Date.now();
+  const iso = (agoMs) => new Date(now - agoMs).toISOString();
+  const t10 = iso(60_000);
+  const t1 = iso(1_000);
+  const t2 = iso(2_000);
+  const t4 = iso(4_000);
+  const t5 = iso(5_000);
+  const project = makeProject('p-r101-f', '缓冲更新项目');
+  const ws = makeWorkspace(project, 'w-r101-f', 'running', { title: '缓冲更新工作区', lastPromptAt: iso(120_000) });
+  const old1 = makeAgent(ws, 'r101-buf-old1', { title: '缓冲旧会话一', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const old2 = makeAgent(ws, 'r101-buf-old2', { title: '缓冲旧会话二', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await page.evaluate(() => { window.fixture.fullAgentsPageLimit = 2; });
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [{ ...old1 }, { ...old2 }],
+      fullAgents: [{ ...old1 }, { ...old2 }],
+    },
+  });
+  await page.getByRole('button', { name: /^打开会话 缓冲旧会话一，运行中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 缓冲旧会话二，运行中，/ }).waitFor({ state: 'visible' });
+  assert.equal(await page.evaluate(() => window.fixture.agentApi.calls.length), 1);
+
+  // updated_at DESC: a,b (2s ago) are the snapshot first page; c (4s) and d (5s) are the second keyset page.
+  const a = makeAgent(ws, 'r101-buf-a', { title: '缓冲首行', status: 'running', updatedAt: t2, lastActivityAt: t2 });
+  const b = makeAgent(ws, 'r101-buf-b', { title: '缓冲次行', status: 'running', updatedAt: t2, lastActivityAt: t2 });
+  const c = makeAgent(ws, 'r101-buf-c', { title: '缓冲后页', status: 'running', updatedAt: t4, lastActivityAt: t4 });
+  const d = makeAgent(ws, 'r101-buf-d', { title: '缓冲末页', status: 'running', updatedAt: t5, lastActivityAt: t5 });
+  const bufferedB = makeAgent(ws, 'r101-buf-b', { title: '缓冲次行等待', status: 'idle', waitingOn: 2, requiresAttention: false, attentionReason: null, updatedAt: t1, lastActivityAt: t1 });
+  const aClosed = { ...a, status: 'closed', updatedAt: t1, lastActivityAt: t1 };
+  await page.evaluate(({ full, light }) => {
+    const f = window.fixture;
+    f.disconnectFullAgents('h1');
+    // The light projection already reflects the post-outage world: b reduced-idle would be done; a done/closed.
+    f.seed({ fullAgents: full, agents: light });
+  }, { full: [{ ...a }, { ...b }, { ...c }, { ...d }], light: [{ ...aClosed }, { ...bufferedB }, { ...c }, { ...d }] });
+  // Before the reconnect snapshot the retained old complete rows are gone from the list only because the light rows no longer reference them.
+  // c/d are visible through reduced running; b (idle waitingOn>0 -> reduced done) is not visible until complete data arrives.
+  assert.equal(await page.getByRole('button', { name: /^打开会话 缓冲次行，/ }).count(), 0);
+  await page.evaluate(() => window.fixture.holdFullAgentPages());
+  const reconnected = await page.evaluate((buffered) => {
+    const f = window.fixture;
+    const count = f.reconnectFullAgents('h1', buffered);
+    const record = f.agentApi.subscriptions[0];
+    return {
+      count,
+      subscriptionIdCount: record.subscriptionIds.length,
+      rotatedSubscriptionId: record.subscriptionId === record.subscriptionIds[1] && record.subscriptionIds[0] !== record.subscriptionIds[1],
+      snapshots: record.snapshots,
+      reconnects: record.reconnects,
+    };
+  }, [{ kind: 'upsert', agent: { ...bufferedB } }, { kind: 'remove', agentId: 'r101-buf-a' }]);
+  assert.deepEqual(reconnected, { count: 1, subscriptionIdCount: 2, rotatedSubscriptionId: true, snapshots: 2, reconnects: 1 });
+
+  // The buffered upsert arrived right behind the snapshot, before the cursor page settles:
+  // b becomes official waiting immediately (complete waitingOn>0) while page 2 is still held.
+  await page.getByRole('button', { name: /^打开会话 缓冲次行等待，等待中，/ }).waitFor({ state: 'visible', timeout: 4000 });
+  await page.waitForFunction(() => window.fixture.fullAgentsPageGate.waiting.length === 1, null, { timeout: 2000 });
+  const mid = await page.evaluate(() => ({
+    waitingPages: window.fixture.fullAgentsPageGate.waiting.length,
+    cursorPages: window.fixture.agentApi.cursorPages.map((entry) => entry.entryIds),
+  }));
+  assert.deepEqual(mid.cursorPages, [['r101-buf-c', 'r101-buf-d']], 'the cursor page was materialised against the pre-buffer snapshot boundary and contains c,d (updated b moved ahead of the boundary and a was removed)');
+  assert.equal(mid.waitingPages, 1, 'page 2 is still in flight while the buffered b row is already showing waiting');
+  for (const title of ['缓冲后页', '缓冲末页']) await page.getByRole('button', { name: new RegExp(`^打开会话 ${title}，运行中，`) }).waitFor({ state: 'visible' });
+
+  const released = await page.evaluate(() => window.fixture.releaseFullAgentPages());
+  assert.equal(released, 1);
+  await page.waitForTimeout(120);
+  for (const [title, label] of [['缓冲次行等待', '等待中'], ['缓冲后页', '运行中'], ['缓冲末页', '运行中']]) {
+    const row = await readSessionVisual(page, title);
+    assert.ok(row && row.aria.startsWith(`打开会话 ${title}，${label}，`), `${title}: ${row?.aria}`);
+  }
+  for (const absent of ['缓冲首行', '缓冲旧会话一', '缓冲旧会话二']) {
+    assert.equal(await page.getByRole('button', { name: new RegExp(`^打开会话 ${absent}，`) }).count(), 0, `${absent} is absent after the buffered remove / atomic baseline commit`);
+  }
+  const final = await page.evaluate(() => ({
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+    waitingPages: window.fixture.fullAgentsPageGate.waiting.length,
+  }));
+  assert.deepEqual(final, { subscriptions: 1, released: 0, waitingPages: 0 });
+  assert.deepEqual(errors, [], 'no page errors in buffered-update reconnect flow');
+  await page.close();
+});
+
+test('R101 silent reconnect: a directory change that moves a later row ahead of the updated_at keyset cursor is omitted by pagination and filled by the realtime update in the real sidebar', { timeout: 60000 }, async () => {
+  const now = Date.now();
+  const iso = (agoMs) => new Date(now - agoMs).toISOString();
+  const t10 = iso(60_000);
+  const t1 = iso(1_000);
+  const t2 = iso(2_000);
+  const t4 = iso(4_000);
+  const t5 = iso(5_000);
+  const project = makeProject('p-r101-g', '键集补齐项目');
+  const ws = makeWorkspace(project, 'w-r101-g', 'running', { title: '键集补齐工作区', lastPromptAt: iso(120_000) });
+  const old1 = makeAgent(ws, 'r101-key-old1', { title: '键集旧会话一', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const old2 = makeAgent(ws, 'r101-key-old2', { title: '键集旧会话二', status: 'running', updatedAt: t10, lastActivityAt: t10 });
+  const { page, errors } = await openPage({ width: 1280, height: 900 });
+  await applyTheme(page, 'light');
+  await setFrameWidth(page, 1280);
+  await page.evaluate(() => { window.fixture.fullAgentsPageLimit = 2; });
+  await seedAndMount(page, {
+    prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }),
+    data: {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [{ ...old1 }, { ...old2 }],
+      fullAgents: [{ ...old1 }, { ...old2 }],
+    },
+  });
+  await page.getByRole('button', { name: /^打开会话 键集旧会话一，运行中，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 键集旧会话二，运行中，/ }).waitFor({ state: 'visible' });
+  assert.equal(await page.evaluate(() => window.fixture.agentApi.calls.length), 1);
+
+  const a = makeAgent(ws, 'r101-key-a', { title: '键集首行', status: 'running', updatedAt: t2, lastActivityAt: t2 });
+  const b = makeAgent(ws, 'r101-key-b', { title: '键集次行', status: 'running', updatedAt: t2, lastActivityAt: t2 });
+  const cStale = makeAgent(ws, 'r101-key-c', { title: '键集后页', status: 'running', updatedAt: t4, lastActivityAt: t4 });
+  const d = makeAgent(ws, 'r101-key-d', { title: '键集末页', status: 'running', updatedAt: t5, lastActivityAt: t5 });
+  // Realtime/buffered upsert: c becomes the newest row (waiting, complete-only bucket) right behind the snapshot.
+  const cRealtime = makeAgent(ws, 'r101-key-c', { title: '键集移动补齐', status: 'idle', waitingOn: 2, requiresAttention: false, attentionReason: null, updatedAt: t1, lastActivityAt: t1 });
+  await page.evaluate(({ full, light }) => {
+    const f = window.fixture;
+    f.disconnectFullAgents('h1');
+    f.seed({ fullAgents: full, agents: light });
+  }, { full: [{ ...a }, { ...b }, { ...cStale }, { ...d }], light: [{ ...a }, { ...b }, { ...cRealtime }, { ...d }] });
+  // Light c is reduced done (idle, no background work) so the row is not visible until the complete realtime waiting update arrives.
+  assert.equal(await page.getByRole('button', { name: /^打开会话 键集后页，/ }).count(), 0);
+  const reconnected = await page.evaluate((buffered) => {
+    const f = window.fixture;
+    const count = f.reconnectFullAgents('h1', buffered);
+    const record = f.agentApi.subscriptions[0];
+    return {
+      count,
+      subscriptionIdCount: record.subscriptionIds.length,
+      rotatedSubscriptionId: record.subscriptionId === record.subscriptionIds[1] && record.subscriptionIds[0] !== record.subscriptionIds[1],
+    };
+  }, [{ kind: 'upsert', agent: { ...cRealtime } }]);
+  assert.deepEqual(reconnected, { count: 1, subscriptionIdCount: 2, rotatedSubscriptionId: true });
+  // c is filled by realtime even though the keyset cursor page below does not contain it at all.
+  await page.getByRole('button', { name: /^打开会话 键集移动补齐，等待中，/ }).waitFor({ state: 'visible', timeout: 4000 });
+  await page.waitForFunction(() => window.fixture.agentApi.cursorPages.length >= 1, null, { timeout: 2000 });
+  await page.waitForTimeout(120);
+  const cursor = await page.evaluate(() => ({
+    pages: window.fixture.agentApi.cursorPages.map((entry) => entry.entryIds),
+    calls: window.fixture.agentApi.calls.length,
+    subscriptions: window.fixture.agentApi.subscriptions.length,
+    released: window.fixture.agentApi.released,
+  }));
+  assert.deepEqual(cursor, { pages: [['r101-key-d']], calls: 2, subscriptions: 1, released: 0 }, 'updated_at keyset pagination skips c after it moved ahead of the boundary; only d is returned by the cursor page');
+  for (const [title, label] of [['键集首行', '运行中'], ['键集次行', '运行中'], ['键集移动补齐', '等待中'], ['键集末页', '运行中']]) {
+    const row = await readSessionVisual(page, title);
+    assert.ok(row && row.aria.startsWith(`打开会话 ${title}，${label}，`), `${title}: ${row?.aria}`);
+  }
+  for (const absent of ['键集旧会话一', '键集旧会话二', '键集后页']) {
+    assert.equal(await page.getByRole('button', { name: new RegExp(`^打开会话 ${absent}，`) }).count(), 0, `${absent} must not be listed`);
+  }
+  assert.deepEqual(errors, [], 'no page errors in keyset gap realtime-fill flow');
   await page.close();
 });
 

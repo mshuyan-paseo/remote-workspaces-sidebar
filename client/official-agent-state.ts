@@ -430,6 +430,14 @@ export class OfficialAgentStateDirectory {
   /** Consecutive failed attempts for each desired host; cleared only by a complete successful rebuild. */
   private readonly consecutiveFailures = new Map<string, number>();
   private readonly fullStates = new Map<string, OfficialAgentSnapshot>();
+  /**
+   * R101 r2: hosts that have completed at least one full baseline (every cursor
+   * page read successfully). Once a host is in here, every later rebuild —
+   * silent reconnect, backoff retry or error-triggered rebuild — stages all
+   * pages and replaces the host state atomically. Only a host that has never
+   * completed a baseline keeps the first-load page-by-page incremental display.
+   */
+  private readonly completeBaselineHostIds = new Set<string>();
   /** RWS-01: light pending summaries (keyed like fullStates) so the one expiry timer can track them too. */
   private readonly lightStates = new Map<string, LightSessionPendingState>();
   /** R50/RWS-01: the single lightweight re-evaluation timer for the earliest pending-choice expiry across both sources. */
@@ -737,9 +745,12 @@ export class OfficialAgentStateDirectory {
 
   private async startConnection(connection: HostConnection): Promise<void> {
     const generation = (connection.generation += 1);
-    const initialToken = {};
-    connection.baselineToken = initialToken;
-    const hostId = connection.hostId;
+      const initialToken = {};
+      connection.baselineToken = initialToken;
+      const hostId = connection.hostId;
+      // R101 r2: only a host that already owns a complete baseline stages atomically.
+      // The very first load (never completed) keeps page-by-page incremental display.
+      const staged = this.completeBaselineHostIds.has(hostId);
     try {
       const client = this.getClient(hostId);
       const first = await client.agents.list(this.listOptions(true));
@@ -765,13 +776,13 @@ export class OfficialAgentStateDirectory {
           // Never fall back to the stale first-page payload when entries are absent.
           if (!Array.isArray(snapshot?.entries)) return;
           if (!connection.receivedInitialSnapshot) {
+            // The cached first snapshot is owned by startConnection below (same first payload).
             connection.receivedInitialSnapshot = true;
-            this.applySnapshotEntries(connection, snapshot.entries);
             return;
           }
           // R101: the owned subscription survived a silent transport reconnect and
           // delivered a fresh authoritative baseline through the same observer.
-          this.beginAuthoritativeRebaseline(connection, generation, snapshot);
+          this.beginSnapshotBaseline(connection, generation, snapshot.entries, snapshot.pageInfo);
         },
         update: (message) => {
           if (!this.isCurrent(connection, generation)) return;
@@ -792,23 +803,7 @@ export class OfficialAgentStateDirectory {
       connection.unsubscribe = unsubscribe;
       // Validity changed (false→true) even if a snapshot happens to be empty.
       this.notify();
-      let pageInfo = first.pageInfo;
-      let pages = 1;
-      while (pageInfo?.hasMore) {
-        if (!this.isCurrentBaseline(connection, generation, initialToken)) return;
-        if (!pageInfo.nextCursor) throw new Error(`agents.list page cursor missing for ${hostId}`);
-        if (pages >= MAX_PAGES_PER_REBUILD) throw new Error(`agents.list page limit exceeded for ${hostId}`);
-        const page = await client.agents.list(this.listOptions(false, pageInfo.nextCursor));
-        if (!this.isCurrentBaseline(connection, generation, initialToken)) return;
-        if (!Array.isArray(page.entries)) throw new Error(`agents.list page entries missing for ${hostId}`);
-        this.applyPageEntries(connection, page.entries);
-        pageInfo = page.pageInfo;
-        pages += 1;
-      }
-      if (!this.isCurrentBaseline(connection, generation, initialToken)) return;
-      // Complete rebuild success: only now remove snapshots absent from the new directory.
-      if (connection.sawBaseline) this.cleanupAbsentSnapshots(hostId, connection.observedAgentIds);
-      this.consecutiveFailures.delete(hostId);
+      await this.runBaseline(connection, generation, initialToken, first.entries, first.pageInfo, staged);
     } catch {
       // A page rejection from a superseded baseline generation is stale noise:
       // it must never invalidate the newer generation that now owns the connection.
@@ -823,30 +818,24 @@ export class OfficialAgentStateDirectory {
    * Host 0.22.4 keeps the subscription handle across a silent transport
    * disconnect and re-delivers a fresh full snapshot when it reconnects
    * (`@getpaseo/client/dist/connection/owned.js` disconnected/restore/deliver).
-   * That snapshot is the first page of a new authoritative baseline generation:
-   *   - reset this generation's realtime + observed id sets;
-   *   - stage its entries and every following cursor page in a private map;
-   *   - keep the old host state (and the live flag) untouched until every page
-   *     succeeded, then replace the host atomically in one notify.
-   * Realtime updates arriving while pages are in flight are applied immediately
-   * to `fullStates` and recorded in this generation's `realtimeAgentIds`; staged
-   * pages never overwrite them and the commit takes their live value.
+   * It is a new baseline generation on the same connection: reset this
+   * generation's realtime/observed sets and run the shared baseline driver.
+   * A host that already completed a baseline stages atomically; a host that
+   * never completed one keeps incremental page display.
    */
-  private beginAuthoritativeRebaseline(connection: HostConnection, generation: number, snapshot: OfficialAgentSubscriptionSnapshot): void {
+  private beginSnapshotBaseline(
+    connection: HostConnection,
+    generation: number,
+    entries: readonly OfficialAgentListEntry[],
+    pageInfo: OfficialAgentPageInfo | undefined,
+  ): void {
     if (!this.isCurrent(connection, generation)) return;
     const token = {};
     connection.baselineToken = token;
     connection.realtimeAgentIds = new Set<string>();
     connection.observedAgentIds = new Set<string>();
-    connection.sawBaseline = true;
-    const staged = new Map<string, OfficialAgentSnapshot>();
-    for (const entry of snapshot.entries ?? []) {
-      const agent = entry?.agent;
-      if (!agent || typeof agent.id !== "string" || !agent.id) continue;
-      connection.observedAgentIds.add(agent.id);
-      this.stageAgent(staged, agent);
-    }
-    void this.completeRebaseline(connection, generation, token, staged, snapshot.pageInfo);
+    const staged = this.completeBaselineHostIds.has(connection.hostId);
+    void this.runBaseline(connection, generation, token, entries, pageInfo, staged);
   }
 
   private stageAgent(staged: Map<string, OfficialAgentSnapshot>, agent: OfficialAgentSnapshot): void {
@@ -855,7 +844,7 @@ export class OfficialAgentStateDirectory {
   }
 
   /** Realtime ids of this generation always win over a stale cursor page body. */
-  private stageRebaselinePage(connection: HostConnection, staged: Map<string, OfficialAgentSnapshot>, entries: readonly OfficialAgentListEntry[]): void {
+  private stagePageEntries(connection: HostConnection, staged: Map<string, OfficialAgentSnapshot>, entries: readonly OfficialAgentListEntry[]): void {
     for (const entry of entries) {
       const agent = entry?.agent;
       if (!agent || typeof agent.id !== "string" || !agent.id) continue;
@@ -865,15 +854,52 @@ export class OfficialAgentStateDirectory {
     }
   }
 
-  private async completeRebaseline(
+  /**
+   * The ONE pagination driver shared by first load, silent reconnect, backoff
+   * retry and error-triggered rebuild.
+   *
+   * - `staged === true` (the host already has a complete baseline): snapshot +
+   *   every cursor page are staged privately; only after all pages succeed is
+   *   the host state replaced atomically (one notify). Any failure discards the
+   *   staged map and keeps the old complete baseline intact.
+   * - `staged === false` (first open, never completed): snapshot/pages apply
+   *   incrementally so the sidebar does not wait for all pages; absence is
+   *   cleaned only after every page succeeded, which is when the host records
+   *   its first complete baseline. A mid-load failure leaves the partial rows
+   *   visible, invalidates the connection and retries incrementally, because
+   *   the host still owns no complete baseline.
+   *
+   * Realtime updates/removes during any generation apply immediately to
+   * `fullStates`; staged pages skip ids in this generation's realtime set and
+   * the atomic commit takes their live value. After every await (and in catch)
+   * the baseline token is checked: late success or rejection from an older
+   * generation is discarded without touching state, timers, notifications or
+   * the newer connection.
+   */
+  private async runBaseline(
     connection: HostConnection,
     generation: number,
     token: object,
-    staged: Map<string, OfficialAgentSnapshot>,
+    entries: readonly OfficialAgentListEntry[] | undefined,
     initialPageInfo: OfficialAgentPageInfo | undefined,
+    staged: boolean,
   ): Promise<void> {
     const hostId = connection.hostId;
+    const stagedEntries = staged ? new Map<string, OfficialAgentSnapshot>() : null;
     try {
+      if (!Array.isArray(entries)) throw new Error(`agents.list snapshot entries missing for ${hostId}`);
+      const snapshotEntries: readonly OfficialAgentListEntry[] = entries;
+      connection.sawBaseline = true;
+      if (stagedEntries) {
+        for (const entry of snapshotEntries) {
+          const agent = entry?.agent;
+          if (!agent || typeof agent.id !== "string" || !agent.id) continue;
+          connection.observedAgentIds.add(agent.id);
+          this.stageAgent(stagedEntries, agent);
+        }
+      } else {
+        this.applySnapshotEntries(connection, snapshotEntries);
+      }
       let pageInfo = initialPageInfo;
       let pages = 1;
       while (pageInfo?.hasMore) {
@@ -884,12 +910,20 @@ export class OfficialAgentStateDirectory {
         // Late results from a superseded generation are discarded without touching state, timers or newer generations.
         if (!this.isCurrentBaseline(connection, generation, token)) return;
         if (!Array.isArray(page.entries)) throw new Error(`agents.list page entries missing for ${hostId}`);
-        this.stageRebaselinePage(connection, staged, page.entries);
+        if (stagedEntries) this.stagePageEntries(connection, stagedEntries, page.entries);
+        else this.applyPageEntries(connection, page.entries);
         pageInfo = page.pageInfo;
         pages += 1;
       }
       if (!this.isCurrentBaseline(connection, generation, token)) return;
-      this.commitRebaseline(connection, staged);
+      if (stagedEntries) {
+        // Complete rebuild success: replace the whole host in one atomic publish.
+        this.commitRebaseline(connection, stagedEntries);
+      } else if (connection.sawBaseline) {
+        // First complete baseline success: only now remove rows absent from the new directory.
+        this.cleanupAbsentSnapshots(hostId, connection.observedAgentIds);
+      }
+      this.completeBaselineHostIds.add(hostId);
       this.consecutiveFailures.delete(hostId);
     } catch {
       // A rejected page from an older generation is stale noise, not a failure of the current connection.
@@ -1011,6 +1045,7 @@ export class OfficialAgentStateDirectory {
     for (const connection of [...this.hosts.values()]) this.stopConnection(connection, false);
     this.hosts.clear();
     this.fullStates.clear();
+    this.completeBaselineHostIds.clear();
     this.lightStates.clear();
     this.listeners.clear();
   }
