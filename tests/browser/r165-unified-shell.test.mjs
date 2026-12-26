@@ -52,7 +52,7 @@ after(async () => {
 const defaultPrefs = (patch = {}) => ({
   viewMode: 'host', sort: 'recent', direction: 'desc', runningFirst: true,
   showBackgroundWorkspaces: false, collapsedHosts: [], collapsedProjects: [], collapsedGroups: [],
-  showBackgroundSessions: false, expandedWorkspaceSessions: [], textSize: 'auto', ...patch,
+  showBackgroundSessions: false, showSearchBar: false, expandedWorkspaceSessions: [], textSize: 'auto', ...patch,
 });
 
 async function openPage(viewport = { width: 390, height: 844 }) {
@@ -70,21 +70,23 @@ function sixStateFixture() {
   const nowIso = new Date().toISOString();
   const host = { serverId: 'h1', label: '家-pc', status: 'online' };
   const project = { ref: { kind: 'project', key: '["h1","p-six"]', hostId: 'h1', id: 'p-six' }, hostId: 'h1', displayName: '六档验证项目', rootPath: '/work/six', kind: 'git', iconRevision: null };
+  // R165 r2 D1/S3: hosts still send their old native default indicatorLabel.
+  // Those defaults must be suppressed so only unified six-state wording renders.
   const definitions = [
-    ['confirm', '待确认工作区', 'needs_input', { title: '等待权限审批', status: 'running', pendingPermissions: [{ id: 'perm-1' }] }],
-    ['error', '出错工作区', 'failed', { title: '未读报错会话', status: 'error', requiresAttention: true, attentionReason: 'error' }],
-    ['running', '运行中工作区', 'running', { title: '正在执行会话', status: 'running' }],
-    ['waiting', '等待中工作区', 'waiting', { title: '等待后台回调', status: 'idle', waitingOn: 2, backgroundWork: { count: 2, runningCount: 2, heartbeatCount: 0 } }],
-    ['review', '待查看工作区', 'attention', { title: '主会话完成未读', status: 'idle', requiresAttention: true, attentionReason: 'finished' }],
-    ['done', '已完成工作区', 'done', { title: '已读完成会话', status: 'idle' }],
+    ['confirm', '待确认工作区', 'needs_input', '待查看', { title: '等待权限审批', status: 'running', pendingPermissions: [{ id: 'perm-1' }] }],
+    ['error', '出错工作区', 'failed', '失败', { title: '未读报错会话', status: 'error', requiresAttention: true, attentionReason: 'error' }],
+    ['running', '运行中工作区', 'running', '运行中', { title: '正在执行会话', status: 'running' }],
+    ['waiting', '等待中工作区', 'waiting', '等待中', { title: '等待后台回调', status: 'idle', waitingOn: 2, backgroundWork: { count: 2, runningCount: 2, heartbeatCount: 0 } }],
+    ['review', '待查看工作区', 'attention', '有新结果', { title: '主会话完成未读', status: 'idle', requiresAttention: true, attentionReason: 'finished' }],
+    ['done', '已完成工作区', 'done', '已完成', { title: '已读完成会话', status: 'idle' }],
   ];
   const workspaces = [];
   const agents = [];
-  for (const [key, wsTitle, indicator, agentExtra] of definitions) {
+  for (const [key, wsTitle, indicator, indicatorLabel, agentExtra] of definitions) {
     const ws = {
       ref: { kind: 'workspace', key: `["h1","w-${key}"]`, hostId: 'h1', id: `w-${key}` }, hostId: 'h1', project: project.ref,
       pinnedAt: null, labels: [], background: false, branch: null, createdAt: nowIso, lastPromptAt: nowIso, parentAgent: null, parentWorkspace: null,
-      indicator, indicatorLabel: null, id: `w-${key}`, projectId: project.ref.id, projectDisplayName: project.displayName,
+      indicator, indicatorLabel, id: `w-${key}`, projectId: project.ref.id, projectDisplayName: project.displayName,
       projectRootPath: project.rootPath, directory: project.rootPath, projectKind: 'git', kind: 'worktree', name: `w-${key}`, title: wsTitle,
       status: agentExtra.status, statusEnteredAt: nowIso, archivingAt: null, diffStat: null, metadata: {},
     };
@@ -144,7 +146,28 @@ test('R165 Edge 390x844: six unified status groups render in c-27 order with new
           const aria = node.getAttribute('aria-label') ?? '';
           if (!aria.startsWith('切换状态 ')) return null;
           const rect = node.getBoundingClientRect();
-          return { aria, text: (node.textContent ?? '').replace(/\s+/g, ' ').trim(), top: rect.top, height: rect.height };
+          const alert = node.querySelector('[data-icon="AlertCircle"]');
+          const errorX = node.querySelector('[data-icon="X"]');
+          const spinner = node.querySelector('[data-activity-indicator="true"]');
+          const clock = node.querySelector('[data-icon="Clock"]');
+          const check = node.querySelector('[data-icon="Check"]');
+          const badge = node.querySelector('[data-testid="status-count"]');
+          const badgeSpans = badge ? [...badge.querySelectorAll('span')] : [];
+          const badgePaint = badge?.firstElementChild ?? badge;
+          return {
+            aria,
+            text: (node.textContent ?? '').replace(/\s+/g, ' ').trim(),
+            top: rect.top,
+            height: rect.height,
+            alertColor: alert ? getComputedStyle(alert).color : null,
+            errorBg: errorX?.parentElement ? getComputedStyle(errorX.parentElement).backgroundColor : null,
+            spinnerColor: spinner ? getComputedStyle(spinner).borderTopColor : null,
+            clockColor: clock ? getComputedStyle(clock).color : null,
+            checkColor: check ? getComputedStyle(check).color : null,
+            checkBg: check?.parentElement ? getComputedStyle(check.parentElement).backgroundColor : null,
+            badgeText: badgeSpans.map((span) => span.textContent).join(''),
+            badgeColor: badgePaint ? getComputedStyle(badgePaint).color : null,
+          };
         })
         .filter(Boolean)
         .map((group) => ({
@@ -152,9 +175,24 @@ test('R165 Edge 390x844: six unified status groups render in c-27 order with new
           text: group.text,
           top: group.top,
           height: group.height,
+          alertColor: group.alertColor,
+          errorBg: group.errorBg,
+          spinnerColor: group.spinnerColor,
+          clockColor: group.clockColor,
+          checkColor: group.checkColor,
+          checkBg: group.checkBg,
+          badgeText: group.badgeText,
+          badgeColor: group.badgeColor,
+        }));
+      const workspaceRows = buttons
+        .filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 '))
+        .map((node) => ({
+          aria: node.getAttribute('aria-label') ?? '',
+          text: (node.textContent ?? '').replace(/\s+/g, ' ').trim(),
         }));
       return {
         groups,
+        workspaceRows,
         bodyText: document.body.innerText,
         innerWidth: window.innerWidth,
         innerHeight: window.innerHeight,
@@ -170,11 +208,104 @@ test('R165 Edge 390x844: six unified status groups render in c-27 order with new
       assert.ok(group.height >= 28, `group header ${group.label} has a real laid-out row`);
     }
     for (let i = 1; i < report.groups.length; i += 1) assert.ok(report.groups[i].top > report.groups[i - 1].top, 'status groups are stacked top-to-bottom in priority order');
+    const LIGHT_COLORS = {
+      warning: 'rgb(217, 119, 6)',
+      danger: 'rgb(220, 38, 38)',
+      running: 'rgb(37, 99, 235)',
+      waiting: 'rgb(14, 116, 144)',
+      success: 'rgb(34, 197, 94)',
+      muted: 'rgb(113, 113, 122)',
+      white: 'rgb(255, 255, 255)',
+    };
+    const groupByLabel = (label) => report.groups.find((group) => group.label === label);
+    // S3: real Edge computed colors for every one of the six states (glyph + count numerator).
+    assert.equal(groupByLabel('待确认').alertColor, LIGHT_COLORS.warning, 'orange needs_confirm AlertCircle uses statusWarning');
+    assert.equal(groupByLabel('待确认').badgeColor, LIGHT_COLORS.warning, 'orange needs_confirm count uses statusWarning');
+    assert.equal(groupByLabel('待确认').badgeText, '1/1');
+    assert.equal(groupByLabel('出错').errorBg, LIGHT_COLORS.danger, 'red error filled X badge uses statusDanger');
+    assert.equal(groupByLabel('出错').badgeColor, LIGHT_COLORS.danger, 'red error count uses statusDanger');
+    assert.equal(groupByLabel('出错').badgeText, '1/1');
+    assert.equal(groupByLabel('运行中').spinnerColor, LIGHT_COLORS.running, 'blue running spinner uses running light token');
+    assert.equal(groupByLabel('运行中').badgeColor, LIGHT_COLORS.running, 'blue running count uses running light token');
+    assert.equal(groupByLabel('运行中').badgeText, '1/1');
+    assert.equal(groupByLabel('等待中').clockColor, LIGHT_COLORS.waiting, 'cyan waiting Clock uses waiting light token');
+    assert.equal(groupByLabel('等待中').badgeColor, LIGHT_COLORS.waiting, 'cyan waiting count uses waiting light token');
+    assert.equal(groupByLabel('等待中').badgeText, '1/1');
+    assert.equal(groupByLabel('待查看').checkBg, LIGHT_COLORS.success, 'green needs_review filled Check badge uses statusSuccess');
+    assert.equal(groupByLabel('待查看').checkColor, LIGHT_COLORS.white, 'green needs_review Check glyph is white on its green badge');
+    assert.equal(groupByLabel('待查看').badgeColor, LIGHT_COLORS.success, 'green needs_review count uses statusSuccess');
+    assert.equal(groupByLabel('待查看').badgeText, '1/1');
+    assert.equal(groupByLabel('已完成').checkColor, LIGHT_COLORS.muted, 'grey done Check uses foregroundMuted');
+    assert.equal(groupByLabel('已完成').badgeColor, LIGHT_COLORS.muted, 'grey done zero-active count uses foregroundMuted');
+    assert.equal(groupByLabel('已完成').badgeText, '1');
+
+    // S3: non-empty legacy host indicatorLabel values never override unified row wording.
+    const expectedRowWording = [
+      ['待确认工作区', '待确认', '待查看'],
+      ['出错工作区', '出错', '失败'],
+      ['运行中工作区', '运行中', '运行中'],
+      ['等待中工作区', '等待中', '等待中'],
+      ['待查看工作区', '待查看', '有新结果'],
+      ['已完成工作区', '已完成', '已完成'],
+    ];
+    for (const [title, unifiedLabel, legacyHostDefault] of expectedRowWording) {
+      const row = report.workspaceRows.find((candidate) => candidate.aria.startsWith(`打开工作区 ${title}，`));
+      assert.ok(row, `workspace row exists: ${title}`);
+      assert.ok(row.aria.startsWith(`打开工作区 ${title}，${unifiedLabel}，`), `${title}: unified ${unifiedLabel} wins over legacy host default ${legacyHostDefault}, got ${row.aria}`);
+      if (legacyHostDefault !== unifiedLabel) {
+        assert.equal(row.text.includes(legacyHostDefault), false, `${title}: visible row text must not render legacy default ${legacyHostDefault}, got ${row.text}`);
+      }
+    }
     assert.equal(report.bodyText.includes('有新结果'), false, 'legacy attention wording is gone');
     assert.equal(/空闲|失败/.test(report.bodyText), false, 'legacy idle/failed wording is gone');
     assert.ok(report.scrollWidth <= 390, `no horizontal overflow at 390px (scrollWidth=${report.scrollWidth})`);
     assert.equal(await page.locator('[data-testid="mobile-resource-bar-style-control"]').count(), 0);
     await page.screenshot({ path: join(evidenceDir, 'r165-edge-390x844-six-states.png'), fullPage: false });
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('R165/S1 Edge 390x844: search bar hidden by default → real settings switch enables → typing filters → clear restores → disabling closes and clears', { timeout: 120000 }, async () => {
+  const { page, errors } = await openPage();
+  try {
+    await seedAndMount(page, slotFixture(), { showSearchBar: false });
+    const search = page.getByRole('textbox', { name: '搜索主机与工作区', exact: true });
+    const workspaceRow = page.getByRole('button', { name: /^打开工作区 插槽宿主工作区，/ });
+    assert.equal(await page.getByRole('textbox', { name: '搜索主机与工作区' }).count(), 0, 'default: search box renders zero nodes');
+    await workspaceRow.waitFor({ state: 'visible' });
+
+    await page.evaluate(() => { window.fixture.mountSettingsScreen(); });
+    const toggle = page.getByRole('switch', { name: '显示顶部搜索框', exact: true });
+    await toggle.waitFor({ state: 'visible' });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false', 'settings switch starts off');
+    await toggle.click();
+    await search.waitFor({ state: 'visible' });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true', 'settings switch reflects enabled');
+    assert.equal(await page.evaluate(() => window.fixture.settings.values.showSearchBar), true, 'enabled preference is persisted through real settings save');
+
+    const query = '绝对不存在的查询';
+    await search.fill(query);
+    assert.equal(await search.inputValue(), query);
+    await page.waitForFunction(() => document.querySelector('[role="button"][aria-label^="打开工作区 插槽宿主工作区，"]') === null);
+    assert.equal(await workspaceRow.count(), 0, 'typing filters the tree with the real search query');
+    const clear = page.getByRole('button', { name: '清空搜索', exact: true });
+    await clear.waitFor({ state: 'visible' });
+    await clear.click();
+    await page.waitForFunction(() => document.querySelector('input[aria-label="搜索主机与工作区"]')?.value === '');
+    await workspaceRow.waitFor({ state: 'visible' });
+    assert.equal(await page.getByRole('button', { name: '清空搜索', exact: true }).count(), 0, 'clear button disappears once the query is emptied');
+
+    await toggle.click();
+    await page.waitForFunction(() => document.querySelector('input[aria-label="搜索主机与工作区"]') === null);
+    assert.equal(await workspaceRow.isVisible(), true, 'disabling search keeps the unfiltered tree');
+    assert.equal(await page.evaluate(() => window.fixture.settings.values.showSearchBar), false, 'disabled preference is persisted');
+    // Re-enabling starts from a fresh empty query, never a residual hidden filter.
+    await toggle.click();
+    await search.waitFor({ state: 'visible' });
+    assert.equal(await search.inputValue(), '', 'closed search cleared residual query before reopening');
+    assert.equal(await workspaceRow.isVisible(), true);
     assert.deepEqual(errors, []);
   } finally {
     await page.close();

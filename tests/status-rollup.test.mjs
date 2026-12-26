@@ -100,27 +100,27 @@ function projectThroughSidebar(agent, hostId = "local-host") {
 
 test("official-state: deriveOfficialAgentBucket stays pure official upstream; every sidebar row maps it through the shared unified six-state machine on the same complete snapshots", () => {
   const cases = [
-    ["running", completeAgent("running", { status: "running" }), "running", "运行中"],
-    ["running-finished-notice", completeAgent("running-finished-notice", { status: "running", requiresAttention: true, attentionReason: "finished" }), "running", "运行中"],
+    ["running", completeAgent("running", { status: "running" }), "running"],
+    ["running-finished-notice", completeAgent("running-finished-notice", { status: "running", requiresAttention: true, attentionReason: "finished" }), "running"],
     // An idle parent with waitingOn>0 is waiting by its own complete data, not because a child runs.
-    ["waiting-idle-parent", completeAgent("waiting-idle-parent", { status: "idle", waitingOn: 2, requiresAttention: true, attentionReason: "finished" }), "waiting", "等待中"],
-    ["waiting-from-background-running", completeAgent("waiting-from-background-running", { status: "closed", backgroundWork: { count: 4, runningCount: 2, heartbeatCount: 2 } }), "waiting", "等待中"],
-    ["zero-running-background-is-not-waiting", completeAgent("zero-running-background", { status: "idle", backgroundWork: { count: 3, runningCount: 0, heartbeatCount: 3 }, requiresAttention: true, attentionReason: "finished" }), "attention", "有新结果"],
-    ["explicit-waitingOn-zero-overrides-background", completeAgent("explicit-waitingOn-zero", { status: "idle", waitingOn: 0, backgroundWork: { count: 3, runningCount: 3 }, requiresAttention: false }), "done", "空闲"],
-    ["pending-approval-running", completeAgent("pending-approval-running", { status: "running", pendingPermissions: [{ id: "perm-1" }], requiresAttention: true, attentionReason: "permission" }), "needs_input", "待查看"],
-    ["pending-approval-idle-two", completeAgent("pending-approval-idle-two", { status: "idle", pendingPermissions: [{ id: "p1" }, { id: "p2" }] }), "needs_input", "待查看"],
-    ["permission-reason-no-array", completeAgent("permission-reason-no-array", { status: "idle", attentionReason: "permission" }), "needs_input", "待查看"],
-    ["unread-error", completeAgent("unread-error", { status: "error", requiresAttention: true, attentionReason: "error" }), "failed", "出错"],
-    ["unread-error-with-attention-timestamp", completeAgent("unread-error-with-attention-timestamp", { status: "error", requiresAttention: true, attentionReason: "error", attentionTimestamp: at(1) }), "failed", "出错"],
-    ["read-error-is-idle", completeAgent("read-error-is-idle", { status: "error", requiresAttention: false, attentionReason: "error" }), "done", "空闲"],
-    ["finished-unread-result", completeAgent("finished-unread-result", { status: "idle", requiresAttention: true, attentionReason: "finished" }), "attention", "有新结果"],
-    ["finished-read-result", completeAgent("finished-read-result", { status: "idle", requiresAttention: false, attentionReason: "finished" }), "done", "空闲"],
-    ["initializing-not-separate", completeAgent("initializing-not-separate", { status: "initializing" }), "done", "空闲"],
-    ["initializing-with-unread-result", completeAgent("initializing-with-unread-result", { status: "initializing", requiresAttention: true, attentionReason: "finished" }), "attention", "有新结果"],
-    ["closed-plain", completeAgent("closed-plain", { status: "closed" }), "done", "空闲"],
-    ["idle-plain", completeAgent("idle-plain", { status: "idle" }), "done", "空闲"],
-    ["background-helper-waiting", completeAgent("background-helper-waiting", { status: "idle", background: true, waitingOn: 1 }), "waiting", "等待中"],
-    ["generic-attention-unknown-reason", completeAgent("generic-attention-unknown-reason", { status: "idle", requiresAttention: true, attentionReason: null }), "attention", "有新结果"],
+    ["waiting-idle-parent", completeAgent("waiting-idle-parent", { status: "idle", waitingOn: 2, requiresAttention: true, attentionReason: "finished" }), "waiting"],
+    ["waiting-from-background-running", completeAgent("waiting-from-background-running", { status: "closed", backgroundWork: { count: 4, runningCount: 2, heartbeatCount: 2 } }), "waiting"],
+    ["zero-running-background-is-not-waiting", completeAgent("zero-running-background", { status: "idle", backgroundWork: { count: 3, runningCount: 0, heartbeatCount: 3 }, requiresAttention: true, attentionReason: "finished" }), "attention"],
+    ["explicit-waitingOn-zero-overrides-background", completeAgent("explicit-waitingOn-zero", { status: "idle", waitingOn: 0, backgroundWork: { count: 3, runningCount: 3 }, requiresAttention: false }), "done"],
+    ["pending-approval-running", completeAgent("pending-approval-running", { status: "running", pendingPermissions: [{ id: "perm-1" }], requiresAttention: true, attentionReason: "permission" }), "needs_input"],
+    ["pending-approval-idle-two", completeAgent("pending-approval-idle-two", { status: "idle", pendingPermissions: [{ id: "p1" }, { id: "p2" }] }), "needs_input"],
+    ["permission-reason-no-array", completeAgent("permission-reason-no-array", { status: "idle", attentionReason: "permission" }), "needs_input"],
+    ["unread-error", completeAgent("unread-error", { status: "error", requiresAttention: true, attentionReason: "error" }), "failed"],
+    ["unread-error-with-attention-timestamp", completeAgent("unread-error-with-attention-timestamp", { status: "error", requiresAttention: true, attentionReason: "error", attentionTimestamp: at(1) }), "failed"],
+    ["read-error-is-idle", completeAgent("read-error-is-idle", { status: "error", requiresAttention: false, attentionReason: "error" }), "done"],
+    ["finished-unread-result", completeAgent("finished-unread-result", { status: "idle", requiresAttention: true, attentionReason: "finished" }), "attention"],
+    ["finished-read-result", completeAgent("finished-read-result", { status: "idle", requiresAttention: false, attentionReason: "finished" }), "done"],
+    ["initializing-not-separate", completeAgent("initializing-not-separate", { status: "initializing" }), "done"],
+    ["initializing-with-unread-result", completeAgent("initializing-with-unread-result", { status: "initializing", requiresAttention: true, attentionReason: "finished" }), "attention"],
+    ["closed-plain", completeAgent("closed-plain", { status: "closed" }), "done"],
+    ["idle-plain", completeAgent("idle-plain", { status: "idle" }), "done"],
+    ["background-helper-waiting", completeAgent("background-helper-waiting", { status: "idle", background: true, waitingOn: 1 }), "waiting"],
+    ["generic-attention-unknown-reason", completeAgent("generic-attention-unknown-reason", { status: "idle", requiresAttention: true, attentionReason: null }), "attention"],
   ];
   const SIDEBAR_STATE = {
     needs_input: "needs_confirm",
@@ -138,13 +138,12 @@ test("official-state: deriveOfficialAgentBucket stays pure official upstream; ev
     needs_review: "待查看",
     done: "已完成",
   };
-  for (const [name, agent, expectedBucket, expectedLabel] of cases) {
+  for (const [name, agent, expectedBucket] of cases) {
     const official = officialReference(agent);
     assert.equal(official, expectedBucket, `${name}: official reference expectation`);
     const sidebar = projectThroughSidebar(agent);
     assert.equal(sidebar.bucket, SIDEBAR_STATE[official], `${name}: sidebar unified state maps the official function for the same complete snapshot`);
     assert.equal(sidebar.label, SIDEBAR_LABEL[sidebar.bucket], `${name}: label is the shared unified wording`);
-    assert.equal(expectedLabel.length > 0, true);
   }
   // The wrapper itself must be a pure delegation, including a future payload supplying pendingPermissionCount directly.
   for (const [, agent] of cases) {

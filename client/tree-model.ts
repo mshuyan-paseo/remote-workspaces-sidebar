@@ -803,14 +803,63 @@ export function indicatorVisual(
   };
 }
 
+/** R165 r2 D1: trim/collapse whitespace + case-fold for comparing host label names. */
+function canonicalWorkspaceStatusLabel(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+}
+
 /**
- * R160 display labels only: default status names (运行中/等待中/已完成…) are no
- * longer drawn as text on workspace rows — the right side carries the
- * active/total CountBadge and the glyph carries the status. A host-provided
- * custom label that differs from the default name for its native indicator is
- * preserved: active states keep it as the right-side badge, done keeps its
- * existing second-line meta placement. Parameters from the retired default
- * label fallbacks are ignored for backwards compatibility.
+ * R165 r2 D1: host `indicatorLabel` is nullable, but Paseo still sends its own
+ * old native defaults there (needs_input → 待查看, failed → 失败, attention →
+ * 有新结果, plus the remaining bucket names and English/localized defaults).
+ * After the unified six-state migration those names differ from the new default
+ * labels, so comparing only against the current state's unified name leaks them
+ * as fake custom badges ("orange 待查看", "red 失败", "green 有新结果").
+ *
+ * Suppress the union of BOTH vocabulary sets by label text (the same native
+ * default can arrive under a normalized state), and keep only labels that are
+ * genuinely custom, e.g. 待审批命令 / 正在执行构建 / 已停止.
+ */
+const HOST_DEFAULT_WORKSPACE_STATUS_LABELS: ReadonlySet<string> = new Set(
+  [
+    // Current unified six-state defaults.
+    ...Object.values(STATUS_GROUP_LABELS),
+    // Legacy Paseo host-native defaults (Chinese).
+    "待查看",
+    "失败",
+    "有新结果",
+    "运行中",
+    "等待中",
+    "已完成",
+    "空闲",
+    // Corresponding English/default names used by localized hosts or older SDKs.
+    "Needs input",
+    "Needs confirmation",
+    "Needs confirm",
+    "Needs attention",
+    "Needs review",
+    "New result",
+    "New results",
+    "Attention",
+    "Failed",
+    "Error",
+    "Running",
+    "Waiting",
+    "Done",
+    "Completed",
+    "Complete",
+    "Idle",
+  ].map(canonicalWorkspaceStatusLabel),
+);
+
+/**
+ * R160/R165 display labels only: default status names (橙 待确认 / 红 出错 / 蓝
+ * 运行中 / 青 等待中 / 绿 待查看 / 灰 已完成) are never drawn as custom text on
+ * workspace rows — the right side carries the active/total CountBadge and the
+ * glyph carries the status. Legacy host-native default names are suppressed too
+ * (D1); only a genuinely custom label survives: active states keep it as the
+ * right-side badge, done keeps its second-line meta placement. Parameters from
+ * the retired default label fallbacks are ignored for backwards compatibility.
  */
 export function resolveWorkspaceStatusDisplay(input: {
   indicator: WorkspaceIndicator;
@@ -820,8 +869,9 @@ export function resolveWorkspaceStatusDisplay(input: {
 }): { badgeLabel: string | null; metaStatusLabel: string | null } {
   const state = toUnifiedWorkspaceIndicator(input.indicator);
   const custom = input.indicatorLabel?.trim() || null;
-  const defaultLabel = STATUS_GROUP_LABELS[state] ?? "未知状态";
-  const customLabel = custom !== null && custom !== defaultLabel ? custom : null;
+  const isDefaultLabel =
+    custom !== null && HOST_DEFAULT_WORKSPACE_STATUS_LABELS.has(canonicalWorkspaceStatusLabel(custom));
+  const customLabel = custom !== null && !isDefaultLabel ? custom : null;
   if (state === "done") {
     return { badgeLabel: null, metaStatusLabel: customLabel };
   }

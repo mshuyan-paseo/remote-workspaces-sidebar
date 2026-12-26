@@ -499,9 +499,84 @@ test("R165 tree-model: unified labels/colors/glyphs, green needs_review no longe
   assert.equal(sessionCountColor("needs_confirm", COLORS), COLORS.statusWarning);
   assert.equal(sessionCountColor("error", COLORS), COLORS.statusDanger);
   assert.equal(sessionCountColor(null, COLORS), COLORS.foregroundMuted);
-  assert.equal(resolveWorkspaceStatusDisplay({ indicator: "needs_review", indicatorLabel: "有新结果" }).badgeLabel, "有新结果");
+  assert.equal(resolveWorkspaceStatusDisplay({ indicator: "needs_review", indicatorLabel: "有新结果" }).badgeLabel, null, "legacy native attention default is not a custom label for unified needs_review");
   assert.equal(resolveWorkspaceStatusDisplay({ indicator: "needs_review", indicatorLabel: null }).badgeLabel, null);
   assert.equal(resolveWorkspaceStatusDisplay({ indicator: "done" }).metaStatusLabel, null);
+});
+
+test("R165 r2 D1: resolveWorkspaceStatusDisplay suppresses every legacy host-native and unified default label; only genuine custom labels survive", () => {
+  const suppressedOnActive = [
+    ["legacy native needs_input", "needs_input", "待查看", "待确认"],
+    ["legacy native failed", "failed", "失败", "出错"],
+    ["legacy native running", "running", "运行中", "运行中"],
+    ["legacy native waiting", "waiting", "等待中", "等待中"],
+    ["legacy native attention", "attention", "有新结果", "待查看"],
+    ["unified needs_confirm", "needs_confirm", "待确认", "待确认"],
+    ["unified error", "error", "出错", "出错"],
+    ["unified running", "running", "运行中", "运行中"],
+    ["unified waiting", "waiting", "等待中", "等待中"],
+    ["unified needs_review", "needs_review", "待查看", "待查看"],
+    // Whitespace around a host default is still the default, not a custom label.
+    ["padded legacy default", "needs_input", "  待查看  ", "待确认"],
+    ["padded unified default", "needs_review", "  待查看  ", "待查看"],
+  ];
+  for (const [name, indicator, hostLabel, unifiedLabel] of suppressedOnActive) {
+    assert.deepEqual(
+      resolveWorkspaceStatusDisplay({ indicator, indicatorLabel: hostLabel }),
+      { badgeLabel: null, metaStatusLabel: null },
+      `${name}: default ${JSON.stringify(hostLabel)} must never become a custom badge`,
+    );
+    const visual = indicatorVisual(indicator, COLORS);
+    assert.equal(visual.label, unifiedLabel, `${name}: visual fallback is the unified label`);
+  }
+  for (const [indicator, hostLabel, unifiedLabel] of [
+    ["done", "已完成", "已完成"],
+    ["done", "空闲", "已完成"],
+    ["needs_review", "已完成", "待查看"],
+    ["needs_input", "失败", "待确认"],
+  ]) {
+    assert.deepEqual(
+      resolveWorkspaceStatusDisplay({ indicator, indicatorLabel: hostLabel }),
+      { badgeLabel: null, metaStatusLabel: null },
+      `default-name suppression is by label set: ${indicator} + ${hostLabel}`,
+    );
+    assert.equal(indicatorVisual(indicator, COLORS).label, unifiedLabel);
+  }
+  // Corresponding English host default names (if a host localizes them) are also suppressed.
+  for (const [indicator, hostLabel] of [
+    ["needs_input", "Needs input"],
+    ["failed", "Failed"],
+    ["running", "Running"],
+    ["waiting", "Waiting"],
+    ["attention", "Needs attention"],
+    ["attention", "New results"],
+    ["done", "Done"],
+    ["done", "Completed"],
+    ["done", "Idle"],
+    ["needs_confirm", "Needs confirmation"],
+    ["error", "Error"],
+    ["needs_review", "Needs review"],
+    ["running", "  RUNNING  "],
+  ]) {
+    assert.deepEqual(
+      resolveWorkspaceStatusDisplay({ indicator, indicatorLabel: hostLabel }),
+      { badgeLabel: null, metaStatusLabel: null },
+      `English default ${hostLabel} is not custom`,
+    );
+  }
+  // Genuine custom labels (different from every default) keep their existing semantics.
+  for (const [indicator, custom, expected] of [
+    ["needs_confirm", "待审批命令", { badgeLabel: "待审批命令", metaStatusLabel: null }],
+    ["needs_input", "待审批命令", { badgeLabel: "待审批命令", metaStatusLabel: null }],
+    ["failed", "构建失败待重试", { badgeLabel: "构建失败待重试", metaStatusLabel: null }],
+    ["attention", "等待人工验收", { badgeLabel: "等待人工验收", metaStatusLabel: null }],
+    ["running", "正在执行构建", { badgeLabel: "正在执行构建", metaStatusLabel: null }],
+    ["done", "已停止", { badgeLabel: null, metaStatusLabel: "已停止" }],
+  ]) {
+    assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator, indicatorLabel: custom }), expected, `true custom ${custom} on ${indicator}`);
+  }
+  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "needs_review", indicatorLabel: null }), { badgeLabel: null, metaStatusLabel: null });
+  assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "needs_review", indicatorLabel: "   " }), { badgeLabel: null, metaStatusLabel: null });
 });
 
 test("R165 workspace aggregation: effective indicator is aggregate of displayed sessions; children never tint", () => {
