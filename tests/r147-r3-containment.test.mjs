@@ -9,6 +9,7 @@
  *             complete and light paths (canonical 31-item oracle still accepted).
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as qa from "../client/session-workbench-qa.ts";
@@ -194,4 +195,120 @@ test("R147-06: 40 actionable topics accepted; 41 pending / 41 unread / 30 pendin
   // Canonical oracle tolerance remains: 31 active awaiting topics (maxActiveTopics violation) still projects actionable 31.
   const canonical31 = byId("too-many-active-topics");
   assertValidEverywhere(canonical31, { actionable: true, pendingCount: 31, unreadCount: 0, actionableCount: 31, earliestExpiresAt: NOW + 60_000, alertRevision: 1 }, "canonical too-many-active-topics 31 preserved");
+});
+
+test("R147-04 toJSON guard: byte accounting is pure RFC8259 UTF-8 math with ZERO native JSON.stringify calls; Object/Array/String/Number/Boolean.prototype.toJSON getter pollution is never invoked and cannot bypass the 64 KiB rejection", () => {
+  const modulePath = new URL("../client/session-workbench-qa.ts", import.meta.url);
+  const source = readFileSync(modulePath, "utf8");
+  assert.equal(source.includes("JSON.stringify"), false, "production module contains zero native JSON.stringify calls (including primitive leaves)");
+  assert.equal(source.includes("JSON.rawJSON"), false);
+  assert.equal(source.includes("toJSON"), false, "production module never reads/sets/calls toJSON");
+
+  const valid = byId("orange-1");
+  const over = paddedDoc(65537);
+  // Build all fixture wrappers BEFORE instrumenting/altering global serialization and prototypes.
+  const validLight = light(valid);
+  const overLight = light(over);
+  const overAgent = complete(over);
+  const originalStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  JSON.stringify = function guardedStringify(...args) {
+    stringifyCalls += 1;
+    return originalStringify.apply(this, args);
+  };
+  try {
+    let projected;
+    let summary;
+    let invalidProjected;
+    let invalidSummary;
+    assert.doesNotThrow(() => {
+      projected = qa.projectQaReview(valid, AGENT, NOW);
+      summary = qa.summarizeWorkbenchReview(validLight);
+      invalidProjected = qa.projectQaReview(over, AGENT, NOW);
+      invalidSummary = qa.summarizeWorkbenchReview(overLight);
+    });
+    assert.ok(projected && projected.actionable, "clean valid doc still projects");
+    assert.ok(summary, "clean valid doc still summarizes");
+    assert.equal(invalidProjected, null, "65537B remains rejected while native JSON.stringify is instrumented");
+    assert.equal(invalidSummary, null);
+  } finally {
+    JSON.stringify = originalStringify;
+  }
+  assert.equal(stringifyCalls, 0, "byte guard must never call native JSON.stringify, not even for primitive strings/numbers/keys");
+
+  // In-process pollution after module evaluation: getters are never invoked; global prototype guard fails closed.
+  const prototypes = [Object.prototype, Array.prototype, String.prototype, Number.prototype, Boolean.prototype];
+  let getterCalls = 0;
+  const previous = prototypes.map((proto) => Object.getOwnPropertyDescriptor(proto, "toJSON"));
+  try {
+    for (const proto of prototypes) {
+      Object.defineProperty(proto, "toJSON", {
+        enumerable: false,
+        configurable: true,
+        get() { getterCalls += 1; return () => "ok"; },
+      });
+    }
+    assert.equal(qa.projectQaReview(valid, AGENT, NOW), null, "polluted prototypes fail closed even for otherwise valid doc");
+    assert.equal(qa.summarizeWorkbenchReview(validLight), null);
+    assert.equal(qa.projectQaReview(over, AGENT, NOW), null, "oversized doc cannot be bypassed to 'ok'");
+    assert.equal(qa.summarizeWorkbenchReview(overLight), null);
+    assert.equal(official.hasWorkbenchReview(overAgent, NOW), false);
+    assert.equal(getterCalls, 0, "inherited toJSON getters were never invoked");
+  } finally {
+    prototypes.forEach((proto, index) => {
+      if (previous[index]) Object.defineProperty(proto, "toJSON", previous[index]);
+      else delete proto.toJSON;
+    });
+  }
+  assert.equal(getterCalls, 0);
+  assert.ok(qa.projectQaReview(valid, AGENT, NOW), "clean prototypes work again after cleanup");
+
+  // Fresh process: pollute BEFORE the module captures its prototype baseline, so the
+  // baseline itself contains these getters. Pure RFC8259 byte math still accepts the
+  // valid doc, rejects 65537B, and never invokes any toJSON getter (native stringify would).
+  const childSource = `
+    import { readFileSync } from "node:fs";
+    import { fileURLToPath } from "node:url";
+    const fixture = JSON.parse(readFileSync(fileURLToPath(${JSON.stringify(new URL("./fixtures/qa-canonical-vectors.json", import.meta.url).href)}), "utf8"));
+    const raw = structuredClone(fixture.vectors.find((v) => v.id === "orange-1").raw);
+    const over = structuredClone(raw);
+    over.topics["qa-1"].padding = "x".repeat(70 * 1024);
+    let getterCalls = 0;
+    const prototypes = [Object.prototype, Array.prototype, String.prototype, Number.prototype, Boolean.prototype];
+    for (const proto of prototypes) {
+      Object.defineProperty(proto, "toJSON", { enumerable: false, configurable: true, get() { getterCalls += 1; return () => "ok"; } });
+    }
+    const qa = await import(${JSON.stringify(modulePath.href)});
+    const validResult = qa.projectQaReview(raw, "agent-canonical", ${NOW});
+    const overResult = qa.projectQaReview(over, "agent-canonical", ${NOW});
+    const summaryOver = qa.summarizeWorkbenchReview({ id: "agent-canonical", status: "running", archivedAt: null, metadata: { "session-workbench-qa": over } });
+    for (const proto of prototypes) delete proto.toJSON;
+    process.stdout.write(JSON.stringify({ validOk: validResult !== null && validResult.actionable === true, overRejected: overResult === null, summaryOverNull: summaryOver === null, getterCalls }));
+  `;
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", childSource], { encoding: "utf8", cwd: process.cwd(), timeout: 30000 });
+  assert.equal(child.status, 0, `fresh-process toJSON guard child failed: ${child.stderr}`);
+  const result = JSON.parse(child.stdout.trim());
+  assert.deepEqual(result, { validOk: true, overRejected: true, summaryOverNull: true, getterCalls: 0 }, "pre-existing non-enumerable toJSON pollution on all prototypes: zero calls + valid accepted + oversized rejected both paths");
+});
+
+test("R147-04 RFC8259 escaping precision: pure byte accumulator matches native clean-Prototype UTF-8 length for quotes/backslash/control escapes/emoji/lone surrogates and exponent numbers at exact 65536 accepted vs 65537 rejected", () => {
+  const prefix = "\"\\\b\t\n\f\r\u0000\u001f/\u007f\u0080\u07ff\u2028\u2029é界😀\ud800A\udc00B";
+  const encodedPrefixBytes = Buffer.byteLength(JSON.stringify(prefix), "utf8") - 2;
+  // Sanity: the probe really covers JSON short escapes, \\u00xx, raw 1/2/3/4-byte UTF-8 and lone-surrogate escapes.
+  assert.ok(JSON.stringify(prefix).includes("\\ud800") && JSON.stringify(prefix).includes("\\udc00"));
+  function build(target) {
+    const raw = byId("orange-1");
+    const topic = raw.topics["qa-1"];
+    topic.padding = "";
+    topic.numProbe = [-0, 0.5, -12.75, 1e21, 1e-7, -1.25e-8, Number.MAX_SAFE_INTEGER];
+    const base = jsonBytes(raw);
+    const remaining = target - base;
+    const count = Math.floor(remaining / encodedPrefixBytes);
+    topic.padding = prefix.repeat(count) + "x".repeat(remaining - count * encodedPrefixBytes);
+    assert.equal(jsonBytes(raw), target, `native UTF-8 oracle agrees target ${target}`);
+    return raw;
+  }
+  const original = qa.projectQaReview(byId("orange-1"), AGENT, NOW);
+  assertValidEverywhere(build(65536), original, "exact 65536B with full RFC8259 escape/UTF-8 probe");
+  assertInvalidEverywhere(build(65537), "65537B with full RFC8259 escape/UTF-8 probe");
 });

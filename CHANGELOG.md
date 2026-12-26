@@ -56,14 +56,16 @@
 ### r3 终核 4 项精准阻断封箱（2026-12-26，基于 `18520b9953e3b3b82e82274b47e9159d1e436fdc`，版本号保持 `0.12.10`）
 
 - **R149-02 真实 RNW DOM ARIA**：真实 `react-native-web@0.21.2` 只透传显式 `aria-*`，不映射 `accessibilityState`。`client/host-resource-bar.tsx` 摘要按钮保留 `accessibilityState={{expanded:!collapsed}}` 并显式 `aria-expanded={!collapsed}`；抽屉刷新周期按钮保留 `accessibilityState={{selected}}` 并显式 `aria-selected={selected}`。测试宿主 `tests/browser/host.jsx` 的 `Pressable` 彻底删除把 `accessibilityState.expanded/selected` 伪映射成 `aria-*` 的失真代码（第699行改为仅透传显式 `"aria-expanded"`/`"aria-selected"` props）；同时为 `client/host-tree-view.tsx` 既有依赖真实 DOM `aria-expanded` 的空闲行开关/工作区开关/会话箭头补显式 `aria-expanded`，真实 Edge R149（展开/收起、周期 10→5→10 等）与 R73 均直接锁定真实 DOM 属性。
-- **R147-04 >64 KiB QA 文档 fail-closed**：`client/session-workbench-qa.ts` 新增 `MAX_WORKBENCH_QA_DOC_UTF8_BYTES = 64 * 1024` 与 `measureSafeJsonUtf8WithinLimit`：先全描述符校验普通对象/纯数组/原始值，再仅对安全原始字符串与数字调用 `JSON.stringify` 计算 JSON 转义后的 UTF-8 字节（绝不对 `rawDoc`/对象/数组调用 `JSON.stringify`，零 getter、零 Proxy trap、零 toJSON）；同步计入完整、轻量摘要、wire、目录所共用的 `parseQaV1Doc`。`===65536` 合法接受，`65537` 与 `padding:"x".repeat(70*1024)`（>70KB）以及多字节 UTF-8 越界均整档无效、不提升、不排定时器、wire 无摘要且抑制 legacy；带抛错 getter/Proxy 的越界输入保持零执行。
+- **R147-04 >64 KiB QA 文档 fail-closed**：`client/session-workbench-qa.ts` 新增 `MAX_WORKBENCH_QA_DOC_UTF8_BYTES = 64 * 1024` 与 `measureSafeJsonUtf8WithinLimit`：先全描述符校验普通对象/纯数组/原始值，再以**纯函数按 RFC 8259 转义规则精确累加 UTF-8 字节**——数字用 ECMAScript `String(number)` ASCII 长度，字符串/对象键自实现引号/反斜线/`\b\t\n\f\r`/`\u00xx` 控制符与 BMP/代理对/孤立代理 UTF-8 宽度，完全零调用原生 JSON 序列化 API（包括对象数组与字符串/数字/布尔/null 基本类型）；同步计入完整、轻量摘要、wire、目录所共用的 `parseQaV1Doc`。`===65536` 合法接受，`65537` 与 `padding:"x".repeat(70*1024)`（>70KB）以及多字节 UTF-8 越界均整档无效、不提升、不排定时器、wire 无摘要且抑制 legacy；带抛错 getter/Proxy 的越界输入保持零执行。
+- **R147-04 同源 toJSON 防绕过追补（兄弟仓 R146 终核提醒）**：对象/数组/基本类型一律不走原生序列化；`Object.prototype.toJSON` / `Array.prototype.toJSON` / `String.prototype.toJSON` / `Number.prototype.toJSON` / `Boolean.prototype.toJSON` 被定义为非枚举 getter（可返回 `"ok"`）时零调用、无法缩小字节计数或绕过 64 KiB；新增零原生调用 spy、进程内污染 fail-closed、导入前即污染的全新子进程（baseline 已含 getter）下合法文档仍接受、65537B/70KiB 仍拒绝且 getter 计数 0，以及引号/反斜线/控制符/2-4字节 UTF-8/孤立代理/指数数字在 65536 接受、65537 拒绝的 RFC 精度回归。
 - **R147-05 非法 `awaiting.expiresAt` 双路径统一 fail-closed**：`parseProjectionTopic` 的 `expiresAt` 由有限 number 收紧为 `isSafeNonNegInt`；`NOW+1000.5`、`-5`、`Number.MAX_SAFE_INTEGER+100`（及 NaN/Infinity）完整投影返回 null、不提升，`summarizeWorkbenchReview` 同步 null，wire 不产摘要/解码无 invalid 分裂；合法安全非负整数仍完整/轻量一致。
 - **R147-06 >40 可行动主题双路径统一 fail-closed**：`parseQaV1Doc` 在 topics 描述符投影后统计潜在可行动主题（`awaitingExpiresAt !== null || unreadAssistant === true`），超过 `MAX_WORKBENCH_REVIEW_ITEMS=40` 即整档拒绝，完整/status/摘要/wire/目录一致；41 个 pending、41 个 unread、30 pending+11 unread 全部不提升且无轻量摘要，40 个可行动主题边界仍完整/轻量接受；真实 canonical `too-many-active-topics` 31 项及 34/34 规范对拍全部保持通过。
 
 #### r3 先红后绿（仓外 `logs/r3-red-baseline.log`）
 
 - 红基线严格在未改生产的 `18520b9953e3b3b82e82274b47e9159d1e436fdc` 上（仅新增/调整测试及诚实化测试宿主）：新增 `tests/r147-r3-containment.test.mjs` **0/3**（R147-04 65537B 仍被完整/轻量投影；R147-05 浮点 expiresAt 完整提升；R147-06 41 可行动主题完整提升）；R149 UI 结构 **4/7**（3 条缺显式 `aria-expanded`/`aria-selected` props）；真实 Edge R149 去掉伪映射后 **4/8**（摘要/展开点击/R148-1/R148-2 的 `aria-expanded`/`aria-selected` 真实 DOM 断言失败）；附带暴露既有 R73 工作区空闲开关真实 DOM `aria-expanded` 缺失 **0/1**。
-- 修复后 r3 定向：新单元 **3/3**、R145 canonical parity **2/2（34/34+漂移）**、R149 UI **7/7**、真实 Edge R149 **8/8**、真实 Edge R73 **1/1**；最终全套门禁计数见本轮 `logs/r3-final-*.log`。
+- toJSON 追补红基线 `logs/r3-tojson-red-baseline.log`：在旧生产 `d341057` 的临时 worktree（仅注入新回归测试）上 containment **4/5**（新 toJSON 守卫用例失败：旧模块源码仍含原生序列化调用）；改纯 RFC 8259 累加后 **5/5**。
+- 修复后 r3 定向：新 containment **5/5**、R145 canonical parity **2/2（34/34+漂移）**、R149 UI **7/7**、真实 Edge R149 **8/8**、真实 Edge R73 **1/1**；最终全套门禁计数见 `logs/r3-final-*.log`（追补后终跑）。
 
 ## v0.12.10（2026-12-26）
 
