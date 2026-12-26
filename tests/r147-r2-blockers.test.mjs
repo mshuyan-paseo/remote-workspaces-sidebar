@@ -6,6 +6,7 @@
  *  - suggestion: legacy qa-answers never executes item getters; 41+ legacy unread items stay consistent on the light wire.
  */
 import assert from "node:assert/strict";
+import { types as utilTypes } from "node:util";
 import { test } from "node:test";
 import * as qa from "../client/session-workbench-qa.ts";
 import * as official from "../client/official-agent-state.ts";
@@ -19,11 +20,73 @@ const ANSWERS_KEY = "session-workbench-qa-answers";
 function qaItem(topicId = "qa-1", over = {}) {
   return { topicId, unreadAssistant: true, awaitingExpiresAt: null, ...over };
 }
+function safeData(target, key, fallback) {
+  if (!target || typeof target !== "object" || utilTypes.isProxy(target)) return fallback;
+  const descriptor = Object.getOwnPropertyDescriptor(target, key);
+  if (!descriptor || !("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return fallback;
+  return descriptor.value;
+}
+function buildTopicsFromReview(review) {
+  if (!review || typeof review !== "object" || utilTypes.isProxy(review)) return {};
+  const items = safeData(review, "items", []);
+  if (!Array.isArray(items) || utilTypes.isProxy(items)) return {};
+  const topics = {};
+  for (let index = 0; index < items.length; index += 1) {
+    const item = safeData(items, String(index), undefined);
+    if (!item || typeof item !== "object" || utilTypes.isProxy(item)) continue;
+    const topicId = safeData(item, "topicId", `qa-${index + 1}`);
+    if (typeof topicId !== "string" || topicId.length === 0 || topicId === "__proto__") continue;
+    if (Object.prototype.hasOwnProperty.call(topics, topicId)) continue;
+    const unread = safeData(item, "unreadAssistant", false) === true;
+    const awaitingRaw = safeData(item, "awaitingExpiresAt", null);
+    const awaiting = typeof awaitingRaw === "number" && Number.isFinite(awaitingRaw) && awaitingRaw > (NOW - 1000)
+      ? { cardIds: [`c-${index + 1}`], expiresAt: awaitingRaw }
+      : null;
+    topics[topicId] = {
+      topicId, seq: index + 1, title: `问答主题 ${index + 1}`, createdAt: NOW - 5000 + index, updatedAt: NOW - 1000,
+      settledAt: unread || awaiting !== null ? null : NOW - 500, revision: 1, unreadAssistant: unread, awaiting,
+      turnCount: 1, turnIds: [`turn-${index + 1}`], lastAssistantTurnId: unread ? `turn-${index + 1}` : null, cardBindings: [],
+    };
+  }
+  return topics;
+}
 function qaReview(over = {}) {
-  return { alertRevision: 1, pendingCount: 1, unreadCount: 1, actionableCount: 1, earliestExpiresAt: null, items: [qaItem()], ...over };
+  const items = Object.prototype.hasOwnProperty.call(over, "items") ? over.items : [qaItem()];
+  let pendingCount = 0;
+  let unreadCount = 0;
+  let earliestExpiresAt = null;
+  if (Array.isArray(items) && !utilTypes.isProxy(items)) {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = safeData(items, String(index), undefined);
+      if (!item || typeof item !== "object" || utilTypes.isProxy(item)) continue;
+      const awaiting = safeData(item, "awaitingExpiresAt", undefined);
+      const unread = safeData(item, "unreadAssistant", undefined);
+      if (typeof awaiting === "number" && Number.isFinite(awaiting) && awaiting > (NOW - 1000)) {
+        pendingCount += 1;
+        if (earliestExpiresAt === null || awaiting < earliestExpiresAt) earliestExpiresAt = awaiting;
+      } else if (unread === true) {
+        unreadCount += 1;
+      }
+    }
+  }
+  return {
+    alertRevision: 1,
+    pendingCount,
+    unreadCount,
+    actionableCount: pendingCount + unreadCount,
+    earliestExpiresAt,
+    items,
+    ...over,
+    pendingCount: Object.prototype.hasOwnProperty.call(over, "pendingCount") ? over.pendingCount : pendingCount,
+    unreadCount: Object.prototype.hasOwnProperty.call(over, "unreadCount") ? over.unreadCount : unreadCount,
+    actionableCount: Object.prototype.hasOwnProperty.call(over, "actionableCount") ? over.actionableCount : pendingCount + unreadCount,
+    earliestExpiresAt: Object.prototype.hasOwnProperty.call(over, "earliestExpiresAt") ? over.earliestExpiresAt : earliestExpiresAt,
+  };
 }
 function qaDoc(over = {}, agentId = "a1") {
-  return { version: 1, agentId, revision: 1, nextSeq: 2, archivedAt: null, updatedAt: NOW - 1000, review: qaReview(), topics: [], ...over };
+  const review = Object.prototype.hasOwnProperty.call(over, "review") ? over.review : qaReview();
+  const topics = Object.prototype.hasOwnProperty.call(over, "topics") ? over.topics : buildTopicsFromReview(review);
+  return { version: 1, agentId, revision: 1, nextSeq: 2, archivedAt: null, updatedAt: NOW - 1000, review, topics, ...over };
 }
 function completeAgent(id, extra = {}) {
   return { id, status: "running", updatedAt: iso(NOW), archivedAt: null, metadata: {}, ...extra };
@@ -70,7 +133,7 @@ function createFakeClock(start) {
 }
 
 test("R147 r2 R147-01: accessors/getters on metadata/doc/review/review.items/item/topics and legacy qa-answers are rejected without executing a single getter", () => {
-  const validDoc = () => qaDoc({ topics: [{ id: "qa-1", title: "hello" }] });
+  const validDoc = () => qaDoc();
 
   // metadata container property accessor
   {

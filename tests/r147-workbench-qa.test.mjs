@@ -9,6 +9,7 @@
  * summaries and the single directory expiry timer across complete + light.
  */
 import assert from "node:assert/strict";
+import { types as utilTypes } from "node:util";
 import { test } from "node:test";
 import * as qa from "../client/session-workbench-qa.ts";
 import * as official from "../client/official-agent-state.ts";
@@ -27,18 +28,80 @@ const wsRef = (hostId, id) => ({ kind: "workspace", key: refKey(hostId, id), hos
 function qaItem(topicId, over = {}) {
   return { topicId, unreadAssistant: false, awaitingExpiresAt: null, ...over };
 }
+function safeData(target, key, fallback) {
+  if (!target || typeof target !== "object" || utilTypes.isProxy(target)) return fallback;
+  const descriptor = Object.getOwnPropertyDescriptor(target, key);
+  if (!descriptor || !("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return fallback;
+  return descriptor.value;
+}
+function buildTopicsFromReview(review) {
+  if (!review || typeof review !== "object" || utilTypes.isProxy(review)) return {};
+  const items = safeData(review, "items", []);
+  if (!Array.isArray(items) || utilTypes.isProxy(items)) return {};
+  const topics = {};
+  for (let index = 0; index < items.length; index += 1) {
+    const item = safeData(items, String(index), undefined);
+    if (!item || typeof item !== "object" || utilTypes.isProxy(item)) continue;
+    const topicId = safeData(item, "topicId", `qa-${index + 1}`);
+    if (typeof topicId !== "string" || topicId.length === 0 || topicId === "__proto__") continue;
+    if (Object.prototype.hasOwnProperty.call(topics, topicId)) continue;
+    const unread = safeData(item, "unreadAssistant", false) === true;
+    const awaitingRaw = safeData(item, "awaitingExpiresAt", null);
+    const awaiting = typeof awaitingRaw === "number" && Number.isFinite(awaitingRaw) && awaitingRaw > (NOW - 1000)
+      ? { cardIds: [`c-${index + 1}`], expiresAt: awaitingRaw }
+      : null;
+    topics[topicId] = {
+      topicId,
+      seq: index + 1,
+      title: `问答主题 ${index + 1}`,
+      createdAt: NOW - 5000 + index,
+      updatedAt: NOW - 1000,
+      settledAt: unread || awaiting !== null ? null : NOW - 500,
+      revision: 1,
+      unreadAssistant: unread,
+      awaiting,
+      turnCount: 1,
+      turnIds: [`turn-${index + 1}`],
+      lastAssistantTurnId: unread ? `turn-${index + 1}` : null,
+      cardBindings: [],
+    };
+  }
+  return topics;
+}
 function qaReview(over = {}) {
+  const items = Array.isArray(over.items) && !utilTypes.isProxy(over.items) ? over.items : [];
+  let pendingCount = 0;
+  let unreadCount = 0;
+  let earliestExpiresAt = null;
+  for (let index = 0; index < items.length; index += 1) {
+    const item = safeData(items, String(index), undefined);
+    if (!item || typeof item !== "object" || utilTypes.isProxy(item)) continue;
+    const awaiting = safeData(item, "awaitingExpiresAt", undefined);
+    const unread = safeData(item, "unreadAssistant", undefined);
+    if (typeof awaiting === "number" && Number.isFinite(awaiting) && awaiting > (NOW - 1000)) {
+      pendingCount += 1;
+      if (earliestExpiresAt === null || awaiting < earliestExpiresAt) earliestExpiresAt = awaiting;
+    } else if (unread === true) {
+      unreadCount += 1;
+    }
+  }
   return {
     alertRevision: 3,
-    pendingCount: 0,
-    unreadCount: 0,
-    actionableCount: 0,
-    earliestExpiresAt: null,
-    items: [],
+    pendingCount,
+    unreadCount,
+    actionableCount: pendingCount + unreadCount,
+    earliestExpiresAt,
+    items,
     ...over,
+    pendingCount: Object.prototype.hasOwnProperty.call(over, "pendingCount") ? over.pendingCount : pendingCount,
+    unreadCount: Object.prototype.hasOwnProperty.call(over, "unreadCount") ? over.unreadCount : unreadCount,
+    actionableCount: Object.prototype.hasOwnProperty.call(over, "actionableCount") ? over.actionableCount : pendingCount + unreadCount,
+    earliestExpiresAt: Object.prototype.hasOwnProperty.call(over, "earliestExpiresAt") ? over.earliestExpiresAt : earliestExpiresAt,
   };
 }
 function qaDoc(over = {}, agentId = "a1") {
+  const review = Object.prototype.hasOwnProperty.call(over, "review") ? over.review : qaReview();
+  const topics = Object.prototype.hasOwnProperty.call(over, "topics") ? over.topics : buildTopicsFromReview(review);
   return {
     version: 1,
     agentId,
@@ -46,8 +109,8 @@ function qaDoc(over = {}, agentId = "a1") {
     nextSeq: 4,
     archivedAt: null,
     updatedAt: NOW - 1000,
-    review: qaReview(),
-    topics: [],
+    review,
+    topics,
     ...over,
   };
 }
@@ -221,18 +284,26 @@ function createFakeHost(serverId, initialAgents) {
 // R147.1 unified contract, strict fields and live recomputation
 // ---------------------------------------------------------------------------
 test("R147 QA v1: review is recomputed live at any now — awaiting wins while active, then unreadAssistant takes over; actionable = pending + unread; earliest is min active awaiting", () => {
+  const topic = (topicId, seq, unreadAssistant, expiresAt) => ({
+    topicId, seq, title: `主题 ${seq}`, createdAt: NOW - 5000 + seq, updatedAt: NOW - 1000,
+    settledAt: unreadAssistant || expiresAt !== null ? null : NOW - 500, revision: 1, unreadAssistant,
+    awaiting: expiresAt === null ? null : { cardIds: [`c-${seq}`], expiresAt },
+    turnCount: 1, turnIds: [`turn-${seq}`], lastAssistantTurnId: unreadAssistant ? `turn-${seq}` : null, cardBindings: [],
+  });
   const doc = qaDoc({
+    updatedAt: NOW - 1000,
+    topics: {
+      "qa-1": topic("qa-1", 1, true, NOW + 1000),
+      "qa-2": topic("qa-2", 2, false, NOW + 3000),
+      "qa-3": topic("qa-3", 3, true, null),
+      "qa-4": topic("qa-4", 4, false, null),
+    },
     review: qaReview({
-      // Stored counters are deliberately stale: only items + now are authoritative.
-      pendingCount: 99,
-      unreadCount: 99,
-      actionableCount: 99,
-      earliestExpiresAt: 1,
+      // R145 oracle: the envelope-valid review is the snapshot at updatedAt; live counts are derived from topics at any now.
       items: [
         qaItem("qa-1", { unreadAssistant: true, awaitingExpiresAt: NOW + 1000 }),
         qaItem("qa-2", { unreadAssistant: false, awaitingExpiresAt: NOW + 3000 }),
         qaItem("qa-3", { unreadAssistant: true, awaitingExpiresAt: null }),
-        qaItem("qa-4", { unreadAssistant: false, awaitingExpiresAt: NOW - 500 }),
       ],
     }),
   });
@@ -318,11 +389,41 @@ test("R147 QA v1: top-level strict fields — version/agentId/revision/nextSeq/a
   for (const [name, docValue] of invalidTop) {
     assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata: withQa(docValue) }), NOW), false, `${name} fails closed`);
   }
-  // topics may be a JSON array or record of plain JSON data; review drives state only.
-  for (const topics of [[], [{ id: "qa-1", title: "私有标题", messages: [{ role: "assistant", text: "SECRET_BODY" }] }], { "qa-1": { title: "t", tags: ["a"] } }]) {
+  // R145 oracle: consumer projection accepts pure JSON topics arrays/records;
+  // live awaiting/unread fields drive the result even when the private full-document
+  // schema would reject the topics body (title >48 code points, revision above maxTopicSeq,
+  // duplicate cardBindings.cardId, >30 active topics, secret bodies, …).
+  for (const topics of [
+    [{ topicId: "qa-1", title: "私有标题", messages: [{ role: "assistant", text: "SECRET_BODY" }], unreadAssistant: true, awaiting: null }],
+    { "qa-1": { topicId: "qa-1", title: "t", tags: ["a"], unreadAssistant: true, awaiting: null } },
+  ]) {
     const a = completeAgent("a1", { metadata: withQa(qaDoc({ topics, review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true })] }) })) });
-    assert.equal(official.hasWorkbenchReview(a, NOW), true, "valid topics container accepted");
+    assert.equal(official.hasWorkbenchReview(a, NOW), true, "valid plain-JSON topics projection accepted");
   }
+  const emptyTopicsDoc = qaDoc({ topics: [], review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true })] }) });
+  assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata: withQa(emptyTopicsDoc) }), NOW), false, "R145 oracle derives from topics, not stored review.items: empty topics means not actionable");
+  assert.deepEqual({ ...qa.projectQaReview(emptyTopicsDoc, "a1", NOW) }, { actionable: false, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, alertRevision: 3 });
+  const relaxedFullSchemaTopics = {
+    "qa-1": {
+      topicId: "qa-1", seq: 1, title: "😀".repeat(49), createdAt: NOW - 5000, updatedAt: NOW - 1000, settledAt: null,
+      revision: Number.MAX_SAFE_INTEGER, unreadAssistant: true,
+      awaiting: { cardIds: ["c-1"], expiresAt: NOW + 5000 },
+      turnCount: 1, turnIds: ["turn-1"], lastAssistantTurnId: "turn-1",
+      cardBindings: [
+        { cardId: "c-1", callId: "call-1", turnId: "turn-1", attachedAt: NOW - 4000 },
+        { cardId: "c-1", callId: "call-2", turnId: "turn-1", attachedAt: NOW - 3000 },
+      ],
+    },
+  };
+  const relaxed = completeAgent("a1", { metadata: withQa(qaDoc({
+    topics: relaxedFullSchemaTopics,
+    review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true, awaitingExpiresAt: NOW + 5000 })] }),
+  })) });
+  assert.equal(official.hasWorkbenchReview(relaxed, NOW), true, "projectQaReview mirrors real envelope+topics projection, not the stricter private writer full schema");
+  assert.deepEqual({ ...qa.projectQaReview(qaDoc({
+    topics: relaxedFullSchemaTopics,
+    review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true, awaitingExpiresAt: NOW + 5000 })] }),
+  }), "a1", NOW) }, { actionable: true, pendingCount: 1, unreadCount: 0, actionableCount: 1, earliestExpiresAt: NOW + 5000, alertRevision: 3 });
   // topics accessor above must never have been invoked.
   assert.equal(topicsGetterTouched, 0, "topics accessor is rejected via descriptors without invoking it");
 });
@@ -485,13 +586,13 @@ test("R147 priority: a present session-workbench-qa own key is the only authorit
     assert.equal(official.earliestWorkbenchReviewExpiresAt(complete, NOW), null, `${name}: no legacy expiry timer`);
     const wire = JSON.parse(sessionModel.encodeSessionGroup(lightAgent("h1", "w1", "a1", { metadata })).title);
     assert.equal(wire.pendingChoices, undefined, `${name}: light wire suppresses legacy choices summary`);
-    if (name === "valid empty authoritative no-todo" || name === "archivedAt non-null") {
+    if (name === "valid empty authoritative no-todo") {
       assert.deepEqual(wire.workbenchReview, { source: "qa-v1", items: [] }, `${name}: valid QA v1 still marks qa-v1 authority with empty items`);
     } else {
-      assert.equal(wire.workbenchReview, undefined, `${name}: corrupt/invalid/new-null doc emits no summary at all`);
+      assert.equal(wire.workbenchReview, undefined, `${name}: corrupt/invalid/new-null/archived doc emits no summary at all`);
     }
     const row = toRows([lightAgent("h1", "w1", "a1", { metadata })])[0];
-    if (name === "valid empty authoritative no-todo" || name === "archivedAt non-null") {
+    if (name === "valid empty authoritative no-todo") {
       assert.deepEqual(row.workbenchReview, { source: "qa-v1", items: [] }, `${name}: decoded row carries the authoritative empty qa-v1 summary`);
     } else {
       assert.equal(row.workbenchReview, undefined, `${name}: decoded row has no review summary`);
@@ -557,13 +658,12 @@ test("R147 legacy fallback: absent new key reads R140 strict choices + R122 qa-a
 // R147.3 light wire summary + strict decode + decorate promotion
 // ---------------------------------------------------------------------------
 test("R147 light wire: encodeSessionGroup emits only {source, items:[{unreadAssistant,awaitingExpiresAt}]} — no topicId/title/body/card payload — and qa-v1 empty is explicit authority", () => {
-  const secretTopic = [{ topicId: "qa-1", title: "绝密标题", body: "SECRET_BODY_TEXT", card: { title: "SECRET_CARD" } }];
+  const secretTopic = [{ topicId: "qa-1", title: "绝密标题", body: "SECRET_BODY_TEXT", card: { title: "SECRET_CARD" }, unreadAssistant: true, awaiting: { cardIds: ["c-1"], expiresAt: NOW + 2000 } }];
   const doc = qaDoc({
     topics: secretTopic,
     review: qaReview({
       items: [
         qaItem("qa-1", { unreadAssistant: true, awaitingExpiresAt: NOW + 2000 }),
-        qaItem("qa-2", { unreadAssistant: false, awaitingExpiresAt: null }),
       ],
     }),
   });
@@ -574,7 +674,6 @@ test("R147 light wire: encodeSessionGroup emits only {source, items:[{unreadAssi
     source: "qa-v1",
     items: [
       { unreadAssistant: true, awaitingExpiresAt: NOW + 2000 },
-      { unreadAssistant: false, awaitingExpiresAt: null },
     ],
   });
   assert.equal(wire.pendingChoices, undefined, "new key present suppresses legacy choices on the wire");
@@ -585,7 +684,7 @@ test("R147 light wire: encodeSessionGroup emits only {source, items:[{unreadAssi
   for (const item of wire.workbenchReview.items) assert.deepEqual(Object.keys(item).sort(), ["awaitingExpiresAt", "unreadAssistant"]);
   assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata }), NOW), true);
 
-  const emptyDoc = qaDoc({ review: qaReview({ items: [] }), topics: secretTopic });
+  const emptyDoc = qaDoc({ review: qaReview({ items: [] }), topics: [] });
   const emptyWire = JSON.parse(sessionModel.encodeSessionGroup(lightAgent("h1", "w1", "a1", { metadata: withQa(emptyDoc, { [CHOICES_KEY]: legacyChoicesDoc() }) })).title);
   assert.deepEqual(emptyWire.workbenchReview, { source: "qa-v1", items: [] }, "valid empty QA v1 is explicit authoritative empty");
   assert.equal(emptyWire.pendingChoices, undefined);
@@ -628,6 +727,7 @@ test("R147 decode: workbenchReview summaries are strictly validated at the bound
     ["item null", { source: "qa-v1", items: [null] }],
     ["item missing unread", { source: "qa-v1", items: [{ awaitingExpiresAt: null }] }],
     ["item unread non-boolean", { source: "qa-v1", items: [{ unreadAssistant: 1, awaitingExpiresAt: null }] }],
+    ["item neither pending nor unread", { source: "qa-v1", items: [{ unreadAssistant: false, awaitingExpiresAt: null }] }],
     ["item awaiting string", { source: "legacy", items: [{ unreadAssistant: false, awaitingExpiresAt: "1" }] }],
     ["item awaiting negative", { source: "legacy", items: [{ unreadAssistant: false, awaitingExpiresAt: -1 }] }],
     ["item awaiting float", { source: "legacy", items: [{ unreadAssistant: false, awaitingExpiresAt: 1.5 }] }],
@@ -642,9 +742,9 @@ test("R147 decode: workbenchReview summaries are strictly validated at the bound
     assert.equal(row.workbenchReviewStatus, "invalid", `${name}: explicit invalid sentinel retained`);
   }
   // R147 r2: legacy 41+ unread summaries stay valid and identical to the complete path; QA v1 stays capped at 40.
-  const legacy41 = { source: "legacy", items: Array.from({ length: 41 }, (_, i) => ({ unreadAssistant: i === 0, awaitingExpiresAt: null })) };
+  const legacy41 = { source: "legacy", items: Array.from({ length: 41 }, () => ({ unreadAssistant: true, awaitingExpiresAt: null })) };
   assert.ok(qa.parseWorkbenchReviewSummary(legacy41), "legacy 41-item summary accepted");
-  assert.deepEqual({ ...qa.workbenchReviewStatusFromSummary(legacy41, NOW) }, { actionable: true, pendingCount: 0, unreadCount: 1, actionableCount: 1, earliestExpiresAt: null });
+  assert.deepEqual({ ...qa.workbenchReviewStatusFromSummary(legacy41, NOW) }, { actionable: true, pendingCount: 0, unreadCount: 41, actionableCount: 41, earliestExpiresAt: null });
   assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([sessionModel.decodeSessionSnapshot(JSON.stringify({ ...base, workbenchReview: legacy41 }))], null, null, NOW)[0]), "needs_input");
   const parses = qa.parseWorkbenchReviewSummary({ source: "qa-v1", items: [{ unreadAssistant: false, awaitingExpiresAt: 7 }] });
   assert.deepEqual(parses, { source: "qa-v1", items: [{ unreadAssistant: false, awaitingExpiresAt: 7 }] });

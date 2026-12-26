@@ -28,6 +28,17 @@
  *     never run). Legacy summaries allow >40 unread items so 41+ legacy answers
  *     stay consistent between complete and light paths; QA v1 remains <=40.
  *
+ * R145 canonical parity (session-workbench 166c0a3d, shared/qa-contract.ts):
+ * `projectQaReview` mirrors the real oracle's envelope+review Zod rules
+ * (including count arithmetic and actionable-only items) but then derives the
+ * live pending/unread/earliest result from `doc.topics` at any `now` — stored
+ * `review.items` never drives the result. Topic-level private full-schema
+ * violations (title >48 code points, >30 active, revision beyond maxTopicSeq,
+ * duplicate cardBinding ids, …) are tolerated exactly as the consumer oracle
+ * does; archived docs and malformed envelopes return null. Security hardening
+ * stays stricter on hostile inputs: getters/Proxy/Symbol/hidden keys fail
+ * closed without executing or normalizing through user toJSON/stringify hooks.
+ *
  * ZERO static imports of Node builtins; Proxy detection uses the optional
  * guarded `process.getBuiltinModule("node:util")?.types?.isProxy` check.
  */
@@ -80,6 +91,21 @@ export interface WorkbenchReviewStatus {
   readonly earliestExpiresAt: number | null;
 }
 
+/**
+ * R145 canonical oracle shape (`shared/qa-contract.ts#projectQaReview`).
+ * Adds the generation pointer while retaining the exact same live semantics:
+ * pending/unread/earliest are derived from `doc.topics` at `now`, not copied
+ * from the stored review snapshot.
+ */
+export interface ProjectedQaReview {
+  readonly actionable: boolean;
+  readonly pendingCount: number;
+  readonly unreadCount: number;
+  readonly actionableCount: number;
+  readonly earliestExpiresAt: number | null;
+  readonly alertRevision: number;
+}
+
 export const EMPTY_WORKBENCH_REVIEW_STATUS: WorkbenchReviewStatus = Object.freeze({
   actionable: false,
   pendingCount: 0,
@@ -109,6 +135,12 @@ interface QaV1DocSnapshot {
   readonly archivedAt: number | null;
   readonly updatedAt: number;
   readonly review: QaReviewSnapshot;
+  /** Descriptor-validated projection of every topic's live awaiting/unread fields. */
+  readonly topics: readonly QaProjectionTopic[];
+}
+interface QaProjectionTopic {
+  readonly unreadAssistant: boolean;
+  readonly awaitingExpiresAt: number | null;
 }
 interface LegacyQaAnswersSnapshot {
   readonly agentId: string;
@@ -400,6 +432,8 @@ function parseQaReviewItem(raw: unknown): QaReviewItemSnapshot | null {
   if (typeof unreadAssistant !== "boolean") return null;
   const awaitingExpiresAt = fields.get("awaitingExpiresAt");
   if (awaitingExpiresAt !== null && !isSafeNonNegInt(awaitingExpiresAt)) return null;
+  // R145 qaReviewItemSchema.superRefine: non-actionable items are not allowed in review.items.
+  if (unreadAssistant === false && awaitingExpiresAt === null) return null;
   return Object.freeze({ topicId, unreadAssistant, awaitingExpiresAt: awaitingExpiresAt as number | null });
 }
 
@@ -412,6 +446,8 @@ function parseQaReview(raw: unknown): QaReviewSnapshot | null {
   const unreadCount = fields.get("unreadCount");
   const actionableCount = fields.get("actionableCount");
   if (!isSafeNonNegInt(alertRevision) || !isSafeNonNegInt(pendingCount) || !isSafeNonNegInt(unreadCount) || !isSafeNonNegInt(actionableCount)) return null;
+  // R145 qaReviewSchema: counts/items are each bounded by maxReviewItems (40).
+  if (pendingCount > MAX_WORKBENCH_REVIEW_ITEMS || unreadCount > MAX_WORKBENCH_REVIEW_ITEMS || actionableCount > MAX_WORKBENCH_REVIEW_ITEMS) return null;
   const earliestExpiresAt = fields.get("earliestExpiresAt");
   if (earliestExpiresAt !== null && !isSafeNonNegInt(earliestExpiresAt)) return null;
   const seen = new Set<string>();
@@ -423,6 +459,10 @@ function parseQaReview(raw: unknown): QaReviewSnapshot | null {
     return item;
   });
   if (items === null) return null;
+  // R145 qaReviewSchema.superRefine: exact count arithmetic + earliest null iff no pending.
+  if (actionableCount !== pendingCount + unreadCount) return null;
+  if (actionableCount !== items.length) return null;
+  if (pendingCount === 0 && earliestExpiresAt !== null) return null;
   return Object.freeze({ alertRevision, pendingCount, unreadCount, actionableCount, earliestExpiresAt: earliestExpiresAt as number | null, items });
 }
 
@@ -497,7 +537,8 @@ function parseQaV1Doc(raw: unknown): QaV1DocSnapshot | null {
   if (fields === null) return null;
   if (!hasOnlyWhitelistedFields(fields, ["version", "agentId", "revision", "nextSeq", "archivedAt", "updatedAt", "review", "topics"])) return null;
   if (fields.get("version") !== 1) return null;
-  const agentId = boundedCodePoints(fields.get("agentId"), 1, 256);
+  // R145 qaAgentIdSchema: 1..256, already trimmed, ASCII identifier subset only.
+  const agentId = parseQaAgentId(fields.get("agentId"));
   if (agentId === null) return null;
   const revision = fields.get("revision");
   if (!isSafeNonNegInt(revision)) return null;
@@ -509,8 +550,120 @@ function parseQaV1Doc(raw: unknown): QaV1DocSnapshot | null {
   if (!isSafeNonNegInt(updatedAt)) return null;
   const review = parseQaReview(fields.get("review"));
   if (review === null) return null;
-  if (!validateTopicsJson(fields.get("topics"))) return null;
-  return Object.freeze({ version: 1, agentId, revision, nextSeq, archivedAt: archivedAt as number | null, updatedAt, review });
+  // R145 projectQaReview validates the envelope + review strictly, then derives
+  // the live result from topics. Topic-level full-schema violations (title >48
+  // code points, >30 active, revision above maxTopicSeq, duplicate cardId
+  // bindings, …) are therefore tolerated by the consumer oracle as long as the
+  // topic projection fields are well-formed JSON descriptors.
+  const topics = parseQaTopicsProjection(fields.get("topics"));
+  if (topics === null) return null;
+  return Object.freeze({ version: 1, agentId, revision, nextSeq, archivedAt: archivedAt as number | null, updatedAt, review, topics });
+}
+
+function parseQaAgentId(value: unknown): string | null {
+  if (typeof value !== "string" || value.length < 1 || value.length > 256) return null;
+  if (value !== value.trim() || !QA_AGENT_ID_RE.test(value)) return null;
+  return value;
+}
+
+function parseProjectionTopic(raw: unknown): QaProjectionTopic | null {
+  if (!isStrictPlainObject(raw)) return null;
+  const unreadDescriptor = Object.getOwnPropertyDescriptor(raw, "unreadAssistant");
+  const awaitingDescriptor = Object.getOwnPropertyDescriptor(raw, "awaiting");
+  if (!unreadDescriptor || !awaitingDescriptor) return null;
+  if (!("value" in unreadDescriptor) || !("value" in awaitingDescriptor)) return null;
+  if (unreadDescriptor.get !== undefined || unreadDescriptor.set !== undefined) return null;
+  if (awaitingDescriptor.get !== undefined || awaitingDescriptor.set !== undefined) return null;
+  if (typeof unreadDescriptor.value !== "boolean") return null;
+  let awaitingExpiresAt: number | null = null;
+  const awaiting = awaitingDescriptor.value;
+  if (awaiting !== null) {
+    if (!isStrictPlainObject(awaiting)) return null;
+    const expiresDescriptor = Object.getOwnPropertyDescriptor(awaiting, "expiresAt");
+    if (!expiresDescriptor || !("value" in expiresDescriptor)) return null;
+    if (expiresDescriptor.get !== undefined || expiresDescriptor.set !== undefined) return null;
+    if (typeof expiresDescriptor.value !== "number" || !Number.isFinite(expiresDescriptor.value)) return null;
+    awaitingExpiresAt = expiresDescriptor.value;
+  }
+  return Object.freeze({ unreadAssistant: unreadDescriptor.value, awaitingExpiresAt });
+}
+
+/**
+ * Descriptor-only deep validation of the entire topics JSON tree (same hardened
+ * rules as before: zero getters/Proxy traps, symbols, hidden/non-enumerable
+ * keys, custom prototypes or non-JSON values fail closed) followed by the same
+ * live projection fields R145 `effectiveReviewOfDoc` reads per topic.
+ */
+function parseQaTopicsProjection(raw: unknown): readonly QaProjectionTopic[] | null {
+  if (!validateTopicsJson(raw)) return null;
+  const topics: QaProjectionTopic[] = [];
+  if (isProxyValue(raw)) return null;
+  if (Array.isArray(raw)) {
+    const lengthDescriptor = Object.getOwnPropertyDescriptor(raw, "length");
+    if (!lengthDescriptor || !("value" in lengthDescriptor) || typeof lengthDescriptor.value !== "number") return null;
+    for (let index = 0; index < lengthDescriptor.value; index += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(raw, String(index));
+      if (!descriptor || !("value" in descriptor)) return null;
+      const topic = parseProjectionTopic(descriptor.value);
+      if (topic === null) return null;
+      topics.push(topic);
+    }
+    return Object.freeze(topics);
+  }
+  if (!isStrictPlainObject(raw)) return null;
+  for (const key of Reflect.ownKeys(raw)) {
+    if (typeof key !== "string") return null;
+    const descriptor = Object.getOwnPropertyDescriptor(raw, key);
+    if (!descriptor || !("value" in descriptor)) return null;
+    const topic = parseProjectionTopic(descriptor.value);
+    if (topic === null) return null;
+    topics.push(topic);
+  }
+  return Object.freeze(topics);
+}
+
+/** R145 oracle core: derive live counts from validated topics at any `now`. */
+function projectQaDocSnapshot(doc: QaV1DocSnapshot, now: number): ProjectedQaReview {
+  let pendingCount = 0;
+  let unreadCount = 0;
+  let earliestExpiresAt: number | null = null;
+  for (const topic of doc.topics) {
+    const pending = topic.awaitingExpiresAt !== null && topic.awaitingExpiresAt > now;
+    if (pending) {
+      pendingCount += 1;
+      if (earliestExpiresAt === null || topic.awaitingExpiresAt < earliestExpiresAt) earliestExpiresAt = topic.awaitingExpiresAt;
+    } else if (topic.unreadAssistant === true) {
+      unreadCount += 1;
+    }
+  }
+  const actionableCount = pendingCount + unreadCount;
+  return Object.freeze({
+    actionable: actionableCount > 0,
+    pendingCount,
+    unreadCount,
+    actionableCount,
+    earliestExpiresAt,
+    alertRevision: doc.review.alertRevision,
+  });
+}
+
+/**
+ * R145 canonical cross-repo oracle (`shared/qa-contract.ts#projectQaReview`,
+ * session-workbench `166c0a3d0ac4beae3f9dc37399666921cb4eb440`): same params,
+ * same null/fail-closed conditions, same six-field output, with descriptor-only
+ * reads so hostile accessors/Proxy/Symbol/hidden keys never execute or pass.
+ */
+export function projectQaReview(raw: unknown, expectedAgentId: string, now: number): ProjectedQaReview | null {
+  try {
+    if (raw === undefined || raw === null) return null;
+    if (typeof expectedAgentId !== "string" || expectedAgentId.length === 0) return null;
+    if (!isFiniteNow(now)) return null;
+    const doc = parseQaV1Doc(raw);
+    if (doc === null || doc.agentId !== expectedAgentId || doc.archivedAt !== null) return null;
+    return projectQaDocSnapshot(doc, now);
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -643,6 +796,8 @@ function parseSummaryItem(raw: unknown): WorkbenchReviewItem | null {
   if (typeof unread !== "boolean") return null;
   const awaiting = fields.get("awaitingExpiresAt");
   if (awaiting !== null && !isSafeNonNegInt(awaiting)) return null;
+  // R145 qaReviewItemSchema: a non-actionable item (neither pending nor unread) is never valid.
+  if (unread === false && awaiting === null) return null;
   return Object.freeze({ unreadAssistant: unread, awaitingExpiresAt: awaiting as number | null });
 }
 
@@ -693,7 +848,11 @@ export function workbenchReviewStatus(complete: unknown, now: number): Workbench
     if (root.metadataFields.has(SESSION_WORKBENCH_QA_METADATA_KEY)) {
       const doc = parseQaV1Doc(root.metadataFields.get(SESSION_WORKBENCH_QA_METADATA_KEY));
       if (doc === null || doc.agentId !== root.id || doc.archivedAt !== null) return EMPTY_WORKBENCH_REVIEW_STATUS;
-      return evaluateWorkbenchReviewItems(doc.review.items, now);
+      // R145 oracle parity: derive live state from topics at `now` (stored review is envelope-validated only).
+      const projected = projectQaDocSnapshot(doc, now);
+      return projected.actionable
+        ? Object.freeze({ actionable: true, pendingCount: projected.pendingCount, unreadCount: projected.unreadCount, actionableCount: projected.actionableCount, earliestExpiresAt: projected.earliestExpiresAt })
+        : EMPTY_WORKBENCH_REVIEW_STATUS;
     }
     const hasLegacyChoices = root.metadataFields.has(LEGACY_CHOICES_METADATA_KEY);
     const hasLegacyAnswers = root.metadataFields.has(SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY);
@@ -799,11 +958,19 @@ export function summarizeWorkbenchReview(source: unknown): WorkbenchReviewSummar
     if (root.metadataFields.has(SESSION_WORKBENCH_QA_METADATA_KEY)) {
       const doc = parseQaV1Doc(root.metadataFields.get(SESSION_WORKBENCH_QA_METADATA_KEY));
       if (doc === null || doc.agentId !== root.id) return null;
-      if (doc.archivedAt !== null) return freezeSummary("qa-v1", []);
-      return freezeSummary("qa-v1", doc.review.items.map((item) => ({
-        unreadAssistant: item.unreadAssistant,
-        awaitingExpiresAt: item.awaitingExpiresAt,
-      })));
+      // R145 archived semantics: projectQaReview returns null (fail-closed), not an authoritative empty review.
+      if (doc.archivedAt !== null) return null;
+      // R145 oracle parity: project live items from topics (writer-consistent with review, but consumer oracle ignores stored items).
+      const items: WorkbenchReviewItem[] = [];
+      for (const topic of doc.topics) {
+        if (topic.awaitingExpiresAt !== null) {
+          items.push({ unreadAssistant: topic.unreadAssistant, awaitingExpiresAt: topic.awaitingExpiresAt });
+        } else if (topic.unreadAssistant === true) {
+          items.push({ unreadAssistant: true, awaitingExpiresAt: null });
+        }
+      }
+      if (items.length > MAX_WORKBENCH_REVIEW_ITEMS) return null;
+      return freezeSummary("qa-v1", items);
     }
     const items: WorkbenchReviewItem[] = [];
     try {
