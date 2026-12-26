@@ -2,7 +2,9 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased（242-RWS-r140，基于 `v0.12.9`；仅功能分支 `feat/r140-242-audit-fixes`，未发版）
+## Unreleased
+
+> 242-RWS-r140 系列未发版变更，基于 `v0.12.9`；仅功能分支 `feat/r140-242-audit-fixes`，版本号保持 `0.12.9`。
 
 ### 242-A2 全量深审 R1~R7 一次性根治（2026-12-26，版本号保持 `0.12.9`）
 
@@ -21,8 +23,17 @@
 - **Unicode code point 计长**：`codePointLength` 对齐 `zod@4.6.7`（代理对计 1、孤立代理计 1、trim 后按码点）；全部 17 个受限字符串字段在 `.max(n)` 边界与真实 Zod 一致，`😀`.repeat(61) 标题不再误拒自身或拖累同档正常 pending 卡。
 - **`cards` record 精确镜像**：Zod `isPlainObject` 拒 Date/Map/Set/RegExp/class/TypedArray/Array；`Reflect.ownKeys + propertyIsEnumerable`；可枚举 symbol 整档拒收；非枚举/继承键忽略；自有可枚举 `__proto__` 在读值前跳过且不连累合法兄弟卡。
 - **7 个 strict object**：doc/card/group/item/action/submission/resolved 按 `choices.ts` 字段声明顺序逐字段单次读取、即时校验并产出冻结快照；允许继承已知字段；读完全部已知字段与嵌套值后用 `for...in` 拒继承未知键、`Object.prototype` 污染、getter 动态注入未知键；`resolved` 严格拒数组。有状态 `expiresAt`/`submission`/`resolved`/`cards` getter 不再造成幻影橙或丢橙。
-- **`snapshotArray`**：`selectedIds/groups/items/actions` 固定单次读取 `.length`（非负安全整数且不超上限）并逐索引各读一次拷贝为 `Object.freeze` 纯数组；客户端零静态 `node:*` import，Node 下经安全可选 `process.getBuiltinModule('node:util').types.isProxy` 对 Proxy 数组入口 fail-closed，浏览器/RN 走单读冻结快照。
+- **`snapshotArray`（r2 历史方案，已由 r3 活数组循环取代，见下）**：`selectedIds/groups/items/actions` 固定单次读取 `.length`（非负安全整数且不超上限）并逐索引各读一次拷贝为 `Object.freeze` 纯数组；客户端零静态 `node:*` import，Node 下经安全可选 `process.getBuiltinModule('node:util').types.isProxy` 对 Proxy 数组入口 fail-closed，浏览器/RN 走单读冻结快照。
 - **真实跨仓 oracle 测试**：删除 r1 手抄 zod schema，新增 `tests/r140-r1-r2-oracle.test.mjs` 检测 `SESSION_WORKBENCH_ROOT` 只读 `session-workbench v0.7.4` + 本仓 `zod 4.6.7` 直接差分，外部检出缺失时全部确定性反例仍断言显式期望；本机 700 例 seeded 合法/变异文档零分歧。文档中私有本机 Node 绝对路径清理为通用 `Node >=22.15.0`/`PATH` 前置说明。r2 红基线 7/7 红 → 修复后 7/7 绿，全套门禁与证据见仓外报告 `report-242-RWS-r140-r2.md`。
+
+### 242-RWS-r140 r3 集中根治三项阻断（2026-12-26，父提交 `0c82be6e` 追加；版本保持 `0.12.9`）
+
+- **严格 Unreleased 标题**：`CHANGELOG.md` 第 5 行改为严格独立的 `## Unreleased`（无全角括号后缀、无尾随空格），分支/基线上下文移至其下引用行，r1/r2 变更内容完整保留；`scripts/release.mjs:338` 的 `/^(#{2,3})[ \t]+Unreleased[ \t]*$/mi` 实测命中。
+- **全部 JS Proxy 入口 fail-closed**：`client/session-workbench-choices.ts` 的 `isProxyValue`（Node 经安全可选 `process.getBuiltinModule?.("node:util")?.types?.isProxy`，零静态 `node:*` import）覆盖任意对象与数组 Proxy：完整快照、metadata、doc、cards 容器、卡、group、item、action、submission、resolved、groups/items/actions/selectedIds 数组及嵌套元素一律整档拒收；`util.types.isProxy` 内部槽检测不触发 get/has/ownKeys/描述符/原型 trap，实测矩阵所有 trap 计数为 0。
+- **普通对象 presence 语义镜像 `$ZodObjectJIT`**：7 个 strict object 按 `choices.ts` 字段声明顺序先 `obj[key]` 单读，再对 nonoptional/optional 字段执行 `key in obj`。nonoptional 字段缺失（含返回合法值后自删的 getter，或读取后被删除）立即整档拒收；`.optional()` 字段缺失时按缺省处理并丢弃伪造返回值（即使 getter 返回非法对象也不误报）；`.default(...)` 字段 `mode`/`allowNote` 与 Zod 默认分支一致仅读一次，`undefined` 取默认值、非 `undefined` 仍校验并使用；读取完所有已知字段/嵌套值后仍以 `for...in` 检查未知键。浏览器/RN 无 `node:util` 时同样按此 get→`in` 顺序执行。
+- **普通非 Proxy 数组改回活数组循环，删除 r2 `snapshotArray` 预拷贝**：新增 `validateArrayElements(value,maxItems,minItems,parseElement)` 对齐真实 `$ZodArray` 时序——入口先 `isProxyValue` 拒 Proxy，再读当前 `.length` 校验上限（超限立即拒收、零元素读取）；循环每次实时读取当前 `.length`（超过该数组 `maxItems` 立即硬停拒收，防无界自增 getter 死循环），实时读取 `value[i]` 并立即递归完整校验该元素；`minItems` 在循环后检查。push 非法尾项、替换未访问兄弟、pop/shrink 丢弃未访问非法尾项、grow 产生尾洞、`selectedIds` push 空串等与真实 `session-workbench v0.7.4` + `zod@4.6.7` 逐例一致；校验结果仍冻结，后续 pending/摘要/定时器不再读取活输入。
+- **先红后绿与证据**：在未含 r3 改动的 `0c82be6e` clean archive 上新增 `tests/r140-r3-blockers.test.mjs`（5 条）实测 **0/5 pass → 5/5 pass**；确定性矩阵在有/无真实跨仓检出时均运行，真实 `choices.ts` 差分零分歧，既有 r2 7 条 oracle/700 例 seeded 差分与全套门禁保持通过。日志 `logs/r3-red-baseline.log` 与详版 `report-242-RWS-r140-r3.md`（均仓外不入 Git）。
+
 ## v0.12.9（2026-12-25）
 
 ### 派单 240-H / R98 共享脱敏母版同步与契约适配（目标版本 v0.12.9，2026-12-25）
