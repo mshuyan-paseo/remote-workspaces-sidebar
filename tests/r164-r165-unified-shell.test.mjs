@@ -50,6 +50,7 @@ import {
   statusViewGroupIndicator,
   workspaceGroupKeys,
 } from "../client/tree-model.ts";
+import * as treeModel from "../client/tree-model.ts";
 
 const NOW = Date.parse("2026-12-26T12:00:00.000Z");
 const at = (minutesAgo) => new Date(NOW - minutesAgo * 60_000).toISOString();
@@ -68,6 +69,23 @@ const COLORS = Object.freeze({
   statusSuccess: "#22c55e",
   statusWarning: "#d97706",
   statusDanger: "#dc2626",
+});
+
+/**
+ * R165 r3 authoritative fixture: all 9 locales × 6 statusBucket default labels
+ * shipped by official Paseo 0.22.4 (i18n statusBucket dictionary). Kept local to
+ * the test so the red baseline exercises behavior, not a missing named import.
+ */
+const PASEO_0224_LOCALE_DEFAULTS = Object.freeze({
+  en: Object.freeze({ needs_input: "Needs input", failed: "Failed", attention: "Ready to review", running: "Working", waiting: "Waiting", done: "Done" }),
+  "zh-CN": Object.freeze({ needs_input: "需要输入", failed: "失败", attention: "待查看", running: "运行中", waiting: "等待中", done: "已完成" }),
+  ar: Object.freeze({ needs_input: "تحتاج إدخالاً", failed: "فشل", attention: "جاهزة للمراجعة", running: "قيد العمل", waiting: "في الانتظار", done: "تم" }),
+  es: Object.freeze({ needs_input: "Necesita datos", failed: "Con error", attention: "Para revisar", running: "En ejecución", waiting: "En espera", done: "Terminado" }),
+  fr: Object.freeze({ needs_input: "Attend une réponse", failed: "Échec", attention: "À relire", running: "En cours", waiting: "En attente", done: "Terminé" }),
+  ja: Object.freeze({ needs_input: "入力待ち", failed: "失敗", attention: "レビュー待ち", running: "実行中", waiting: "待機中", done: "完了" }),
+  ko: Object.freeze({ needs_input: "입력 필요", failed: "실패", attention: "검토 대기", running: "실행 중", waiting: "대기 중", done: "완료" }),
+  "pt-BR": Object.freeze({ needs_input: "Precisa de resposta", failed: "Com falha", attention: "Para revisar", running: "Em execução", waiting: "Aguardando", done: "Concluído" }),
+  ru: Object.freeze({ needs_input: "Ожидает ввода", failed: "Ошибка", attention: "На проверку", running: "В работе", waiting: "Ожидание", done: "Готово" }),
 });
 
 /* ---------------------------------------------------------------------------------------------
@@ -578,6 +596,56 @@ test("R165 r2 D1: resolveWorkspaceStatusDisplay suppresses every legacy host-nat
   assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "needs_review", indicatorLabel: null }), { badgeLabel: null, metaStatusLabel: null });
   assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "needs_review", indicatorLabel: "   " }), { badgeLabel: null, metaStatusLabel: null });
 });
+
+test("R165 r3 authoritative Paseo 0.22.4 statusBucket table covers all 9 locales x 6 buckets and genuine custom badges survive", () => {
+  assert.deepEqual(
+    treeModel.PASEO_0224_DEFAULT_STATUS_BUCKET_LABELS,
+    PASEO_0224_LOCALE_DEFAULTS,
+    "client/tree-model.ts must expose the single authoritative 9-locale x 6-bucket Paseo 0.22.4 default label table",
+  );
+  const locales = Object.keys(PASEO_0224_LOCALE_DEFAULTS);
+  assert.deepEqual(locales, ["en", "zh-CN", "ar", "es", "fr", "ja", "ko", "pt-BR", "ru"]);
+  let mappingCount = 0;
+  for (const labels of Object.values(PASEO_0224_LOCALE_DEFAULTS)) {
+    assert.deepEqual(Object.keys(labels), ["needs_input", "failed", "attention", "running", "waiting", "done"]);
+    mappingCount += Object.keys(labels).length;
+  }
+  assert.equal(mappingCount, 54, "9 official locales x 6 status buckets");
+
+  // Genuine custom labels share words/prefixes with defaults but are not exact default names.
+  for (const [indicator, custom, expected] of [
+    ["needs_input", "待审批命令", { badgeLabel: "待审批命令", metaStatusLabel: null }],
+    ["needs_confirm", "待审批命令", { badgeLabel: "待审批命令", metaStatusLabel: null }],
+    ["failed", "构建失败待重试", { badgeLabel: "构建失败待重试", metaStatusLabel: null }],
+    ["attention", "有新结果待复核", { badgeLabel: "有新结果待复核", metaStatusLabel: null }],
+    ["needs_review", "有新结果待复核", { badgeLabel: "有新结果待复核", metaStatusLabel: null }],
+    ["running", "Working on release", { badgeLabel: "Working on release", metaStatusLabel: null }],
+    ["done", "已停止", { badgeLabel: null, metaStatusLabel: "已停止" }],
+  ]) {
+    assert.deepEqual(
+      resolveWorkspaceStatusDisplay({ indicator, indicatorLabel: custom }),
+      expected,
+      `true custom label ${JSON.stringify(custom)} must survive on ${indicator}`,
+    );
+  }
+});
+
+for (const [locale, bucketLabels] of Object.entries(PASEO_0224_LOCALE_DEFAULTS)) {
+  test(`R165 r3 official Paseo 0.22.4 locale ${locale}: all 6 default statusBucket labels are suppressed on unified visual states`, () => {
+    for (const [nativeIndicator, defaultLabel] of Object.entries(bucketLabels)) {
+      const visual = indicatorVisual(nativeIndicator, COLORS);
+      assert.equal(visual.label, UNIFIED_SESSION_STATE_LABELS[visual.indicator], `${locale}/${nativeIndicator}: visual falls back to the unified label`);
+      // Exact official default, NBSP-padded default, and case-folded/whitespace-wrapped default.
+      for (const hostLabel of [defaultLabel, `\u00a0\u00a0${defaultLabel}\u00a0`, `\u00a0 ${defaultLabel.toUpperCase()} \t`]) {
+        assert.deepEqual(
+          resolveWorkspaceStatusDisplay({ indicator: nativeIndicator, indicatorLabel: hostLabel }),
+          { badgeLabel: null, metaStatusLabel: null },
+          `${locale}/${nativeIndicator}: official default ${JSON.stringify(hostLabel)} is host text, never a custom badge`,
+        );
+      }
+    }
+  });
+}
 
 test("R165 workspace aggregation: effective indicator is aggregate of displayed sessions; children never tint", () => {
   const rows = {

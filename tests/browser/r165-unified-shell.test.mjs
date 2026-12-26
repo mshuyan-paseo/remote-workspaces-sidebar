@@ -70,14 +70,15 @@ function sixStateFixture() {
   const nowIso = new Date().toISOString();
   const host = { serverId: 'h1', label: '家-pc', status: 'online' };
   const project = { ref: { kind: 'project', key: '["h1","p-six"]', hostId: 'h1', id: 'p-six' }, hostId: 'h1', displayName: '六档验证项目', rootPath: '/work/six', kind: 'git', iconRevision: null };
-  // R165 r2 D1/S3: hosts still send their old native default indicatorLabel.
-  // Those defaults must be suppressed so only unified six-state wording renders.
+  // R165 r3 D1/S3: feed the real official Paseo 0.22.4 statusBucket defaults
+  // (zh-CN 需要输入 / en Working / en Ready to review, plus the other buckets).
+  // Official locale text is host default wording, never a custom badge.
   const definitions = [
-    ['confirm', '待确认工作区', 'needs_input', '待查看', { title: '等待权限审批', status: 'running', pendingPermissions: [{ id: 'perm-1' }] }],
+    ['confirm', '待确认工作区', 'needs_input', '需要输入', { title: '等待权限审批', status: 'running', pendingPermissions: [{ id: 'perm-1' }] }],
     ['error', '出错工作区', 'failed', '失败', { title: '未读报错会话', status: 'error', requiresAttention: true, attentionReason: 'error' }],
-    ['running', '运行中工作区', 'running', '运行中', { title: '正在执行会话', status: 'running' }],
+    ['running', '运行中工作区', 'running', 'Working', { title: '正在执行会话', status: 'running' }],
     ['waiting', '等待中工作区', 'waiting', '等待中', { title: '等待后台回调', status: 'idle', waitingOn: 2, backgroundWork: { count: 2, runningCount: 2, heartbeatCount: 0 } }],
-    ['review', '待查看工作区', 'attention', '有新结果', { title: '主会话完成未读', status: 'idle', requiresAttention: true, attentionReason: 'finished' }],
+    ['review', '待查看工作区', 'attention', 'Ready to review', { title: '主会话完成未读', status: 'idle', requiresAttention: true, attentionReason: 'finished' }],
     ['done', '已完成工作区', 'done', '已完成', { title: '已读完成会话', status: 'idle' }],
   ];
   const workspaces = [];
@@ -99,6 +100,22 @@ function sixStateFixture() {
       ...agentExtra,
     });
   }
+  // A genuinely custom label with the same native bucket still survives as a badge.
+  const customWorkspace = {
+    ref: { kind: 'workspace', key: '["h1","w-custom"]', hostId: 'h1', id: 'w-custom' }, hostId: 'h1', project: project.ref,
+    pinnedAt: nowIso, labels: [], background: false, branch: null, createdAt: nowIso, lastPromptAt: nowIso, parentAgent: null, parentWorkspace: null,
+    indicator: 'needs_input', indicatorLabel: '待审批命令', id: 'w-custom', projectId: project.ref.id, projectDisplayName: project.displayName,
+    projectRootPath: project.rootPath, directory: project.rootPath, projectKind: 'git', kind: 'worktree', name: 'w-custom', title: '自定义工作区',
+    status: 'running', statusEnteredAt: nowIso, archivingAt: null, diffStat: null, metadata: {},
+  };
+  workspaces.push(customWorkspace);
+  agents.push({
+    ref: { kind: 'agent', key: '["h1","a-custom"]', hostId: 'h1', id: 'a-custom' }, hostId: 'h1', workspace: customWorkspace.ref, parentAgent: null,
+    id: 'a-custom', workspaceId: customWorkspace.id, provider: 'dsh', status: 'running', backgroundWork: { count: 0 }, background: false,
+    createdAt: nowIso, updatedAt: nowIso, lastActivityAt: nowIso, title: '等待审批的自定义会话', cwd: customWorkspace.projectRootPath, model: null,
+    currentModeId: null, thinkingOptionId: null, requiresAttention: false, attentionReason: null, parentAgentId: null, labels: {}, metadata: {},
+    pendingPermissions: [{ id: 'perm-custom' }],
+  });
   return { hosts: [host], projects: [project], workspaces, agents };
 }
 
@@ -239,13 +256,13 @@ test('R165 Edge 390x844: six unified status groups render in c-27 order with new
     assert.equal(groupByLabel('已完成').badgeColor, LIGHT_COLORS.muted, 'grey done zero-active count uses foregroundMuted');
     assert.equal(groupByLabel('已完成').badgeText, '1');
 
-    // S3: non-empty legacy host indicatorLabel values never override unified row wording.
+    // S3: official Paseo 0.22.4 default indicatorLabel values never override unified row wording.
     const expectedRowWording = [
-      ['待确认工作区', '待确认', '待查看'],
+      ['待确认工作区', '待确认', '需要输入'],
       ['出错工作区', '出错', '失败'],
-      ['运行中工作区', '运行中', '运行中'],
+      ['运行中工作区', '运行中', 'Working'],
       ['等待中工作区', '等待中', '等待中'],
-      ['待查看工作区', '待查看', '有新结果'],
+      ['待查看工作区', '待查看', 'Ready to review'],
       ['已完成工作区', '已完成', '已完成'],
     ];
     for (const [title, unifiedLabel, legacyHostDefault] of expectedRowWording) {
@@ -255,6 +272,14 @@ test('R165 Edge 390x844: six unified status groups render in c-27 order with new
       if (legacyHostDefault !== unifiedLabel) {
         assert.equal(row.text.includes(legacyHostDefault), false, `${title}: visible row text must not render legacy default ${legacyHostDefault}, got ${row.text}`);
       }
+    }
+    // A real custom label is not in any default vocabulary and stays verbatim in aria + badge text.
+    const customRow = report.workspaceRows.find((candidate) => candidate.aria.startsWith('打开工作区 自定义工作区，'));
+    assert.ok(customRow, 'custom-label workspace row exists');
+    assert.ok(customRow.aria.startsWith('打开工作区 自定义工作区，待审批命令，1 个活跃，共 1 个会话'), `genuine custom label stays in accessibilityLabel, got ${customRow.aria}`);
+    assert.ok(customRow.text.includes('待审批命令'), `genuine custom label stays visible as badge text, got ${customRow.text}`);
+    for (const forbidden of ['需要输入', 'Working', 'Ready to review']) {
+      assert.equal(report.bodyText.includes(forbidden), false, `official Paseo default ${forbidden} never leaks into visible DOM text`);
     }
     assert.equal(report.bodyText.includes('有新结果'), false, 'legacy attention wording is gone');
     assert.equal(/空闲|失败/.test(report.bodyText), false, 'legacy idle/failed wording is gone');
