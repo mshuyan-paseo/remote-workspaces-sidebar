@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.13.3（2026-12-27）
 
 ### R164 薄插槽瘦身：RWS 不再拥有资源条，改为通用消费顶部插槽（2026-12-26，目标 `v0.13.3`，版本/清单/lock 保持 `0.13.2`，不发版）
 
