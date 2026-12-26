@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.13.0（2026-12-26）
 
 > 242-RWS-r147-r149（同批 `rws-v0.13.0`）未发版变更，基于 `v0.12.10` `e53a6093cb213fe7f936cc9f7af7714083cc6c81`；仅功能分支 `feat/r147-r149-qa-and-mobile-bar`，版本号保持 `0.12.10`。
 
