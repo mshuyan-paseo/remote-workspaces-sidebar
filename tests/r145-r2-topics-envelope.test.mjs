@@ -55,7 +55,7 @@ function assertValid(raw, expected, label) {
   const row = sessionModel.decodeSessionSnapshot(JSON.stringify(wire));
   assert.equal(row.workbenchReviewStatus, undefined);
   assert.ok(row.workbenchReview);
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, null, NOW)[0]), "needs_input", `${label}: light promotion`);
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, null, NOW)[0]), "needs_confirm", `${label}: light promotion`);
 }
 
 test("R145R2-01 topics mapping: plain record only ([]/[topic]/null/string/custom proto rejected), keys qa-N, all 13 topic keys required, no unknown private field, topicId===key, Symbol/hidden/accessor zero side effects", () => {

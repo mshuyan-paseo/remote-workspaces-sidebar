@@ -69,14 +69,14 @@ test("ui-structure: loading renders Loading only and the structure is clean", as
   await unmountStructure(renderer);
 });
 
-test("ui-structure: ready with default values (empty state) keeps both rows directly under SettingsSection", async () => {
+test("ui-structure: ready with default values keeps the four surviving rows directly under SettingsSection and no retired resource-bar control", async () => {
   resetHarness();
   // No override: the client double parses the repo's REAL zod schema defaults.
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
   assertCleanStructure(renderer.toJSON());
   const stats = structureStats(renderer.toJSON());
   assert.equal(stats.sections, 1);
-  assert.equal(stats.rows, 5);
+  assert.equal(stats.rows, 4);
   assert.equal(stats.cards, 0);
   const switchRow = renderer.root.findByProps({ label: "显示后台工作区" });
   assert.equal(switchRow.props.value, false);
@@ -88,19 +88,10 @@ test("ui-structure: ready with default values (empty state) keeps both rows dire
   assert.equal(searchSwitchRow.props.value, false, "R153: search bar switch defaults off");
   assert.equal(searchSwitchRow.props.disabled, false);
   assert.equal(searchSwitchRow.props.hint, "默认隐藏侧边栏顶部搜索框以节省空间；开启后恢复显示");
-  const styleRow = renderer.root.findByProps({ label: "顶部资源条样式" });
-  assert.ok(String(styleRow.props.hint).includes("双竖立柱为均衡器 + 百分比；双同心圆环为外环 CPU、内环内存 + 百分比"), "R160 r2 style row explains both options");
-  const barsRadio = renderer.root.findByProps({ testID: "mobile-resource-bar-style-bars" });
-  const ringsRadio = renderer.root.findByProps({ testID: "mobile-resource-bar-style-rings" });
-  assert.equal(barsRadio.props.accessibilityRole, "radio");
-  assert.equal(ringsRadio.props.accessibilityRole, "radio");
-  assert.equal(barsRadio.props.accessibilityLabel, "双竖立柱（均衡器 + 百分比）");
-  assert.equal(ringsRadio.props.accessibilityLabel, "双同心圆环（外环 CPU、内环内存 + 百分比）");
-  assert.equal(barsRadio.props.accessibilityState.checked, true, "persisted default bars is selected");
-  assert.equal(ringsRadio.props.accessibilityState.checked, false);
-  assert.equal(textOfNode(barsRadio), "双竖立柱");
-  assert.equal(textOfNode(ringsRadio), "双同心圆环");
-  assert.equal(textOfNode(renderer.root.findByProps({ testID: "mobile-resource-bar-style-description" })), "均衡器 + 百分比");
+  // R164: the RWS-owned resource-bar style control is retired (the bar itself is CHO's).
+  assert.equal(renderer.root.findAllByProps({ label: "顶部资源条样式" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ testID: "mobile-resource-bar-style-control" }).length, 0);
+  assert.equal(renderer.root.findAll((node) => typeof node.props.testID === "string" && node.props.testID.startsWith("mobile-resource-bar-style")).length, 0);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.value, "auto");
   assert.equal(selectRow.props.disabled, false);
@@ -146,16 +137,15 @@ test("ui-structure: ready with full customized values is clean and reflects the 
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
   assertCleanStructure(renderer.toJSON());
   const stats = structureStats(renderer.toJSON());
-  assert.equal(stats.rows, 5);
+  assert.equal(stats.rows, 4);
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.value, true);
   assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.value, true);
   assert.equal(renderer.root.findByProps({ label: "显示顶部搜索框" }).props.value, false);
   assert.equal(renderer.root.findByProps({ label: "文字大小" }).props.value, "large");
-  const styleRow = renderer.root.findByProps({ label: "顶部资源条样式" });
-  assert.ok(styleRow, "R160 r2 style row rendered");
-  assert.equal(renderer.root.findByProps({ testID: "mobile-resource-bar-style-bars" }).props.accessibilityState.checked, false);
-  assert.equal(renderer.root.findByProps({ testID: "mobile-resource-bar-style-rings" }).props.accessibilityState.checked, true, "persisted rings is reflected");
-  assert.equal(textOfNode(renderer.root.findByProps({ testID: "mobile-resource-bar-style-description" })), "外环 CPU、内环内存 + 百分比");
+  // Historical persisted JSON containing mobileResourceBarStyle:"rings" is stripped safely;
+  // the retired control never renders and all surviving settings still reflect stored values.
+  assert.equal(renderer.root.findAllByProps({ label: "顶部资源条样式" }).length, 0);
+  assert.equal(renderer.root.findAll((node) => typeof node.props.testID === "string" && node.props.testID.startsWith("mobile-resource-bar-style")).length, 0);
   await unmountStructure(renderer);
 });
 
@@ -245,16 +235,8 @@ test("ui-structure: save interaction keeps applyPreferenceChange semantics and t
   assert.equal(saveCalls.length, 3);
   assert.equal(saveCalls[2].values.textSize, "auto");
   assert.equal(saveCalls[2].revision, "7");
-  await act(async () => {
-    renderer.root.findByProps({ testID: "mobile-resource-bar-style-rings" }).props.onPress();
-  });
-  assert.equal(saveCalls.length, 4);
-  assert.deepEqual(
-    saveCalls[3].values,
-    applyPreferenceChange(hostTreePreferencesSchema.parse({}), { type: "mobileResourceBarStyle", value: "rings" }),
-    "R160 r2 segmented radio persists mobileResourceBarStyle=rings through applyPreferenceChange",
-  );
-  assert.equal(saveCalls[3].revision, "7");
+  assert.equal(saveCalls.length, 3, "no retired resource-bar style save can occur");
+  assert.equal("mobileResourceBarStyle" in saveCalls[2].values, false);
   assertCleanStructure(renderer.toJSON());
   await unmountStructure(renderer);
 });
@@ -264,7 +246,7 @@ test("ui-structure: compact smoke — the screen does not read layout and stays 
   readyHarness();
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(true)));
   assertCleanStructure(renderer.toJSON());
-  assert.equal(structureStats(renderer.toJSON()).rows, 5);
+  assert.equal(structureStats(renderer.toJSON()).rows, 4);
   await unmountStructure(renderer);
 });
 

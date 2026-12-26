@@ -24,7 +24,18 @@ import {
   useWorkspaces,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  type ReactNode,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
 import { asRenameSessionInvoke, executeSessionRename, getRenameRpcPoolEntries } from "./rename-rpc-pool.ts";
 import { sessionRenameDraftState } from "../shared/session-rename.ts";
@@ -118,16 +129,88 @@ import {
   resolveWorkspaceStatusDisplay,
   sessionCountColor,
   summarizeActiveAgents,
+  toUnifiedWorkspaceIndicator,
   workspaceDisplayTitle,
   workspaceGroupKeys,
   workspaceProjectRef,
 } from "./tree-model.ts";
 import { idleTogglePresentation } from "./idle-toggle-presentation.ts";
-import { MobileHostResourceBar } from "./host-resource-bar.tsx";
+import {
+  getSidebarTopSlotRegistry,
+  type SidebarTopSlotContribution,
+  type SidebarTopSlotProps,
+} from "../shared/sidebar-top-slot.ts";
 
 /** Minimal focus contract shared by RN-web Pressable refs and the browser host double. */
 interface FocusableHandle {
   focus?: () => void;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * R164 — thin sidebar top slot consumer (zero RWS-owned resource bar).
+ *
+ * Any plugin publishes through the global Symbol.for("paseo.plugin.sidebarTopSlot.v1")
+ * registry (CHO v0.12.0 mobile resource bar is just one contribution). RWS only subscribes
+ * with useSyncExternalStore and renders the current frozen snapshot in registry order.
+ * No contributions -> literally null (no wrapper, no reserved height/blank row).
+ * Every contribution is wrapped in its own error boundary: a plugin that throws during
+ * render is replaced by null without taking down its siblings or the sidebar.
+ * ------------------------------------------------------------------------------------------- */
+
+const subscribeTopSlot = (listener: () => void): (() => void) => getSidebarTopSlotRegistry().subscribe(listener);
+const getTopSlotSnapshot = (): readonly SidebarTopSlotContribution[] => getSidebarTopSlotRegistry().getSnapshot();
+
+interface TopSlotBoundaryProps {
+  readonly contribution: SidebarTopSlotContribution;
+  readonly hosts: SidebarTopSlotProps["hosts"];
+  readonly theme: SidebarTopSlotProps["theme"];
+  readonly layout: SidebarTopSlotProps["layout"];
+}
+
+class SidebarTopSlotErrorBoundary extends Component<TopSlotBoundaryProps, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  componentDidUpdate(previous: TopSlotBoundaryProps): void {
+    // A same-id contribution may be replaced by a fresh registry item; give it a clean try.
+    if (previous.contribution !== this.props.contribution && this.state.failed) {
+      this.setState({ failed: false });
+    }
+  }
+
+  render(): ReactNode {
+    if (this.state.failed) return null;
+    const Contribution = this.props.contribution.Component as unknown as (props: SidebarTopSlotProps) => ReactNode;
+    return (
+      <Contribution
+        hosts={this.props.hosts}
+        theme={this.props.theme}
+        layout={this.props.layout}
+      />
+    );
+  }
+}
+
+/** Thin top-of-sidebar outlet. Exported for the R164 structure/browser tests. */
+export function SidebarTopSlotOutlet({ hosts, theme, layout }: SidebarTopSlotProps) {
+  const contributions = useSyncExternalStore(subscribeTopSlot, getTopSlotSnapshot, getTopSlotSnapshot);
+  if (contributions.length === 0) return null;
+  return (
+    <>
+      {contributions.map((contribution) => (
+        <SidebarTopSlotErrorBoundary
+          key={contribution.id}
+          contribution={contribution}
+          hosts={hosts}
+          theme={theme}
+          layout={layout}
+        />
+      ))}
+    </>
+  );
 }
 
 type MenuAction =
@@ -344,7 +427,7 @@ interface WorkspaceRowSelection {
 function selectWorkspaceRow(workspace: PluginWorkspaceSnapshot): WorkspaceRowSelection {
   return {
     title: workspaceDisplayTitle(workspace),
-    indicator: workspace.indicator,
+    indicator: toUnifiedWorkspaceIndicator(workspace.indicator),
     indicatorLabel: workspace.indicatorLabel,
     diffStat: workspace.diffStat,
     branch: workspace.branch,
@@ -496,24 +579,25 @@ function SessionStatusIcon({
   theme: PluginSidebarViewProps["theme"];
 }) {
   const fs = useScaleSize();
-  // Four active official buckets reuse the host-native workspace/tab glyphs 1:1.
-  if (kind === "needs_input" || kind === "failed" || kind === "running" || kind === "waiting") {
+  // R165: four active unified states reuse the host-native workspace/tab glyphs 1:1.
+  if (kind === "needs_confirm" || kind === "error" || kind === "running" || kind === "waiting") {
     return <StatusGlyph indicator={kind} theme={theme} size="row" />;
   }
   const boxSize = rowGlyphBoxSize(fs);
-  if (kind === "attention") {
-    // Official attention bucket ("有新结果"/ready to review): quiet unread dot.
+  if (kind === "needs_review") {
+    // R165: 待查看 is green (statusSuccess), only for a finished-unread main session.
+    // Finished children/background tasks are already `done` upstream, never here.
     return (
       <View style={{ width: boxSize, height: boxSize, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
         <View
           testID="session-new-result-dot"
-          style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: theme.colors.accent }}
+          style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: indicatorColor("needs_review", theme.colors) }}
         />
       </View>
     );
   }
-  // Official `done` ("空闲"): calm neutral Circle. Read errors and initializing
-  // sessions also land here because that is exactly what the official rule says.
+  // Unified `done` (已完成): calm neutral Circle for read/idle/closed rows and every
+  // normally finished child/background task.
   return (
     <View style={{ width: boxSize, height: boxSize, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
       <Icon name="Circle" size={Math.max(11, fs(12))} color={theme.colors.foregroundMuted} />
@@ -1165,18 +1249,17 @@ const WorkspaceRow = memo(function WorkspaceRow({
     searching,
     workspaceOwnMatch,
   );
-  // R50: one effective indicator root rule. A workspace whose displayed
-  // top-level sessions lead with official needs_input (pending user choices
-  // included) shows the orange needs_input glyph/tint/text even while folded,
-  // regardless of the host-native indicator. Other leads keep the native look.
+  // R165: one effective indicator root rule. The displayed SessionSummary carries
+  // the shared aggregate of all unified row states; it drives the glyph/tint/text
+  // even while folded. Native indicators are only a normalized fallback.
   const nativeIndicator = workspace.indicator;
   const effectiveIndicator = statusViewIndicator ?? effectiveWorkspaceIndicator(nativeIndicator, sessionSummary);
   const visual = indicatorVisual(effectiveIndicator, theme.colors);
   const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
     indicator: effectiveIndicator,
-    // A host custom label belongs to the host-native indicator; when the
-    // sidebar promotes the row to needs_input its status wording must follow.
-    indicatorLabel: effectiveIndicator === nativeIndicator ? workspace.indicatorLabel : null,
+    // A host custom label belongs to the host-native indicator; when the unified
+    // aggregate differs from the normalized native state its wording follows the aggregate.
+    indicatorLabel: effectiveIndicator === toUnifiedWorkspaceIndicator(nativeIndicator) ? workspace.indicatorLabel : null,
   });
   // r9-ui-fix: any session (including an all-idle workspace) earns an arrow so its
   // expanded idle toggle is reachable; only a zero-session workspace has none.
@@ -3481,10 +3564,10 @@ export function HostTreeSidebarView({
     return (
       <TextScaleContext.Provider value={textScale}>
       <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      {/* R149: mobile-only integrated multi-host resource bar at the very top,
-          directly below the official quota bar and above the search box. Wide
-          PC desktop renders nothing here (CHO owns the desktop footer). */}
-      <MobileHostResourceBar hosts={hosts} theme={theme} layout={layout} styleVariant={prefs.mobileResourceBarStyle} />
+      {/* R164: thin generic top slot at the very top, above the search box/toolbar.
+          RWS owns no resource bar; CHO and any other plugin publish contributions through
+          the shared Symbol.for registry. Zero contributions renders null with zero gap. */}
+      <SidebarTopSlotOutlet hosts={hosts} theme={theme} layout={layout} />
       <View
         style={{
           paddingHorizontal: 10,

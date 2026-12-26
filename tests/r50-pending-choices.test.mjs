@@ -273,15 +273,15 @@ test("R50 contract: earliestExpiresAt is the smallest expiry among active pendin
   assert.equal(earliest(completeAgent("none", { metadata: {} }), NOW), null);
 });
 
-test("R50 model: every official bucket is promoted to needs_input while pending and restores its official state after", () => {
+test("R50 model: every underlying unified state is promoted to needs_confirm while QA pending and restores its underlying state after", () => {
   wireDocValidation();
   const cases = [
     ["running", { status: "running" }, "running", "运行中"],
     ["waiting waitingOn>0", { status: "idle", waitingOn: 2 }, "waiting", "等待中"],
-    ["attention finished unread", { status: "idle", requiresAttention: true, attentionReason: "finished" }, "attention", "有新结果"],
-    ["done idle", { status: "idle" }, "done", "空闲"],
-    ["failed error", { status: "error", requiresAttention: true, attentionReason: "error" }, "failed", "出错"],
-    ["already needs_input approval", { status: "running", pendingPermissions: [{ id: "p1" }] }, "needs_input", "待查看"],
+    ["attention finished unread", { status: "idle", requiresAttention: true, attentionReason: "finished" }, "needs_review", "待查看"],
+    ["done idle", { status: "idle" }, "done", "已完成"],
+    ["failed error", { status: "error", requiresAttention: true, attentionReason: "error" }, "error", "出错"],
+    ["already needs_input approval", { status: "running", pendingPermissions: [{ id: "p1" }] }, "needs_confirm", "待确认"],
   ];
   for (const [name, officialPatch, baseBucket, baseLabel] of cases) {
     const complete = completeAgent("agent-x", { ...officialPatch, metadata: metadataWith(doc()) });
@@ -301,13 +301,14 @@ test("R50 model: every official bucket is promoted to needs_input while pending 
     assert.equal(sessionModel.sessionStatusLabel(control), baseLabel, `${name}: control keeps official label`);
 
     const [promoted] = sessionModel.decorateSessionStates([row], states, undefined, NOW);
-    assert.equal(sessionModel.sessionStateBucket(promoted), "needs_input", `${name}: pending choices promotes to official needs_input`);
-  assert.equal(sessionModel.sessionStatusLabel(promoted), "待查看", `${name}: accessible label uses official needs_input wording`);
+    assert.equal(sessionModel.sessionStateBucket(promoted), "needs_confirm", `${name}: pending choices promotes to unified needs_confirm`);
+    assert.equal(sessionModel.sessionStatusLabel(promoted), "待确认", `${name}: accessible label uses the unified needs_confirm wording`);
     assert.equal(sessionModel.sessionIsListed(promoted), true, `${name}: promoted rows are listed (native done included)`);
     const summary = sessionModel.summarizeSessions([promoted]);
     assert.equal(summary.total, 1);
     assert.equal(summary.active, 1, `${name}: promoted session counts as active`);
-    assert.equal(summary.leadKind, "needs_input", `${name}: summary lead is orange needs_input`);
+    assert.equal(summary.leadKind, "needs_confirm", `${name}: summary lead is unified needs_confirm`);
+    assert.equal(summary.state, "needs_confirm");
     assert.equal(summary.running, 0, `${name}: running count follows the effective bucket only`);
     assert.equal(summary.idle, 0, `${name}: a promoted native done row is no longer idle`);
 
@@ -358,11 +359,11 @@ test("R50 model: buildSessionIndex promotes top-level rows, rolls summaries and 
   const index = sessionModel.buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [], fullAgentStates: states, nowMs: NOW });
   const view = index.views.get(refKey("h1", "w-mixed"));
   assert.ok(view, "top-level workspace has a view");
-  assert.deepEqual(view.summaryAll, { total: 5, running: 1, active: 5, leadKind: "needs_input", idle: 0 }, "four promoted rows + control running: all active, only control counts running, no idle left");
+  assert.deepEqual(view.summaryAll, { total: 5, running: 1, active: 5, leadKind: "needs_confirm", state: "needs_confirm", idle: 0 }, "four promoted rows + control running: all active, only control counts running, no idle left");
   assert.deepEqual(view.visibleRows.map((row) => [row.id, sessionModel.sessionStateBucket(row)]), [
-    ["run", "needs_input"], ["wait", "needs_input"], ["attn", "needs_input"], ["done", "needs_input"], ["control", "running"],
+    ["run", "needs_confirm"], ["wait", "needs_confirm"], ["attn", "needs_confirm"], ["done", "needs_confirm"], ["control", "running"],
   ]);
-  assert.deepEqual(view.listedTree.roots.map((node) => node.row.id), ["run", "wait", "attn", "done", "control"], "promoted native done is listed in priority order; needs_input leads");
+  assert.deepEqual(view.listedTree.roots.map((node) => node.row.id), ["run", "wait", "attn", "done", "control"], "promoted native done is listed in priority order; needs_confirm leads");
   assert.equal(view.withIdleTree, view.listedTree, "no idle rows remain so the additive idle tree is the same tree");
   assert.equal(view.unlistedIdle, 0);
   assert.equal(view.summaryMatched, view.summaryAll);
@@ -370,7 +371,7 @@ test("R50 model: buildSessionIndex promotes top-level rows, rolls summaries and 
   // Advancing now without new payloads expires only the pending metadata and restores native buckets.
   const expiredIndex = sessionModel.buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [], fullAgentStates: states, nowMs: NOW + 60_000 }, index.cache);
   const expiredView = expiredIndex.views.get(refKey("h1", "w-mixed"));
-  assert.deepEqual(expiredView.summaryAll, { total: 5, running: 2, active: 3, leadKind: "running", idle: 1 }, "after expiry official running/waiting/attention/done return (running+waiting are active; attention and done are not)");
+  assert.deepEqual(expiredView.summaryAll, { total: 5, running: 2, active: 4, leadKind: "running", state: "running", idle: 1 }, "after expiry unified running/waiting/needs_review/done return (all but done are active)");
   assert.deepEqual(expiredView.listedTree.roots.map((node) => node.row.id), ["run", "control", "wait", "attn"], "native done leaves the default list again");
   assert.ok(expiredView.unlistedIdle === 1);
 
@@ -387,23 +388,25 @@ test("R50 model: buildSessionIndex promotes top-level rows, rolls summaries and 
   const childIndex = sessionModel.buildSessionIndex(childRows, { showBackgroundSessions: false, searchTerms: [], fullAgentStates: childStates, nowMs: NOW });
   const parentView = childIndex.views.get(refKey("h1", "w-parent"));
   assert.deepEqual(parentView.visibleRows.map((row) => row.id), ["parent"], "pending child is absent from visibleRows");
-  assert.deepEqual(parentView.summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", idle: 0 }, "pending child never promotes its parent workspace to needs_input");
+  assert.deepEqual(parentView.summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", state: "running", idle: 0 }, "pending child never promotes its parent workspace to needs_confirm");
   assert.equal(parentView.listedTree.roots[0].row.id, "parent");
   assert.equal(sessionModel.sessionStateBucket(parentView.listedTree.roots[0].row), "running", "top-level running parent stays running");
   assert.equal(childIndex.views.has(refKey("h1", "w-child-only")), false, "a workspace with only a pending child is not listed or counted at all");
 });
 
-test("R50 workspace indicator: needs_input lead upgrades the effective indicator for glyph, grouping and running-first sort only", () => {
+test("R50/R165 workspace indicator: the shared aggregate summary state drives the effective indicator for glyph, grouping and running-first sort", () => {
   assert.equal(typeof treeModel.effectiveWorkspaceIndicator, "function", "tree-model exports the single effective workspace indicator rule");
   const effective = treeModel.effectiveWorkspaceIndicator;
-  assert.equal(effective("running", { leadKind: "needs_input" }), "needs_input", "running workspace with needs_input lead upgrades");
-  assert.equal(effective("done", { leadKind: "needs_input" }), "needs_input");
-  assert.equal(effective("waiting", { leadKind: "needs_input" }), "needs_input");
-  assert.equal(effective("attention", { leadKind: "needs_input" }), "needs_input");
-  assert.equal(effective("failed", { leadKind: "needs_input" }), "needs_input");
-  assert.equal(effective("running", { leadKind: "running" }), "running", "other leads never rewrite the native workspace indicator");
-  assert.equal(effective("done", { leadKind: "failed" }), "done");
-  assert.equal(effective("running", { leadKind: null }), "running");
+  assert.equal(effective("running", { state: "needs_confirm" }), "needs_confirm", "pending-QA aggregate upgrades any native indicator");
+  assert.equal(effective("done", { state: "needs_confirm" }), "needs_confirm");
+  assert.equal(effective("waiting", { state: "needs_confirm" }), "needs_confirm");
+  assert.equal(effective("attention", { state: "needs_confirm" }), "needs_confirm");
+  assert.equal(effective("failed", { state: "needs_confirm" }), "needs_confirm");
+  assert.equal(effective("running", { state: "running" }), "running");
+  assert.equal(effective("done", { state: "error" }), "error", "any unified aggregate state is authoritative, not only confirmation");
+  assert.equal(effective("running", { state: "done" }), "done", "an all-done aggregate overrides a stale native running indicator");
+  assert.equal(effective("attention", { state: "needs_review" }), "needs_review");
+  assert.equal(effective("running", { state: "waiting" }), "waiting");
   assert.equal(effective("waiting", null), "waiting");
   assert.equal(effective("waiting", undefined), "waiting");
 
@@ -416,20 +419,20 @@ test("R50 workspace indicator: needs_input lead upgrades the effective indicator
   const pendingIndicator = workspace("pending-done", "done", NOW - 600_000);
   const controlRunning = workspace("control-running", "running", NOW - 1000);
   const summaries = new Map([
-    [pendingIndicator.ref.key, { total: 1, running: 0, active: 1, leadKind: "needs_input", idle: 0 }],
-    [controlRunning.ref.key, { total: 1, running: 1, active: 1, leadKind: "running", idle: 0 }],
+    [pendingIndicator.ref.key, { total: 1, running: 0, active: 1, leadKind: "needs_confirm", state: "needs_confirm", idle: 0 }],
+    [controlRunning.ref.key, { total: 1, running: 1, active: 1, leadKind: "running", state: "running", idle: 0 }],
   ]);
   const resolveIndicator = (ws) => effective(ws.indicator, summaries.get(ws.ref.key));
-  assert.equal(resolveIndicator(pendingIndicator), "needs_input");
+  assert.equal(resolveIndicator(pendingIndicator), "needs_confirm");
   assert.equal(resolveIndicator(controlRunning), "running");
 
   // Grouping: project meta, status group and active-project header all use the effective indicator.
   const keys = treeModel.workspaceGroupKeys(pendingIndicator, resolveIndicator);
   const byKey = new Map(keys.map((entry) => [entry.key, entry.title]));
-  assert.equal(byKey.get(`project:${projectRef.key}`), JSON.stringify({ hostId: "h1", indicator: "needs_input", latestAt: Date.parse(iso(NOW - 600_000)) }), "project group metadata carries effective needs_input for the header glyph");
-  assert.equal(byKey.get("status:needs_input"), "needs_input", "status group is needs_input");
+  assert.equal(byKey.get(`project:${projectRef.key}`), JSON.stringify({ hostId: "h1", indicator: "needs_confirm", latestAt: Date.parse(iso(NOW - 600_000)) }), "project group metadata carries effective needs_confirm for the header glyph");
+  assert.equal(byKey.get("status:needs_confirm"), "needs_confirm", "status group is needs_confirm");
   assert.equal(byKey.has("status:done"), false, "native done status group is not used while promoted");
-  assert.equal(byKey.get(`active-project:${projectRef.key}:needs_input`), "needs_input", "project header severity group upgrades");
+  assert.equal(byKey.get(`active-project:${projectRef.key}:needs_confirm`), "needs_confirm", "project header severity group upgrades");
   const controlKeys = new Map(treeModel.workspaceGroupKeys(controlRunning, resolveIndicator).map((entry) => [entry.key, entry.title]));
   assert.equal(controlKeys.get("status:running"), "running");
 
@@ -455,10 +458,10 @@ test("R50 workspace indicator: needs_input lead upgrades the effective indicator
   }
   const partitioned = treeModel.partitionWorkspaceGroups([...groups.values()]);
   assert.deepEqual(partitioned.pinnedRefs, []);
-  assert.deepEqual(partitioned.statusGroups.map((group) => [group.key, group.items.map((item) => item.id)]), [["needs_input", ["pending-done"]], ["running", ["control-running"]]]);
+  assert.deepEqual(partitioned.statusGroups.map((group) => [group.key, group.items.map((item) => item.id)]), [["needs_confirm", ["pending-done"]], ["running", ["control-running"]]]);
   const statusSections = treeModel.assembleStatusSections({ statusGroups: partitioned.statusGroups, workspaceSessionSummaries: summaries });
-  assert.deepEqual(statusSections.map((section) => [section.indicator, section.label, section.workspaceRefs.map((ref) => ref.id)]), [["needs_input", "待查看", ["pending-done"]], ["running", "运行中", ["control-running"]]]);
-  assert.equal(statusSections[0].sessionSummary.leadKind, "needs_input");
+  assert.deepEqual(statusSections.map((section) => [section.indicator, section.label, section.workspaceRefs.map((ref) => ref.id)]), [["needs_confirm", "待确认", ["pending-done"]], ["running", "运行中", ["control-running"]]]);
+  assert.equal(statusSections[0].sessionSummary.leadKind, "needs_confirm");
   const hostTree = treeModel.assembleHostTree({
     hosts: [{ serverId: "h1", label: "主机一", status: "online" }],
     allProjectRefs: [projectRef],
@@ -469,8 +472,8 @@ test("R50 workspace indicator: needs_input lead upgrades the effective indicator
     workspaceSessionSummaries: summaries,
   });
   const projectSection = hostTree[0].projects[0];
-  assert.equal(projectSection.indicator, "needs_input", "project header glyph upgrades to needs_input when a member workspace leads with needs_input");
-  assert.deepEqual(projectSection.sessionSummary, { total: 2, running: 1, active: 2, leadKind: "needs_input", idle: 0 });
+  assert.equal(projectSection.indicator, "needs_confirm", "project header glyph upgrades to needs_confirm when a member workspace leads with needs_confirm");
+  assert.deepEqual(projectSection.sessionSummary, { total: 2, running: 1, active: 2, leadKind: "needs_confirm", state: "needs_confirm", idle: 0 });
   assert.deepEqual(hostTree[0].sessionSummary, projectSection.sessionSummary, "host header count inherits orange needs_input lead");
 });
 
@@ -715,22 +718,22 @@ test("RWS-01 model: official bucket and R50 promotion share one useComplete auth
   const decorate = (row, states, liveHostIds, now = NOW + 1000) => sessionModel.decorateSessionStates([row], states, liveHostIds, now)[0];
 
   // Live complete connection stays authoritative even when light is newer (R9-fix invariant preserved).
-  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith(), stateMap, live)), "needs_input", "live complete is authoritative for both the base bucket and R50 promotion");
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith(), stateMap, live)), "needs_confirm", "live complete is authoritative for both the base bucket and unified promotion");
   // Invalid connection + newer light submitted/resolved: stale complete pending must not re-promote.
   assert.equal(sessionModel.sessionStateBucket(decorate(lightWith(), stateMap, invalid)), "running", "newer light submission clears orange instead of being overwritten by stale complete pending");
   assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ metadata: resolvedMeta }), stateMap, invalid)), "running", "newer light withdrawal clears orange");
   assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ status: "closed", metadata: resolvedMeta }), stateMap, invalid)), "done", "newer closed light row follows reduced official bucket, never stale pending");
   // Equal or older light data cannot override the retained complete snapshot.
-  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ updatedAt: iso(NOW), metadata: submittedMeta }), stateMap, invalid)), "needs_input", "equal updatedAt → complete not older → complete still authoritative");
-  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ updatedAt: iso(NOW - 500), metadata: submittedMeta }), stateMap, invalid)), "needs_input", "older light cannot override newer complete");
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ updatedAt: iso(NOW), metadata: submittedMeta }), stateMap, invalid)), "needs_confirm", "equal updatedAt → complete not older → complete still authoritative");
+  assert.equal(sessionModel.sessionStateBucket(decorate(lightWith({ updatedAt: iso(NOW - 500), metadata: submittedMeta }), stateMap, invalid)), "needs_confirm", "older light cannot override newer complete");
   // Stale complete without pending + newer light pending: light summary promotes.
   const staleNonPending = { ...staleComplete, metadata: {} };
   const pendingLight = lightWith({ metadata: metadataWith(doc({ cards: { c: card({ expiresAt: NOW + 60_000 }) } })) });
-  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map([[key, staleNonPending]]), invalid, NOW + 1000)), "needs_input", "newer light pending promotes while stale complete has no pending metadata");
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map([[key, staleNonPending]]), invalid, NOW + 1000)), "needs_confirm", "newer light pending promotes while stale complete has no pending metadata");
   assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map([[key, staleNonPending]]), invalid, NOW + 60_000)), "running", "light summary expiry restores the reduced official bucket without any complete update");
   // Missing complete snapshot at all: the light summary still promotes/expires on its own.
-  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, null, invalid, NOW + 1000)), "needs_input", "light-only pending promotes when complete data is absent");
-  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map(), invalid, NOW + 1000)), "needs_input", "light-only pending promotes when complete map lacks the agent");
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, null, invalid, NOW + 1000)), "needs_confirm", "light-only pending promotes when complete data is absent");
+  assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, new Map(), invalid, NOW + 1000)), "needs_confirm", "light-only pending promotes when complete map lacks the agent");
   assert.equal(sessionModel.sessionStateBucket(decorate(pendingLight, null, invalid, NOW + 60_000)), "running", "light-only pending expires at its own expiresAt");
   // Newer complete without pending stays authoritative over an older light pending row.
   const freshNonPending = { ...staleNonPending, updatedAt: iso(NOW + 5000) };

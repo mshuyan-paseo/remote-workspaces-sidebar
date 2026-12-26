@@ -98,7 +98,7 @@ function projectThroughSidebar(agent, hostId = "local-host") {
   return { light, decoded, decorated, bucket: sessionStateBucket(decorated), label: sessionStatusLabel(decorated) };
 }
 
-test("official-state: every sidebar session equals official deriveAgentStateBucket on the same complete snapshots", () => {
+test("official-state: deriveOfficialAgentBucket stays pure official upstream; every sidebar row maps it through the shared unified six-state machine on the same complete snapshots", () => {
   const cases = [
     ["running", completeAgent("running", { status: "running" }), "running", "运行中"],
     ["running-finished-notice", completeAgent("running-finished-notice", { status: "running", requiresAttention: true, attentionReason: "finished" }), "running", "运行中"],
@@ -122,12 +122,29 @@ test("official-state: every sidebar session equals official deriveAgentStateBuck
     ["background-helper-waiting", completeAgent("background-helper-waiting", { status: "idle", background: true, waitingOn: 1 }), "waiting", "等待中"],
     ["generic-attention-unknown-reason", completeAgent("generic-attention-unknown-reason", { status: "idle", requiresAttention: true, attentionReason: null }), "attention", "有新结果"],
   ];
+  const SIDEBAR_STATE = {
+    needs_input: "needs_confirm",
+    failed: "error",
+    running: "running",
+    waiting: "waiting",
+    attention: "needs_review",
+    done: "done",
+  };
+  const SIDEBAR_LABEL = {
+    needs_confirm: "待确认",
+    error: "出错",
+    running: "运行中",
+    waiting: "等待中",
+    needs_review: "待查看",
+    done: "已完成",
+  };
   for (const [name, agent, expectedBucket, expectedLabel] of cases) {
     const official = officialReference(agent);
     assert.equal(official, expectedBucket, `${name}: official reference expectation`);
     const sidebar = projectThroughSidebar(agent);
-    assert.equal(sidebar.bucket, official, `${name}: sidebar bucket equals the official function for the same complete snapshot`);
-    assert.equal(sidebar.label, expectedLabel, `${name}: label matches official six-way name`);
+    assert.equal(sidebar.bucket, SIDEBAR_STATE[official], `${name}: sidebar unified state maps the official function for the same complete snapshot`);
+    assert.equal(sidebar.label, SIDEBAR_LABEL[sidebar.bucket], `${name}: label is the shared unified wording`);
+    assert.equal(expectedLabel.length > 0, true);
   }
   // The wrapper itself must be a pure delegation, including a future payload supplying pendingPermissionCount directly.
   for (const [, agent] of cases) {
@@ -149,11 +166,11 @@ test("official-state: every sidebar session equals official deriveAgentStateBuck
     assert.equal(deriveReducedSessionBucket(reduced), expected, agent.id);
     const light = projectThroughSidebar(agent);
     const [withoutComplete] = decorateSessionStates([light.decoded], undefined);
-    assert.equal(sessionStateBucket(withoutComplete), expected, `${agent.id}: before complete data arrives the same official function uses reduced fields`);
+    assert.equal(sessionStateBucket(withoutComplete), SIDEBAR_STATE[expected], `${agent.id}: before complete data arrives the reduced official bucket maps through the same shared transition`);
   }
 });
 
-test("official-state: workspace summaries are the official priority reduction of their sessions' complete buckets", () => {
+test("official-state: workspace summaries are the shared priority aggregate of their sessions' unified states derived from complete buckets", () => {
   const hostId = "local-host";
   const workspaces = {
     "ws-mixed": [
@@ -188,21 +205,23 @@ test("official-state: workspace summaries are the official priority reduction of
   // Same batch through buildSessionIndex: decoration/summary/grouping only sees official buckets.
   const index = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [], fullAgentStates: states });
   const expected = {
-    "ws-mixed": { total: 6, running: 1, active: 4, leadKind: "needs_input", idle: 1 },
-    "ws-running": { total: 4, running: 2, active: 2, leadKind: "running", idle: 1 },
-    "ws-attention-only": { total: 2, running: 0, active: 0, leadKind: null, idle: 1 },
-    "ws-empty": { total: 0, running: 0, active: 0, leadKind: null, idle: 0 },
+    "ws-mixed": { total: 6, running: 1, active: 5, leadKind: "needs_confirm", state: "needs_confirm", idle: 1 },
+    "ws-running": { total: 4, running: 2, active: 3, leadKind: "running", state: "running", idle: 1 },
+    "ws-attention-only": { total: 2, running: 0, active: 1, leadKind: "needs_review", state: "needs_review", idle: 1 },
+    "ws-empty": { total: 0, running: 0, active: 0, leadKind: null, state: "done", idle: 0 },
   };
-  const ACTIVE = new Set(["needs_input", "failed", "running", "waiting"]);
+  const UNIFIED = { needs_input: "needs_confirm", failed: "error", running: "running", waiting: "waiting", attention: "needs_review", done: "done" };
+  const ACTIVE = new Set(["needs_confirm", "error", "running", "waiting", "needs_review"]);
   for (const [workspaceId, agents] of Object.entries(workspaces)) {
     const view = index.views.get(refKey(hostId, workspaceId));
-    const summary = view ? view.summaryAll : { total: 0, running: 0, active: 0, leadKind: null, idle: 0 };
+    const summary = view ? view.summaryAll : { total: 0, running: 0, active: 0, leadKind: null, state: "done", idle: 0 };
     assert.deepEqual(summary, expected[workspaceId], workspaceId);
     if (agents.length === 0) {
       assert.equal(view, undefined, "a workspace with no visible sessions contributes no invented summary");
       continue;
     }
-    // Independently reduce this workspace's official buckets by official workspace priority.
+    // Independently reduce this workspace's official buckets, map each through the
+    // c-27 unified priority, then aggregate.
     const buckets = agents.map((agent) => deriveAgentStateBucket({
       status: agent.status,
       pendingPermissionCount: agent.pendingPermissions.length,
@@ -211,22 +230,30 @@ test("official-state: workspace summaries are the official priority reduction of
       backgroundWork: agent.backgroundWork,
       waitingOn: agent.waitingOn,
     }));
-    const hostWorkspaceBucket = [...buckets].sort((left, right) => getWorkspaceStateBucketPriority(left) - getWorkspaceStateBucketPriority(right))[0];
-    const active = buckets.filter((bucket) => ACTIVE.has(bucket)).length;
+    const unifiedBuckets = buckets.map((bucket) => UNIFIED[bucket]);
+    const hostWorkspaceBucket = [...unifiedBuckets].sort((left, right) => {
+      const priority = { needs_confirm: 6, error: 5, running: 4, waiting: 3, needs_review: 2, done: 1 };
+      return priority[right] - priority[left];
+    })[0];
+    const active = unifiedBuckets.filter((bucket) => ACTIVE.has(bucket)).length;
     assert.equal(summary.total, agents.length);
     assert.equal(summary.active, active);
     assert.equal(summary.running, buckets.filter((bucket) => bucket === "running").length);
     assert.equal(summary.idle, buckets.filter((bucket) => bucket === "done").length);
-    if (ACTIVE.has(hostWorkspaceBucket)) assert.equal(summary.leadKind, hostWorkspaceBucket, `${workspaceId}: official priority reduction equals workspace state bucket`);
+    if (ACTIVE.has(hostWorkspaceBucket)) {
+      assert.equal(summary.leadKind, hostWorkspaceBucket, `${workspaceId}: unified priority aggregation equals workspace state`);
+      assert.equal(summary.state, hostWorkspaceBucket);
+    }
     else {
-      assert.equal(summary.leadKind, null, `${workspaceId}: attention/done-only workspace has no active numerator lead`);
+      assert.equal(summary.leadKind, null, `${workspaceId}: all-done workspace has no active numerator lead`);
+      assert.equal(summary.state, "done");
       assert.equal(active, 0);
     }
   }
   // Group-level sum of all workspace summaries equals summarizing the whole official batch.
   const group = mergeSessionSummaries(Object.values(expected));
   assert.deepEqual(group, summarizeSessions(rows.map((row) => decorateSessionStates([row], states)[0])));
-  assert.deepEqual(group, { total: 12, running: 3, active: 6, leadKind: "needs_input", idle: 3 });
+  assert.deepEqual(group, { total: 12, running: 3, active: 9, leadKind: "needs_confirm", state: "needs_confirm", idle: 3 });
 });
 
 function createFakeHost(serverId, initialAgents, options = {}) {

@@ -15,10 +15,10 @@
  */
 import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import type { AgentRef, WorkspaceRef } from "@getpaseo/plugin/client";
-import { getWorkspaceStateBucketPriority } from "@getpaseo/protocol/agent-state-bucket";
 import {
   agentStateKey,
   deriveOfficialAgentBucket,
+  deriveUnifiedAgentState,
   deriveReducedSessionBucket,
   isCompleteSnapshotAuthoritative,
   pendingUserChoicesStatusFromSummary,
@@ -27,6 +27,16 @@ import {
   type OfficialAgentStateBucket,
   type PendingUserChoicesSummary,
 } from "./official-agent-state.ts";
+import {
+  PARENT_AGENT_LABEL,
+  UNIFIED_SESSION_STATE_LABELS,
+  aggregateUnifiedSessionState,
+  deriveUnifiedSessionState,
+  isActiveUnifiedSessionState,
+  isChildSessionSignals,
+  unifiedSessionStatePriority,
+  type UnifiedSessionState,
+} from "../shared/session-state-machine.ts";
 import {
   canUseLegacyWorkbenchFallback,
   hasOwnWorkbenchQaMetadataKey,
@@ -202,9 +212,6 @@ function refOf(value: unknown, kind: "agent" | "workspace"): AgentRef | Workspac
 
 const encodedTitleCache = new WeakMap<object, string>();
 const OPEN_AGENT_TAB_LABEL_PREFIX = "paseo.open-agent-tab.";
-// Same own-label keys and semantics as paseo-island-reporter/server/filter.ts.
-const PARENT_AGENT_LABEL = "paseo.parent-agent-id";
-const PARENT_SERVER_LABEL = "paseo.parent-server-id";
 
 /** Host protocol `hasOpenAgentTab`: a pinned child tab survives its parent's archive. */
 function hasOpenAgentTabLabel(labels: PluginAgentSnapshot["labels"]): boolean {
@@ -214,22 +221,21 @@ function hasOpenAgentTabLabel(labels: PluginAgentSnapshot["labels"]): boolean {
 }
 
 /**
- * R72 unified child/sub-session criterion (identical to
- * paseo-island-reporter/server/filter.ts): a session is a child when ANY of
- * the three signals holds —
- *   1. the snapshot parent field is non-empty (`parentAgent` ref /
- *      `parentAgentId` string);
- *   2. labels own `paseo.parent-agent-id` (value irrelevant, hasOwn only);
- *   3. labels own `paseo.parent-server-id` (value irrelevant, hasOwn only).
- * Inherited prototype labels never count.
+ * R72 structural child/sub-session tagging for display exclusion. R165 routes the
+ * whole fleet through the ONE shared `isChildSessionSignals(...)` authority:
+ * parent ref / non-blank parentAgentId / own `paseo.parent-agent-id` or
+ * `paseo.parent-server-id` label. `background: false` deliberately keeps R72's
+ * display tag structural — background helpers stay listable when the user opts
+ * in, while the state machine still treats `background === true` as child-like.
  */
 function snapshotIsChild(agent: PluginAgentSnapshot): boolean {
-  if (agent.parentAgent) return true;
-  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.length > 0) return true;
-  const labels = agent.labels ?? {};
-  if (Object.hasOwn(labels, PARENT_AGENT_LABEL)) return true;
-  if (Object.hasOwn(labels, PARENT_SERVER_LABEL)) return true;
-  return false;
+  return isChildSessionSignals({
+    parentAgentId: agent.parentAgentId,
+    parentAgent: agent.parentAgent,
+    parent: (agent as unknown as { readonly parent?: unknown }).parent,
+    labels: agent.labels,
+    background: false,
+  });
 }
 
 /**
@@ -409,10 +415,11 @@ export function sessionDisplayTitle(session: Pick<SessionRowSnapshot, "title">):
 }
 
 /**
- * R160 addendum 4: the six official Paseo state buckets. There is no plugin
- * lifecycle mapping, no parent/child rollup and no seventh/legacy kind.
+ * R165: the six mutually exclusive unified session states from the shared c-27
+ * state machine. Official Paseo buckets remain upstream input only; no legacy
+ * `needs_input`/`failed`/`attention` UI state exists on a decorated row.
  */
-export type SessionStatusKind = OfficialAgentStateBucket;
+export type SessionStatusKind = UnifiedSessionState;
 export type SessionStateMap = ReadonlyMap<string, OfficialAgentSnapshot>;
 
 type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttention" | "attentionReason" | "backgroundWork" | "stateBucket">;
@@ -420,12 +427,18 @@ type SessionStatusSource = Pick<SessionRowSnapshot, "status" | "requiresAttentio
 const decoratedRowCache = new WeakMap<SessionRowSnapshot, { readonly bucket: SessionStatusKind; readonly row: SessionRowSnapshot }>();
 
 /**
- * The single sidebar status: official bucket attached from the complete
- * snapshot, or the same official function over reduced fields when complete
- * data has not arrived for this host+agent yet. No parent/child derivation.
+ * R165: the single sidebar status is always one of the six unified states.
+ * Decorated rows carry the shared-machine result; a raw/undecorated row still
+ * maps its reduced official bucket through the same shared transition (never a
+ * seventh/legacy UI state).
  */
 export function sessionStateBucket(session: SessionStatusSource): SessionStatusKind {
-  return session.stateBucket ?? deriveReducedSessionBucket(session);
+  if (session.stateBucket !== undefined) return session.stateBucket;
+  return deriveUnifiedSessionState({
+    officialBucket: deriveReducedSessionBucket(session),
+    isChild: false,
+    hasPendingWorkbenchConfirmation: false,
+  });
 }
 
 /**
@@ -451,27 +464,27 @@ export function decorateSessionStates(
   if (rows.length === 0) return rows;
   return rows.map((row) => {
     const complete = fullStates?.get(agentStateKey(row.hostId, row.id));
-    // RWS-01: ONE authority decision drives both the official base bucket and
-    // the R50 pending promotion. While the complete connection is live it wins;
-    // once invalid, a strictly newer light row (or missing complete data)
-    // replaces the retained complete snapshot for BOTH decisions. A stale
-    // complete snapshot can therefore never re-promote a submitted/resolved
-    // light row, and a pending card visible only on the light row still lights.
+    // RWS-01/R165: ONE authority decision drives the official base bucket, the
+    // workbench confirmation signal and the final shared state. While the complete
+    // connection is live it wins; once invalid, a strictly newer light row (or
+    // missing complete data) replaces the retained complete snapshot for ALL
+    // decisions. A stale complete snapshot can therefore never re-promote a
+    // submitted/resolved light row, and pending QA visible only on light still lights.
     const connectionLive = liveHostIds ? liveHostIds.has(row.hostId) : true;
     const useComplete = Boolean(complete) && isCompleteSnapshotAuthoritative(
       complete!.updatedAt,
       row.updatedAt ?? row.lastActivityAt,
       connectionLive,
     );
-    let bucket: SessionStatusKind;
+    const baseOfficial: OfficialAgentStateBucket = useComplete
+      ? deriveOfficialAgentBucket(complete!)
+      : deriveReducedSessionBucket(row);
     let pending: boolean;
     if (useComplete) {
-      bucket = deriveOfficialAgentBucket(complete!);
       // R147: one unified review predicate (QA v1 authoritative when its own
       // key is present, otherwise strict legacy choices + R122 unread answers).
       pending = hasWorkbenchReview(complete!, nowMs);
     } else {
-      bucket = deriveReducedSessionBucket(row);
       // R147: the new review summary (when present, even authoritative empty)
       // is the only light authority; older wires without it keep R140 pendingChoices.
       // R147-03 r2: an explicit invalid sentinel fails closed — never promote and
@@ -482,29 +495,48 @@ export function decorateSessionStates(
           ? workbenchReviewStatusFromSummary(row.workbenchReview, nowMs).actionable
           : pendingUserChoicesStatusFromSummary(row.pendingChoices, nowMs).pending;
     }
-    // R50/R147: any actionable workbench review (awaiting pending or unread
-    // assistant answer, orange or blue) reuses the official highest orange
-    // bucket `needs_input`; no seventh state is invented. The metadata source
-    // is the same authority-selected one as the base bucket (complete while
-    // live/not older, otherwise the light wire's read-only summary);
-    // archived/closed snapshots never promote and expiry is evaluated at read
-    // time so a timer notification alone restores the base official bucket
-    // computed above (unless unreadAssistant keeps the row actionable).
-    if (pending) bucket = "needs_input";
-    // R140 R5: display-only overlay aligned with paseo-island-reporter's
-    // readActiveUnstalledGoal. Only official attention (idle+finished unread)
-    // and official done (idle read) can be shown as running while an active
-    // unstalled goal exists. The higher-priority official buckets (needs_input,
-    // failed, running, waiting) were already decided above and are never
-    // overwritten; paused/terminal-obstructed/stalled/orphan-expired goals
-    // evaluate to null. Activity is always evaluated at the render clock.
-    if ((bucket === "attention" || bucket === "done") && (useComplete ? complete!.status : row.status) === "idle") {
+    // R165: every child/background decision goes through the shared signal
+    // predicate. The row carries the R72 encoded structural tag + parent ref +
+    // background flag; a live complete snapshot may also expose raw parent/label
+    // fields. background === true is child-like for STATE only (it can still be
+    // listed when the user opts into background sessions).
+    const rowSignals = {
+      parentAgent: row.parentAgent,
+      background: row.background === true,
+      ...(row.isChild === true ? { labels: { [PARENT_AGENT_LABEL]: "rws-encoded-child" } } : {}),
+    };
+    const rowIsChild = isChildSessionSignals(rowSignals);
+    // R140 R5 display-only goal overlay (same rule as island readActiveUnstalledGoal):
+    // only an idle session whose underlying official bucket is attention/done may be
+    // shown as running while an active unstalled goal exists. It is applied BEFORE
+    // the shared transition, never as a local seventh state.
+    let goalRunning = false;
+    if ((baseOfficial === "attention" || baseOfficial === "done") && (useComplete ? complete!.status : row.status) === "idle") {
       const activeGoal = useComplete
         ? readActiveUnstalledGoal(complete!, nowMs)
         : row.goalActivity
           ? evaluateGoalActivity(row.goalActivity, nowMs)
           : null;
-      if (activeGoal && (bucket === "attention" || activeGoal.loopState !== null)) bucket = "running";
+      if (activeGoal && (baseOfficial === "attention" || activeGoal.loopState !== null)) goalRunning = true;
+    }
+    let bucket: SessionStatusKind;
+    if (useComplete) {
+      const completeIsChild = isChildSessionSignals(complete!);
+      const stateSnapshot = completeIsChild || !rowIsChild
+        ? complete!
+        : {
+            ...complete!,
+            background: complete!.background === true || row.background === true,
+            ...(row.parentAgent && !complete!.parentAgent ? { parentAgent: row.parentAgent } : {}),
+            labels: { ...(complete!.labels ?? {}), [PARENT_AGENT_LABEL]: "rws-encoded-child" },
+          };
+      bucket = deriveUnifiedAgentState(stateSnapshot, { nowMs, goalRunning });
+    } else {
+      bucket = deriveUnifiedSessionState({
+        officialBucket: goalRunning ? "running" : baseOfficial,
+        isChild: rowIsChild,
+        hasPendingWorkbenchConfirmation: pending,
+      });
     }
     const previous = decoratedRowCache.get(row);
     if (previous && previous.bucket === bucket) return previous.row;
@@ -514,35 +546,26 @@ export function decorateSessionStates(
   });
 }
 
-const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {
-  needs_input: "待查看",
-  failed: "出错",
-  running: "运行中",
-  waiting: "等待中",
-  attention: "有新结果",
-  done: "空闲",
-};
-
+/** R165: the shared c-27 Chinese labels are the only sidebar row label source. */
 export function sessionStatusLabel(session: SessionStatusSource): string {
-  return SESSION_STATUS_LABELS[sessionStateBucket(session)];
+  return UNIFIED_SESSION_STATE_LABELS[sessionStateBucket(session)];
 }
 
 /**
- * R160 addendum 2: an expanded workspace lists every official bucket except
- * `done` (idle; includes closed, initializing and already-read error rows as
- * official does). The decision reads only the one official bucket.
+ * R160 addendum 2 / R165: an expanded workspace lists every unified state except
+ * the terminal `done` (completed/read/idle/closed, and every normally finished child).
  */
 export function sessionIsListed(session: SessionStatusSource): boolean {
   return sessionStateBucket(session) !== "done";
 }
 
 /**
- * Only official `attention` (有新结果, completed unread) roots consume one of
- * the five default slots. Every active bucket and search-matched idle rows are
- * exempt; idle rows otherwise never reach a sorted list at all.
+ * R165: only the unified `needs_review` state (green 待查看, finished-unread
+ * interactive MAIN session) consumes one of the five default slots. Finished
+ * children never reach it; every other active state is exempt and done rows omit.
  */
 export function sessionIsUnreadLimited(session: SessionStatusSource): boolean {
-  return sessionStateBucket(session) === "attention";
+  return sessionStateBucket(session) === "needs_review";
 }
 
 function parseActivityMs(value: string | null | undefined): number {
@@ -576,29 +599,24 @@ export function formatRelativeTime(
   return `${Math.floor(days / 365)} 年前`;
 }
 
-/** Official busy/blocked buckets that fill the active numerator: needs_input+failed+running+waiting. */
-export type SessionActiveKind = "needs_input" | "failed" | "running" | "waiting";
-
-const SESSION_ACTIVE_KINDS: ReadonlySet<SessionStatusKind> = new Set<SessionStatusKind>([
-  "needs_input",
-  "failed",
-  "running",
-  "waiting",
-]);
+/** R165: every unified state except the terminal `done` is active (shared isActiveUnifiedSessionState). */
+export type SessionActiveKind = Exclude<UnifiedSessionState, "done">;
 
 export function sessionIsActiveKind(kind: SessionStatusKind): kind is SessionActiveKind {
-  return SESSION_ACTIVE_KINDS.has(kind);
+  return isActiveUnifiedSessionState(kind);
 }
 
 export interface SessionSummary {
   readonly total: number;
-  /** Official bucket === "running" only. */
+  /** Unified state === "running" only. */
   readonly running: number;
-  /** needs_input + failed + running + waiting; attention (有新结果) and done never count. */
+  /** Count of every active unified state (needs_confirm/error/running/waiting/needs_review); done never counts. */
   readonly active: number;
-  /** Most urgent active bucket present (official priority), or null when active === 0. */
+  /** Most urgent active unified state present (c-27 priority), or null when active === 0. */
   readonly leadKind: SessionActiveKind | null;
-  /** Visible official `done` rows: kept in total, normally omitted from the list. */
+  /** R165: shared aggregateUnifiedSessionState over ALL visible rows; "done" for empty/all-done. */
+  readonly state: UnifiedSessionState;
+  /** Visible unified `done` rows: kept in total, normally omitted from the list. */
   readonly idle: number;
 }
 
@@ -607,32 +625,39 @@ export const EMPTY_SESSION_SUMMARY: SessionSummary = Object.freeze({
   running: 0,
   active: 0,
   leadKind: null,
+  state: "done",
   idle: 0,
 });
 
 type SessionActivitySource = SessionStatusSource;
 
+/** Aggregate unified state over summary lead kinds; "done" identity for none. */
+function aggregateLeadKinds(kinds: Iterable<SessionActiveKind | null>): UnifiedSessionState {
+  const states: UnifiedSessionState[] = [];
+  for (const kind of kinds) if (kind !== null) states.push(kind);
+  return aggregateUnifiedSessionState(states);
+}
+
 /**
  * R160 summary behind the workspace row CountBadge and (addendum 3) summed for
- * every group header from the very same objects. It consumes only the official
- * state bucket attached to each row.
+ * every group header from the very same objects. R165 consumes only the unified
+ * state attached to each row and delegates every aggregation to the shared module.
  */
 export function summarizeSessions(rows: readonly SessionActivitySource[]): SessionSummary {
   let running = 0;
   let active = 0;
   let idle = 0;
-  let leadKind: SessionActiveKind | null = null;
+  const states: UnifiedSessionState[] = [];
   for (const row of rows) {
     const kind = sessionStateBucket(row);
+    states.push(kind);
     if (kind === "running") running += 1;
     if (kind === "done") idle += 1;
-    if (!sessionIsActiveKind(kind)) continue;
-    active += 1;
-    if (leadKind === null || getWorkspaceStateBucketPriority(kind) < getWorkspaceStateBucketPriority(leadKind)) {
-      leadKind = kind;
-    }
+    if (isActiveUnifiedSessionState(kind)) active += 1;
   }
-  return { total: rows.length, running, active, leadKind, idle };
+  const state = aggregateUnifiedSessionState(states);
+  const leadKind: SessionActiveKind | null = state === "done" ? null : state;
+  return { total: rows.length, running, active, leadKind, state, idle };
 }
 
 /**
@@ -645,28 +670,26 @@ export function mergeSessionSummaries(summaries: Iterable<SessionSummary>): Sess
   let running = 0;
   let active = 0;
   let idle = 0;
-  let leadKind: SessionActiveKind | null = null;
+  const leads: Array<SessionActiveKind | null> = [];
   for (const summary of summaries) {
     total += summary.total;
     running += summary.running;
     active += summary.active;
     idle += summary.idle;
-    if (summary.leadKind !== null) {
-      if (leadKind === null || getWorkspaceStateBucketPriority(summary.leadKind) < getWorkspaceStateBucketPriority(leadKind)) {
-        leadKind = summary.leadKind;
-      }
-    }
+    leads.push(summary.leadKind);
   }
-  return { total, running, active, leadKind, idle };
+  const state = aggregateLeadKinds(leads);
+  const leadKind: SessionActiveKind | null = state === "done" ? null : state;
+  return { total, running, active, leadKind, state, idle };
 }
 
 /**
- * Ordering uses the official bucket priority: needs_input, failed, running,
- * waiting, attention, done; rows in the same bucket use most recent activity,
- * with the host-qualified stable session key as the tie-breaker.
+ * R165 ordering uses the shared c-27 priority: needs_confirm(6) > error(5) >
+ * running(4) > waiting(3) > needs_review(2) > done(1); rows in the same state use
+ * most recent activity, with the host-qualified stable session key as tie-breaker.
  */
 function priorityBucket(session: SessionStatusSource): number {
-  return getWorkspaceStateBucketPriority(sessionStateBucket(session));
+  return unifiedSessionStatePriority(sessionStateBucket(session));
 }
 
 /**
@@ -707,7 +730,7 @@ export function indexSessionRelations(rows: readonly SessionRowSnapshot[]): Sess
 function compareSessionRows(left: SessionRowSnapshot, right: SessionRowSnapshot): number {
   const leftBucket = priorityBucket(left);
   const rightBucket = priorityBucket(right);
-  if (leftBucket !== rightBucket) return leftBucket - rightBucket;
+  if (leftBucket !== rightBucket) return rightBucket - leftBucket;
   const leftTime = parseActivityMs(left.lastActivityAt);
   const rightTime = parseActivityMs(right.lastActivityAt);
   if (leftTime !== rightTime) return rightTime - leftTime;

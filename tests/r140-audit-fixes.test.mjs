@@ -302,7 +302,7 @@ test("R140 R2 authority: a paged backoff retry is a held subscription but not au
   directory.setOnlineHosts(["h1"]);
   await flush();
   assert.equal(directory.isHostLive("h1"), true, "initial full baseline committed");
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([rowOf(lightAgent("h1", "w1", "x", { status: "running" }))], directory.states, directory.liveHostIds, now)[0]), "needs_input", "baseline pending choices -> orange while live");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([rowOf(lightAgent("h1", "w1", "x", { status: "running" }))], directory.states, directory.liveHostIds, now)[0]), "needs_confirm", "baseline pending choices -> orange needs_confirm while live");
 
   // Subscription error: invalid authority, old complete snapshot retained for fallback.
   host.failActive();
@@ -455,12 +455,12 @@ function goalBucket(id, officialPatch, metadata) {
   return decorated;
 }
 
-test("R140 R5 goal overlay: active unstalled session-workbench-goal maps only official attention/done-idle to running, never overrides needs_input/failed/waiting, and rejects paused/obstructed/stale goals", () => {
+test("R140 R5 goal overlay: active unstalled session-workbench-goal maps only underlying needs_review/done-idle to running before the shared transition, never overrides needs_confirm/error/waiting, and rejects paused/obstructed/stale goals", () => {
   const withGoal = (goal) => (goal === undefined ? {} : { [GOAL_KEY]: goal });
   const cases = [
     // Priority: official higher buckets are never overwritten.
-    ["needs_input approval + active goal", OFFICIAL.needsInput, withGoal(LEGACY_RUN), "needs_input"],
-    ["failed unread error + active goal", OFFICIAL.failed, withGoal(LEGACY_RUN), "failed"],
+    ["needs_input approval + active goal", OFFICIAL.needsInput, withGoal(LEGACY_RUN), "needs_confirm"],
+    ["failed unread error + active goal", OFFICIAL.failed, withGoal(LEGACY_RUN), "error"],
     ["waiting waitingOn + active goal", OFFICIAL.waiting, withGoal(LEGACY_RUN), "waiting"],
     ["running stays running with paused goal", OFFICIAL.running, withGoal(GOAL_BASE({ loop: { state: "running" }, paused: true })), "running"],
     // Attention (idle + finished unread): active unstalled goal -> running.
@@ -481,30 +481,30 @@ test("R140 R5 goal overlay: active unstalled session-workbench-goal maps only of
     ["done + lastTurn completed (waiting) active", OFFICIAL.idleDone, withGoal(GOAL_BASE({ lastTurn: { turnId: "t1", outcome: "completed", at: NOW } })), "running"],
     ["done + fresh draft active no-loop goal stays done", OFFICIAL.idleDone, withGoal(GOAL_BASE()), "done"],
     // Never running for inactive/archived/paused/obstructed/stalled/malformed goals.
-    ["attention + active=false", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ active: false, loop: { state: "running" } })), "attention"],
+    ["attention + active=false", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ active: false, loop: { state: "running" } })), "needs_review"],
     ["done + active=false", OFFICIAL.idleDone, withGoal(GOAL_BASE({ active: false, loop: { state: "running" } })), "done"],
-    ["attention + archivedAt non-null", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ archivedAt: NOW, loop: { state: "running" } })), "attention"],
+    ["attention + archivedAt non-null", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ archivedAt: NOW, loop: { state: "running" } })), "needs_review"],
     ["done + archivedAt non-null", OFFICIAL.idleDone, withGoal(GOAL_BASE({ archivedAt: NOW, loop: { state: "running" } })), "done"],
-    ["attention + paused overrides loop/retryPlan", OFFICIAL.idleAttention, withGoal({ ...RETRY_GOAL, loop: { state: "running" }, paused: true }), "attention"],
+    ["attention + paused overrides loop/retryPlan", OFFICIAL.idleAttention, withGoal({ ...RETRY_GOAL, loop: { state: "running" }, paused: true }), "needs_review"],
     ["done + paused overrides loop/retryPlan", OFFICIAL.idleDone, withGoal({ ...RETRY_GOAL, loop: { state: "running" }, paused: true }), "done"],
-    ["attention + legacy stalled", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ loop: { state: "stalled", reason: "max_continuations" } })), "attention"],
+    ["attention + legacy stalled", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ loop: { state: "stalled", reason: "max_continuations" } })), "needs_review"],
     ["done + legacy stalled", OFFICIAL.idleDone, withGoal(GOAL_BASE({ loop: { state: "stalled", reason: "max_continuations" } })), "done"],
-    ["attention + old loop running at maxContinuations", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ loop: { state: "running" }, maxContinuations: 3, continuationCount: 3 })), "attention"],
+    ["attention + old loop running at maxContinuations", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ loop: { state: "running" }, maxContinuations: 3, continuationCount: 3 })), "needs_review"],
     ["done + old loop running at maxContinuations", OFFICIAL.idleDone, withGoal(GOAL_BASE({ loop: { state: "running" }, maxContinuations: 3, continuationCount: 3 })), "done"],
-    ["attention + terminal obstruction (unrecoverable) with residual retryPlan/loop", OFFICIAL.idleAttention, withGoal({ ...RETRY_GOAL, loop: { state: "running" }, obstruction: { reason: "unrecoverable", since: NOW } }), "attention"],
+    ["attention + terminal obstruction (unrecoverable) with residual retryPlan/loop", OFFICIAL.idleAttention, withGoal({ ...RETRY_GOAL, loop: { state: "running" }, obstruction: { reason: "unrecoverable", since: NOW } }), "needs_review"],
     ["done + terminal obstruction (user_stopped)", OFFICIAL.idleDone, withGoal({ ...LEGACY_RUN, obstruction: { reason: "user_stopped", since: NOW } }), "done"],
     ["done + terminal obstruction (no_progress)", OFFICIAL.idleDone, withGoal({ ...LEGACY_RUN, obstruction: { reason: "no_progress", since: NOW } }), "done"],
     ["done + terminal obstruction (too_frequent)", OFFICIAL.idleDone, withGoal({ ...LEGACY_RUN, obstruction: { reason: "too_frequent", since: NOW } }), "done"],
     ["done + terminal obstruction (retry_exhausted)", OFFICIAL.idleDone, withGoal({ ...LEGACY_RUN, obstruction: { reason: "retry_exhausted", since: NOW } }), "done"],
-    ["attention + delivery_unknown obstruction", OFFICIAL.idleAttention, withGoal({ ...LEGACY_RUN, obstruction: { reason: "delivery_unknown", since: NOW } }), "attention"],
+    ["attention + delivery_unknown obstruction", OFFICIAL.idleAttention, withGoal({ ...LEGACY_RUN, obstruction: { reason: "delivery_unknown", since: NOW } }), "needs_review"],
     ["done + nonterminal obstruction without retryPlan", OFFICIAL.idleDone, withGoal(GOAL_BASE({ loop: { state: "running" }, obstruction: { reason: "turn_failed", since: NOW } })), "done"],
-    ["attention + nonterminal obstruction without retryPlan", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ loop: { state: "running" }, obstruction: { reason: "quota_wait", since: NOW } })), "attention"],
-    ["attention + invalid retryPlan leaks no active state", OFFICIAL.idleAttention, withGoal({ ...RETRY_GOAL, retryPlan: { ...RETRY_GOAL.retryPlan, failures: 0 } }), "attention"],
+    ["attention + nonterminal obstruction without retryPlan", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ loop: { state: "running" }, obstruction: { reason: "quota_wait", since: NOW } })), "needs_review"],
+    ["attention + invalid retryPlan leaks no active state", OFFICIAL.idleAttention, withGoal({ ...RETRY_GOAL, retryPlan: { ...RETRY_GOAL.retryPlan, failures: 0 } }), "needs_review"],
     ["done + invalid retryPlan fails closed", OFFICIAL.idleDone, withGoal({ ...RETRY_GOAL, retryPlan: { ...RETRY_GOAL.retryPlan, mode: "bogus" } }), "done"],
-    ["attention + lastTurn canceled without switch", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ loop: { state: "running" }, lastTurn: { turnId: "t1", outcome: "canceled", at: NOW } })), "attention"],
+    ["attention + lastTurn canceled without switch", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ loop: { state: "running" }, lastTurn: { turnId: "t1", outcome: "canceled", at: NOW } })), "needs_review"],
     ["done + lastTurn failed without intent/retryPlan", OFFICIAL.idleDone, withGoal(GOAL_BASE({ loop: { state: "running" }, lastTurn: { turnId: "t1", outcome: "failed", at: NOW } })), "done"],
-    ["attention + malformed pending intent (messageId only) releases", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ lastTurn: { turnId: "t1", outcome: "failed", at: NOW }, continuationIntent: { key: "k1", turnId: "t1", at: NOW, messageId: "m1" } })), "attention"],
-    ["attention + malformed goal string", OFFICIAL.idleAttention, withGoal("garbage"), "attention"],
+    ["attention + malformed pending intent (messageId only) releases", OFFICIAL.idleAttention, withGoal(GOAL_BASE({ lastTurn: { turnId: "t1", outcome: "failed", at: NOW }, continuationIntent: { key: "k1", turnId: "t1", at: NOW, messageId: "m1" } })), "needs_review"],
+    ["attention + malformed goal string", OFFICIAL.idleAttention, withGoal("garbage"), "needs_review"],
     ["done + malformed goal array", OFFICIAL.idleDone, withGoal([LEGACY_RUN]), "done"],
     ["done + missing goal metadata", OFFICIAL.idleDone, {}, "done"],
   ];
@@ -527,7 +527,7 @@ test("R140 R5 goal overlay: active unstalled session-workbench-goal maps only of
   const attentionRow = rowOf(lightAgent("h1", "w1", "goal-agent", { ...OFFICIAL.idleAttention, updatedAt: iso(RETRY_AT) }));
   const attentionAt = (ms) => sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([attentionRow], new Map([[official.agentStateKey("h1", "goal-agent"), attentionComplete]]), new Set(["h1"]), ms)[0]);
   assert.equal(attentionAt(RETRY_AT + RETRY_GRACE), "running");
-  assert.equal(attentionAt(RETRY_AT + RETRY_GRACE + 1), "attention", "stale orphan retryPlan releases the unread finished row");
+  assert.equal(attentionAt(RETRY_AT + RETRY_GRACE + 1), "needs_review", "stale orphan retryPlan releases the unread finished row");
 
   const intentComplete = completeAgent("goal-agent", { ...OFFICIAL.idleDone, metadata: withGoal(INTENT_GOAL), updatedAt: iso(NOW) });
   const intentAt = (ms) => sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], new Map([[official.agentStateKey("h1", "goal-agent"), intentComplete]]), new Set(["h1"]), ms)[0]);
@@ -539,7 +539,7 @@ test("R140 R5 goal overlay: active unstalled session-workbench-goal maps only of
   // R50 pending choices remains highest priority even over an active goal.
   const pendingMeta = { [GOAL_KEY]: LEGACY_RUN, [KEY]: choicesDoc("goal-agent") };
   const pendingRow = goalBucket("goal-agent", OFFICIAL.idleDone, pendingMeta);
-  assert.equal(sessionModel.sessionStateBucket(pendingRow), "needs_input", "pending choices stays orange over an active goal");
+  assert.equal(sessionModel.sessionStateBucket(pendingRow), "needs_confirm", "pending choices stays orange needs_confirm over an active goal");
 });
 
 test("R140 R5 goal overlay: light fallback carries only a compact goal activity projection and drives running/priority/gone lifecycle without raw goal text", () => {
@@ -554,7 +554,7 @@ test("R140 R5 goal overlay: light fallback carries only a compact goal activity 
   assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, new Set(), NOW)[0]), "running", "degraded light fallback maps active attention goal to running");
   const pausedLight = lightAgent("h1", "w1", "paused-agent", { ...OFFICIAL.idleAttention, updatedAt: iso(NOW), metadata: { [GOAL_KEY]: { ...goal, paused: true } } });
   const pausedRow = rowOf(pausedLight);
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([pausedRow], null, new Set(), NOW)[0]), "attention", "paused light goal stays attention");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([pausedRow], null, new Set(), NOW)[0]), "needs_review", "paused light goal stays green needs_review");
   const doneLight = lightAgent("h1", "w1", "done-agent", { ...OFFICIAL.idleDone, updatedAt: iso(NOW), metadata: { [GOAL_KEY]: goal } });
   const doneRow = rowOf(doneLight);
   assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([doneRow], null, new Set(), NOW)[0]), "running", "degraded light done row with active loop is running");
@@ -572,7 +572,7 @@ test("R140 R5 goal overlay: light fallback carries only a compact goal activity 
   const forged = sessionModel.decodeSessionSnapshot(JSON.stringify({ ...JSON.parse(group.title), goalActivity: { bogus: true } }));
   assert.ok(forged);
   assert.equal(forged.goalActivity, undefined, "malformed goal activity ignored");
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([forged], null, new Set(), NOW)[0]), "attention");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([forged], null, new Set(), NOW)[0]), "needs_review");
   // Priority on light rows too: waiting is never upgraded to running.
   const waitingLight = lightAgent("h1", "w1", "wait-agent", { status: "idle", backgroundWork: { count: 2 }, updatedAt: iso(NOW), metadata: { [GOAL_KEY]: goal } });
   const waitingRow = rowOf(waitingLight);
@@ -604,9 +604,8 @@ test("R140 R4 docs: active REQ-05 reflects r6 Modal overlay / SM 28-12-12 geomet
 
 test("R140 R7 engines: package.json declares node >=22.15.0 without changing version/deps and dev/release docs state the Node 24 requirement", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  // R160: the v0.13.1 release commit already advanced the manifest from the
-  // old R153 pre-release 0.13.0; keep asserting the immutable released version.
-  assert.equal(pkg.version, "0.13.1", "R160 stays on the released v0.13.1 baseline without bumping the manifest");
+  // R164/R165 target v0.13.3 but must stay on the released v0.13.2 manifest.
+  assert.equal(pkg.version, "0.13.2", "R164/R165 stays on the released v0.13.2 baseline without bumping the manifest");
   assert.deepEqual(pkg.engines, { node: ">=22.15.0" }, "engines.node declared");
   assert.deepEqual(pkg.dependencies, { "@getpaseo/protocol": "0.22.4", ws: "8.23.2" }, "runtime dependencies untouched");
   const releasing = readFileSync(new URL("../RELEASING.md", import.meta.url), "utf8");

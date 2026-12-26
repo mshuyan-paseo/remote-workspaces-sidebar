@@ -210,10 +210,10 @@ test("R72 source exclusion: buildSessionIndex drops every child shape unconditio
   const w1 = off.views.get(W1);
   assert.ok(w1);
   assert.deepEqual(w1.visibleRows.map((row) => row.id), ["parent", "sibling-run", "top-done"], "visibleRows contains only non-background top-level rows; every child row (background or not) is skipped before grouping");
-  assert.deepEqual(w1.summaryAll, { total: 3, running: 1, active: 1, leadKind: "running", idle: 1 }, "summaryAll counts only the 3 top-level rows");
+  assert.deepEqual(w1.summaryAll, { total: 3, running: 1, active: 2, leadKind: "running", state: "running", idle: 1 }, "summaryAll counts only the 3 top-level rows; green needs_review is active");
   assert.equal(w1.unlistedIdle, 1, "only the top-level done row is an unlisted idle session");
   assert.equal(w1.unlistedIdleInOwnSearch, 1);
-  assert.deepEqual(ids(w1.listedTree.roots), ["sibling-run", "parent"], "default expanded list is top-level non-done only: running then attention");
+  assert.deepEqual(ids(w1.listedTree.roots), ["sibling-run", "parent"], "default expanded list is top-level non-done only: running then needs_review");
   for (const root of w1.listedTree.roots) {
     assert.equal(root.depth, 0, `${root.row.id} stays at top-level depth 0`);
     assert.equal(root.children.length, 0, `${root.row.id} owns no nested display nodes`);
@@ -224,10 +224,10 @@ test("R72 source exclusion: buildSessionIndex drops every child shape unconditio
     assert.equal(root.depth, 0);
     assert.equal(root.children.length, 0);
   }
-  assert.deepEqual(w1.withIdleTree.summary, { total: 3, running: 1, active: 1, leadKind: "running", idle: 1 });
+  assert.deepEqual(w1.withIdleTree.summary, { total: 3, running: 1, active: 2, leadKind: "running", state: "running", idle: 1 });
   assert.equal(allocateVisibleRoots(w1.listedTree, false).roots.length, 2);
   assert.equal(allocateVisibleRoots(w1.withIdleTree, false).roots.length, 3);
-  assert.deepEqual(summarizeSessions(rows), { total: 15, running: 12, active: 13, leadKind: "failed", idle: 1 }, "the raw snapshot still has every child; only buildSessionIndex filters the display");
+  assert.deepEqual(summarizeSessions(rows), { total: 15, running: 12, active: 14, leadKind: "error", state: "error", idle: 1 }, "the raw snapshot still has every child; unified needs_review is active, error is the raw lead; only buildSessionIndex filters the display");
   assert.deepEqual(summarizeSessions(w1.visibleRows), w1.summaryAll);
   for (const row of w1.visibleRows) {
     assert.equal(isChildSession(row), false, `${row.id} is top-level`);
@@ -243,7 +243,7 @@ test("R72 source exclusion: buildSessionIndex drops every child shape unconditio
   assert.deepEqual(offRemote.visibleRows.map((row) => row.id), ["remote-top"], "remote workspace lists only its own top-level session; cross-host children are excluded");
   assert.deepEqual(ids(offRemote.listedTree.roots), ["remote-top"]);
   assert.deepEqual(offRemote.listedTree.roots[0].children, []);
-  assert.deepEqual(offRemote.summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", idle: 0 });
+  assert.deepEqual(offRemote.summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", state: "running", idle: 0 });
   assert.equal(offRemote.unlistedIdle, 0);
 
   // Search never digs a child out of the snapshot, even when its title is unique.
@@ -259,7 +259,7 @@ test("R72 source exclusion: buildSessionIndex drops every child shape unconditio
         assert.equal(node.depth, 0);
         assert.deepEqual(node.children, []);
       }
-      assert.deepEqual(view.summaryMatched, { total: 0, running: 0, active: 0, leadKind: null, idle: 0 });
+      assert.deepEqual(view.summaryMatched, { total: 0, running: 0, active: 0, leadKind: null, state: "done", idle: 0 });
     }
     assert.ok(!hit.views.has(W_CROSS), `search ${term}: child-only workspace never appears`);
   }
@@ -276,8 +276,8 @@ test("R72 source exclusion: buildSessionIndex drops every child shape unconditio
   assert.equal(doneHit.titleHit, true);
   assert.deepEqual(doneHit.titleMatches.map((row) => row.id), ["top-done"]);
   assert.deepEqual(ids(doneHit.matchedTree.roots), ["top-done"]);
-  assert.deepEqual(doneHit.summaryMatched, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 });
-  assert.deepEqual(doneHit.summaryAll, { total: 3, running: 1, active: 1, leadKind: "running", idle: 1 });
+  assert.deepEqual(doneHit.summaryMatched, { total: 1, running: 0, active: 0, leadKind: null, state: "done", idle: 1 });
+  assert.deepEqual(doneHit.summaryAll, { total: 3, running: 1, active: 2, leadKind: "running", state: "running", idle: 1 });
   assert.equal(doneHit.unlistedIdleInOwnSearch, 0, "the only done top-level row is the matched one");
   assert.deepEqual(ids(doneHit.searchListedTree.roots), ["sibling-run", "parent", "top-done"]);
   assert.equal(doneHit.withIdleTree.roots.some((node) => node.children.length > 0), false);
@@ -285,12 +285,12 @@ test("R72 source exclusion: buildSessionIndex drops every child shape unconditio
   const parentHit = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: ["父编排"] }).views.get(W1);
   assert.ok(parentHit);
   assert.deepEqual(parentHit.titleMatches.map((row) => row.id), ["parent"]);
-  assert.deepEqual(parentHit.summaryMatched, { total: 1, running: 0, active: 0, leadKind: null, idle: 0 }, "parent official attention counts as one matched top-level session, not as active or idle");
+  assert.deepEqual(parentHit.summaryMatched, { total: 1, running: 0, active: 1, leadKind: "needs_review", state: "needs_review", idle: 0 }, "parent needs_review counts as one matched active top-level session, not as running or idle");
   assert.deepEqual(ids(parentHit.searchListedTree.roots), ["sibling-run", "parent"], "workspace-own search lists non-done top-level rows only");
 
   const runningHit = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: ["同级运行"] }).views.get(W1);
   assert.ok(runningHit);
-  assert.deepEqual(runningHit.summaryMatched, { total: 1, running: 1, active: 1, leadKind: "running", idle: 0 });
+  assert.deepEqual(runningHit.summaryMatched, { total: 1, running: 1, active: 1, leadKind: "running", state: "running", idle: 0 });
 
   // Background preference still applies only to top-level rows; a background
   // child of a listed parent stays excluded, a background top-level session joins.
@@ -299,7 +299,7 @@ test("R72 source exclusion: buildSessionIndex drops every child shape unconditio
   const w1On = on.views.get(W1);
   assert.ok(w1On);
   assert.deepEqual(w1On.visibleRows.map((row) => row.id).sort(), ["parent", "sibling-run", "top-bg", "top-done"].sort());
-  assert.deepEqual(w1On.summaryAll, { total: 4, running: 2, active: 2, leadKind: "running", idle: 1 });
+  assert.deepEqual(w1On.summaryAll, { total: 4, running: 2, active: 3, leadKind: "running", state: "running", idle: 1 });
   assert.equal(w1On.visibleRows.some((row) => row.id === "bg-child"), false, "a background sub-session is never promoted to a visible row");
   assert.deepEqual(ids(w1On.withIdleTree.roots), ["top-bg", "sibling-run", "parent", "top-done"], "running rows sort by recent activity, then attention, then done");
   for (const root of w1On.withIdleTree.roots) {
@@ -307,7 +307,7 @@ test("R72 source exclusion: buildSessionIndex drops every child shape unconditio
     assert.equal(root.children.length, 0);
   }
   assert.deepEqual(on.views.get(W_REMOTE).visibleRows.map((row) => row.id), ["remote-top"], "cross-host child workspace lists only its own top-level session");
-  assert.deepEqual(on.views.get(W_REMOTE).summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", idle: 0 });
+  assert.deepEqual(on.views.get(W_REMOTE).summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", state: "running", idle: 0 });
   assert.equal(on.views.get(W_CROSS), undefined, "a child-only workspace stays empty even with the background preference on");
 });
 
@@ -353,7 +353,7 @@ test("R72 archive protection: parent cascade impact still counts every archived 
   assert.deepEqual(view.visibleRows.map((row) => row.id), ["archive-parent"], "all eight child rows are excluded from the display, including background, open-tab and label-only rows");
   assert.deepEqual(ids(view.listedTree.roots), ["archive-parent"]);
   assert.deepEqual(view.listedTree.roots[0].children, []);
-  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, idle: 0 }, "the parent's official attention row is the only counted session");
+  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 1, leadKind: "needs_review", state: "needs_review", idle: 0 }, "the parent's unified needs_review row is the only counted session");
   assert.equal(view.unlistedIdle, 0);
 
   // Raw rows are still passed whole to the daemon-faithful cascade predictor:

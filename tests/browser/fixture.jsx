@@ -12,7 +12,7 @@ import { AnchorMenu } from '../../client/anchor-menu';
 import { controls, SidebarViewFrame, theme } from 'browser-test-host';
 import { registerRenameRpcExecutor } from '../../client/rename-rpc-pool.ts';
 import { renameSessionRpc } from '../../shared/contracts.ts';
-import { HOST_RESOURCES_POOL_KEY } from '../../client/host-resource-monitor.ts';
+import { registerSidebarTopSlot } from '../../shared/sidebar-top-slot.ts';
 
 const record = (api) => (def) => { controls.registrations.push({ api, def }); return () => {}; };
 const client = {
@@ -112,69 +112,37 @@ window.fixture.mountAnchorMenu = ({ anchor, width = 184, height = 140, label = '
 window.fixture.updateAnchorMenu = window.fixture.mountAnchorMenu;
 
 /**
- * R149: emulate the cross-host-orchestrator client contribution pool. CHO registers one
- * read-only get-host-resources executor per connected host under the shared Symbol.for key;
- * the real RWS mobile bar discovers those executors and degrades silently when a host has none.
- * Passing no entry (or calling clearHostResources) simulates CHO not being installed.
+ * R164: emulate independent plugins publishing through the shared Symbol.for sidebar-top-slot
+ * registry (the exact contract cross-host-orchestrator v0.12.0 uses). RWS owns none of these
+ * components and only consumes whatever the registry currently exposes.
+ *   spec = { id, order?, text?, throws? }
  */
-window.fixture.hostResourceSpecs = {};
-window.fixture.hostResourceCalls = [];
-window.fixture.hostResourceViewCalls = [];
-window.fixture.hostResourceControlCalls = [];
-window.fixture.installHostResources = (specs) => {
-  window.fixture.hostResourceSpecs = specs ?? {};
-  window.fixture.hostResourceCalls = [];
-  window.fixture.hostResourceViewCalls = [];
-  window.fixture.hostResourceControlCalls = [];
-  const pool = new Map();
-  for (const serverId of Object.keys(window.fixture.hostResourceSpecs)) {
-    const spec = window.fixture.hostResourceSpecs[serverId];
-    const entry = {
-      serverId,
-      invoke: async () => {
-        window.fixture.hostResourceCalls.push({ serverId });
-        const live = window.fixture.hostResourceSpecs[serverId];
-        if (!live) throw new Error('cross-host-orchestrator unavailable');
-        if (live.delayMs) await new Promise((resolve) => setTimeout(resolve, live.delayMs));
-        if (live.reject) throw new Error(live.reject);
-        const value = live.snapshot !== undefined ? live.snapshot : live;
-        return JSON.parse(JSON.stringify(value));
-      },
-    };
-    // R151: upgraded CHO entries also expose the read-only view and controller-only
-    // control RPCs on the SAME pool entry. Old CHO entries simply omit both.
-    if (spec && ('view' in spec || 'viewReject' in spec || 'supportsView' in spec)) {
-      entry.invokeView = async () => {
-        window.fixture.hostResourceViewCalls.push({ serverId });
-        const live = window.fixture.hostResourceSpecs[serverId];
-        if (!live) throw new Error('cross-host-orchestrator unavailable');
-        if (live.viewDelayMs) await new Promise((resolve) => setTimeout(resolve, live.viewDelayMs));
-        if (live.viewReject) throw new Error(live.viewReject);
-        if (live.view === undefined) throw new Error('plugin RPC cross-host-orchestrator.get-orchestrator-view not found');
-        const value = typeof live.view === 'function' ? await live.view() : live.view;
-        return JSON.parse(JSON.stringify(value));
-      };
-    }
-    if (spec && ('control' in spec || 'controlReject' in spec || 'supportsControl' in spec)) {
-      entry.invokeControl = async (input) => {
-        window.fixture.hostResourceControlCalls.push({ serverId, input: JSON.parse(JSON.stringify(input)) });
-        const live = window.fixture.hostResourceSpecs[serverId];
-        if (!live) throw new Error('cross-host-orchestrator unavailable');
-        if (live.controlDelayMs) await new Promise((resolve) => setTimeout(resolve, live.controlDelayMs));
-        if (live.controlReject) throw new Error(live.controlReject);
-        if (typeof live.control !== 'function') throw new Error('plugin RPC cross-host-orchestrator.set-scheduler-control not found');
-        const value = await live.control(input);
-        return JSON.parse(JSON.stringify(value));
-      };
-    }
-    pool.set(Symbol(serverId), entry);
+const topSlotCleanups = [];
+window.fixture.installTopSlot = (specs = []) => {
+  window.fixture.clearTopSlot();
+  for (const spec of Array.isArray(specs) ? specs : []) {
+    const Component = spec.throws
+      ? () => { throw new Error(spec.throws === true ? `r164 hostile contribution ${spec.id}` : String(spec.throws)); }
+      : ({ hosts, theme, layout }) => (
+          <div
+            data-top-slot={spec.id}
+            data-slot-hosts={hosts.map((host) => `${host.serverId}:${host.label}:${host.status}`).join('|')}
+            data-slot-compact={layout?.compact ? '1' : '0'}
+            data-slot-platform={layout?.platform ?? ''}
+            data-slot-surface0={theme?.colors?.surface0 ?? ''}
+            style={{ height: 28, display: 'flex', alignItems: 'center', paddingLeft: 10 }}
+          >
+            {spec.text ?? spec.id}
+          </div>
+        );
+    topSlotCleanups.push(registerSidebarTopSlot({
+      id: spec.id,
+      ...(typeof spec.order === 'number' ? { order: spec.order } : {}),
+      Component,
+    }));
   }
-  globalThis[HOST_RESOURCES_POOL_KEY] = pool;
+  return topSlotCleanups.length;
 };
-window.fixture.clearHostResources = () => {
-  delete globalThis[HOST_RESOURCES_POOL_KEY];
-  window.fixture.hostResourceSpecs = {};
-  window.fixture.hostResourceCalls = [];
-  window.fixture.hostResourceViewCalls = [];
-  window.fixture.hostResourceControlCalls = [];
+window.fixture.clearTopSlot = () => {
+  while (topSlotCleanups.length > 0) topSlotCleanups.pop()();
 };

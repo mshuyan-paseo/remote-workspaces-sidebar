@@ -45,7 +45,7 @@ test("R-ShowAllIdle model: default listedTree stays non-idle; additive withIdleT
     assert.equal(sessionStateBucket(rows.find((row) => row.id === id)), "done");
     assert.ok(ids(view.withIdleTree.roots).includes(id));
   }
-  assert.deepEqual(view.summaryAll, { total: 6, running: 1, active: 1, leadKind: "running", idle: 4 });
+  assert.deepEqual(view.summaryAll, { total: 6, running: 1, active: 2, leadKind: "running", state: "running", idle: 4 });
   assert.equal(view.unlistedIdle, 4);
   assert.equal(view.unlistedIdleInOwnSearch, 4);
   assert.deepEqual(summarizeSessions(rows), view.summaryAll, "viewing idle rows does not synthesize extra states or alter counts");
@@ -69,7 +69,7 @@ test("R-ShowAllIdle model: R72 withIdleTree lists only top-level sessions (no ch
   assert.equal(view.withIdleTree.roots[0].depth, 0);
   assert.deepEqual(view.withIdleTree.roots[0].children, [], "查看全部 never reveals or nests running/done sub-sessions");
   assert.equal(flatten(view.withIdleTree.roots).length, 1, "only the top-level session is reachable; children are not duplicated as promoted or nested rows");
-  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 }, "counts/totals exclude both children; running child never adds an active numerator");
+  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, state: "done", idle: 1 }, "counts/totals exclude both children; running child never adds an active numerator");
   assert.equal(view.unlistedIdle, 1);
 
   const searching = buildSessionIndex([makeRow("idle-hit", { title: "发布检查空闲" }), makeRow("idle-other", { title: "普通空闲" })], { ...NO_BG, searchTerms: ["发布"] }).views.get(W1);

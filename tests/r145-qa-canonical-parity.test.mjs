@@ -100,7 +100,7 @@ test("R145 canonical parity: real fixture digest + 42/42 exact projectQaReview m
       assert.ok(row, `${vector.id}@${item.now}: row remains usable`);
       assert.equal(row.workbenchReviewStatus, undefined, `${vector.id}@${item.now}: encoder never emits an invalid sentinel`);
       assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, null, item.now)[0]),
-        item.expected?.actionable ? "needs_input" : "running", `${vector.id}@${item.now}: light promotion parity`);
+    item.expected?.actionable ? "needs_confirm" : "running", `${vector.id}@${item.now}: light promotion parity`);
       assert.equal(getterHits, 0, `${vector.id}@${item.now}: zero side effects across complete/light paths`);
     }
   }

@@ -131,7 +131,7 @@ test("session-model: encoded group round-trips every list field and rejects malf
   }
 });
 
-test("session-model: reduced official buckets and the six official labels replace the self-written mapping", () => {
+test("session-model: reduced official buckets map through the shared six-state machine to unified states and labels", () => {
   for (const row of [
     makeRow("closed", { status: "closed" }),
     makeRow("idle", { status: "idle" }),
@@ -141,8 +141,8 @@ test("session-model: reduced official buckets and the six official labels replac
     makeRow("future-reason-read", { status: "closed", requiresAttention: false, attentionReason: "waiting_for_review" }),
   ]) {
     assert.equal(sessionStateBucket(row), "done", `${row.id}: official done`);
-    assert.equal(sessionStatusLabel(row), "空闲");
-    assert.ok(!/出错|失败|结束|完成|关闭|error|done|有新结果/i.test(sessionStatusLabel(row)));
+    assert.equal(sessionStatusLabel(row), "已完成");
+    assert.ok(!/空闲|有新结果|待确认|出错|失败|error|attention/i.test(sessionStatusLabel(row)));
   }
   // needs_input: permission reason (even without requiresAttention) or pending approval in complete data.
   for (const row of [
@@ -150,8 +150,8 @@ test("session-model: reduced official buckets and the six official labels replac
     makeRow("permission-reason-only", { status: "closed", requiresAttention: false, attentionReason: "permission" }),
     makeRow("permission-over-error", { status: "error", requiresAttention: true, attentionReason: "permission" }),
   ]) {
-    assert.equal(sessionStateBucket(row), "needs_input", row.id);
-  assert.equal(sessionStatusLabel(row), "待查看");
+    assert.equal(sessionStateBucket(row), "needs_confirm", row.id);
+    assert.equal(sessionStatusLabel(row), "待确认");
   }
   // failed: only an unread error (requiresAttention=true && reason=error); a read error is official done.
   for (const row of [
@@ -160,7 +160,7 @@ test("session-model: reduced official buckets and the six official labels replac
     makeRow("unread-error-closed", { status: "closed", requiresAttention: true, attentionReason: "error" }),
     makeRow("unread-error-over-running", { status: "running", requiresAttention: true, attentionReason: "error" }),
   ]) {
-    assert.equal(sessionStateBucket(row), "failed", row.id);
+    assert.equal(sessionStateBucket(row), "error", row.id);
     assert.equal(sessionStatusLabel(row), "出错");
   }
   assert.equal(sessionStateBucket(makeRow("read-error-no-reason", { status: "error", requiresAttention: false })), "done");
@@ -173,7 +173,7 @@ test("session-model: reduced official buckets and the six official labels replac
     assert.equal(sessionStateBucket(row), "running", row.id);
     assert.equal(sessionStatusLabel(row), "运行中");
   }
-  // attention: generic requiresAttention (finished or unknown future reason) after running/waiting; 有新结果.
+  // attention -> unified needs_review: finished unread after running/waiting; green 待查看.
   for (const row of [
     makeRow("finished-idle", { status: "idle", requiresAttention: true, attentionReason: "finished" }),
     makeRow("finished-closed", { status: "closed", requiresAttention: true, attentionReason: "finished" }),
@@ -181,8 +181,8 @@ test("session-model: reduced official buckets and the six official labels replac
     makeRow("legacy-no-reason", { status: "closed", requiresAttention: true, attentionReason: null }),
     makeRow("unknown-future-reason", { status: "idle", requiresAttention: true, attentionReason: "waiting_for_review" }),
   ]) {
-    assert.equal(sessionStateBucket(row), "attention", row.id);
-    assert.equal(sessionStatusLabel(row), "有新结果");
+    assert.equal(sessionStateBucket(row), "needs_review", row.id);
+    assert.equal(sessionStatusLabel(row), "待查看");
   }
   assert.equal(sessionStateBucket(makeRow("reason-only-finished", { status: "idle", requiresAttention: false, attentionReason: "finished" })), "done");
   assert.equal(sessionStateBucket(makeRow("error-reason-no-flag", { status: "closed", requiresAttention: false, attentionReason: "error" })), "done");
@@ -210,17 +210,17 @@ test("session-model: reduced public backgroundWork waiting follows official prec
   const reasonError = makeRow("reason-error-busy", { status: "idle", requiresAttention: true, attentionReason: "error", backgroundWork: { count: 3 } });
   const running = makeRow("running-busy", { status: "running", backgroundWork: { count: 3 } });
   const runningUnread = makeRow("running-unread-busy", { status: "running", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 1 } });
-  assert.equal(sessionStateBucket(permission), "needs_input");
+  assert.equal(sessionStateBucket(permission), "needs_confirm");
   assert.equal(sessionStateBucket(lifecycleError), "waiting", "official: lifecycle error without an unread error notice is not failed; its running background work is waiting");
-  assert.equal(sessionStateBucket(reasonError), "failed");
+  assert.equal(sessionStateBucket(reasonError), "error");
   assert.equal(sessionStateBucket(running), "running");
   assert.equal(sessionStateBucket(runningUnread), "running");
   for (const row of [permission, lifecycleError, reasonError, running, runningUnread]) {
     assert.equal(sessionIsListed(row), true, `${row.id}: official non-done buckets are listed`);
-    assert.equal(sessionIsUnreadLimited(row), false, `${row.id}: only attention is limited`);
+    assert.equal(sessionIsUnreadLimited(row), false, `${row.id}: only unified needs_review is limited`);
   }
   assert.equal(sessionStateBucket(makeRow("idle-zero", { status: "idle", backgroundWork: { count: 0 } })), "done");
-  assert.equal(sessionStateBucket(makeRow("unread-zero", { status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 0 } })), "attention");
+  assert.equal(sessionStateBucket(makeRow("unread-zero", { status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 0 } })), "needs_review");
   assert.equal(sessionStateBucket(makeRow("initializing-zero", { status: "initializing", backgroundWork: { count: 0 } })), "done");
   assert.equal(sessionStateBucket(makeRow("closed-zero", { status: "closed", backgroundWork: { count: 0 } })), "done");
 
@@ -240,10 +240,10 @@ test("session-model: reduced public backgroundWork waiting follows official prec
   ];
   const view = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [] }).views.get(wsKey("h1", "w1"));
   const expectedListed = ["permissionOld", "errorOld", "runningOld", "runningBusy", "waitingWarm", "waitingUnread", "waitingOld", "newUnread"];
-  assert.deepEqual(ids(view.listedTree.roots), expectedListed, "official priority: needs_input > failed > running > waiting > attention; done omitted");
+  assert.deepEqual(ids(view.listedTree.roots), expectedListed, "unified priority: needs_confirm > error > running > waiting > needs_review; done omitted");
   const capped = allocateVisibleRoots(view.listedTree, false);
   assert.deepEqual(ids(capped.roots), expectedListed);
-  assert.equal(capped.hiddenCount, 0, "only one attention root, under the five-slot threshold");
+  assert.equal(capped.hiddenCount, 0, "only one needs_review root, under the five-slot threshold");
   const waitingParent = makeRow("waitingParent", { status: "idle", lastActivityAt: at(300) });
   // R72: the reduced-waiting row is exercised as a top-level session; a child
   // row would be dropped by the index before any bucket is shown.
@@ -254,18 +254,18 @@ test("session-model: reduced public backgroundWork waiting follows official prec
   assert.deepEqual(ids(familyTree.roots), ["waitingSolo"], "official waiting is its own backgroundWork; the idle parent is not derived waiting and stays an unlisted done row");
   assert.equal(familyTree.roots[0].depth, 0);
   assert.equal(familyTree.roots[0].exempt, true);
-  assert.deepEqual(summarizeSessions(rows), { total: 18, running: 2, active: 7, leadKind: "needs_input", idle: 10 });
-  assert.deepEqual(view.summaryAll, { total: 18, running: 2, active: 7, leadKind: "needs_input", idle: 10 });
+  assert.deepEqual(summarizeSessions(rows), { total: 18, running: 2, active: 8, leadKind: "needs_confirm", state: "needs_confirm", idle: 10 });
+  assert.deepEqual(view.summaryAll, { total: 18, running: 2, active: 8, leadKind: "needs_confirm", state: "needs_confirm", idle: 10 });
   assert.equal(view.unlistedIdle, 10);
   assert.deepEqual(summarizeSessions([
     makeRow("idle-bg", { status: "idle", backgroundWork: { count: 2 } }),
     makeRow("running-bg", { status: "running", backgroundWork: { count: 3 } }),
     makeRow("running-unread-bg", { status: "running", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 1 } }),
     makeRow("failed-bg", { status: "error", requiresAttention: true, attentionReason: "error", backgroundWork: { count: 1 } }),
-  ]), { total: 4, running: 2, active: 4, leadKind: "failed", idle: 0 });
+  ]), { total: 4, running: 2, active: 4, leadKind: "error", state: "error", idle: 0 });
 });
 
-test("session-model: official priority needs_input, failed, running, waiting, attention, done with recent activity inside a bucket", () => {
+test("session-model: unified priority needs_confirm, error, running, waiting, needs_review, done with recent activity inside a state", () => {
   const rows = [
     makeRow("initDone", { status: "initializing", lastActivityAt: at(4) }),
     makeRow("closedDone", { status: "closed", lastActivityAt: at(3) }),
@@ -280,10 +280,10 @@ test("session-model: official priority needs_input, failed, running, waiting, at
   ];
   const tree = buildSessionTree(rows);
   assert.deepEqual(ids(tree.roots), ["needsOld", "failedOld", "runningOld", "runningBusy", "waitingOld", "attentionRecent", "doneNewest", "closedDone", "initDone", "readErrorDone"]);
-  assert.deepEqual(tree.summary, { total: 10, running: 2, active: 5, leadKind: "needs_input", idle: 4 });
+  assert.deepEqual(tree.summary, { total: 10, running: 2, active: 6, leadKind: "needs_confirm", state: "needs_confirm", idle: 4 });
 });
 
-test("session-model: summary counts only official active buckets and keeps running true running only", () => {
+test("session-model: summary counts every non-done unified state as active, keeps running true running only, and includes needs_review", () => {
   const rows = [
     makeRow("a", { status: "running" }),
     makeRow("b", { status: "running", requiresAttention: true, attentionReason: "finished" }),
@@ -292,8 +292,8 @@ test("session-model: summary counts only official active buckets and keeps runni
     makeRow("e", { status: "running", requiresAttention: true, attentionReason: "error" }),
     makeRow("f", { status: "idle", requiresAttention: true, attentionReason: "permission" }),
   ];
-  assert.deepEqual(summarizeSessions(rows), { total: 6, running: 2, active: 4, leadKind: "needs_input", idle: 1 });
-  assert.deepEqual(summarizeSessions([]), { total: 0, running: 0, active: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(summarizeSessions(rows), { total: 6, running: 2, active: 5, leadKind: "needs_confirm", state: "needs_confirm", idle: 1 });
+  assert.deepEqual(summarizeSessions([]), { total: 0, running: 0, active: 0, leadKind: null, state: "done", idle: 0 });
 });
 
 test("session-model: twenty closed finished-unread results stay inside the five-row cap; active rows remain listed and done rows are omitted", () => {
@@ -304,12 +304,12 @@ test("session-model: twenty closed finished-unread results stay inside the five-
   const tree = view.listedTree;
   assert.equal(tree.roots.length, 20);
   assert.equal(view.visibleRows.length, 27);
-  assert.deepEqual(summarizeSessions(rows), { total: 27, running: 0, active: 0, leadKind: null, idle: 7 });
-  assert.deepEqual(view.summaryAll, { total: 27, running: 0, active: 0, leadKind: null, idle: 7 });
+  assert.deepEqual(summarizeSessions(rows), { total: 27, running: 0, active: 20, leadKind: "needs_review", state: "needs_review", idle: 7 });
+  assert.deepEqual(view.summaryAll, { total: 27, running: 0, active: 20, leadKind: "needs_review", state: "needs_review", idle: 7 });
   assert.equal(view.unlistedIdle, 7);
   for (const node of tree.roots) {
-    assert.equal(sessionStateBucket(node.row), "attention");
-    assert.equal(sessionStatusLabel(node.row), "有新结果");
+    assert.equal(sessionStateBucket(node.row), "needs_review");
+    assert.equal(sessionStatusLabel(node.row), "待查看");
     assert.equal(node.exempt, false);
   }
   const capped = allocateVisibleRoots(tree, false);
@@ -328,11 +328,11 @@ test("session-model: twenty closed finished-unread results stay inside the five-
   const actionableTree = actionableView.listedTree;
   const visible = allocateVisibleRoots(actionableTree, false);
   assert.deepEqual(ids(visible.roots).slice(0, 2), ["closedPermission", "closedUnreadError"]);
-  assert.equal(sessionStatusLabel(actionableTree.roots[0].row), "待查看");
+  assert.equal(sessionStatusLabel(actionableTree.roots[0].row), "待确认");
   assert.equal(sessionStatusLabel(actionableTree.roots[1].row), "出错");
   assert.equal(visible.roots.length, 7);
   assert.equal(visible.hiddenCount, 15);
-  assert.deepEqual(actionableView.summaryAll, { total: 29, running: 0, active: 2, leadKind: "needs_input", idle: 7 });
+  assert.deepEqual(actionableView.summaryAll, { total: 29, running: 0, active: 22, leadKind: "needs_confirm", state: "needs_confirm", idle: 7 });
   assert.equal(actionableView.unlistedIdle, 7);
 });
 
@@ -352,13 +352,13 @@ test("session-model: R72 excludes a running child of an idle parent from lists a
   }
   assert.equal(sessionStateBucket(parent), "done");
   assert.equal(sessionStateBucket(child), "running", "official status of the raw child row itself is unchanged");
-  assert.deepEqual(view.summaryAll, { total: 7, running: 0, active: 0, leadKind: null, idle: 7 }, "the running child adds neither active nor total; the 7 top-level done rows remain");
+  assert.deepEqual(view.summaryAll, { total: 7, running: 0, active: 0, leadKind: null, state: "done", idle: 7 }, "the running child adds neither active nor total; the 7 top-level done rows remain");
   assert.equal(view.unlistedIdle, 7);
   const all = buildSessionTree(rows);
   const forestParent = all.roots.find((node) => node.row.id === "parent");
   assert.ok(forestParent, "generic forest builder without the display index filter still nests raw rows by parent pointers only");
   assert.deepEqual(ids(forestParent.children), ["child"]);
-  assert.deepEqual(all.summary, { total: 8, running: 1, active: 1, leadKind: "running", idle: 7 });
+  assert.deepEqual(all.summary, { total: 8, running: 1, active: 1, leadKind: "running", state: "running", idle: 7 });
 });
 test("session-model: blank titles fall back to 未命名会话 and relative times bucket deterministically", () => {
   assert.equal(UNTITLED_SESSION_LABEL, "未命名会话");
@@ -431,7 +431,7 @@ test("session-model: R72 drops children of hidden, archived, other-workspace and
   assert.deepEqual(shownW1.visibleRows.map((row) => row.id), ["hiddenParent"]);
   assert.deepEqual(ids(shownW1.listedTree.roots), ["hiddenParent"]);
   assert.deepEqual(shownW1.listedTree.roots[0].children, []);
-  assert.deepEqual(shownW1.summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", idle: 0 });
+  assert.deepEqual(shownW1.summaryAll, { total: 1, running: 1, active: 1, leadKind: "running", state: "running", idle: 0 });
   for (const childId of ["hiddenChild", "otherWsChild", "archivedChild", "crossChild"]) {
     assert.ok(!shownW1.visibleRows.some((row) => row.id === childId), `${childId} never becomes a visible row even with background sessions on`);
   }
@@ -502,7 +502,7 @@ test("session-model: background sessions are hidden by default and search hits t
   assert.deepEqual(hitW1.titleMatches.map((row) => row.id), ["normal"]);
   assert.deepEqual(ids(hitW1.matchedTree.roots), ["normal"]);
   assert.equal(hitW1.summaryMatched.total, 1);
-  assert.deepEqual(hitW1.summaryMatched, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 }, "a title-matched idle row is shown through the search exception");
+  assert.deepEqual(hitW1.summaryMatched, { total: 1, running: 0, active: 0, leadKind: null, state: "done", idle: 1 }, "a title-matched idle row is shown through the search exception");
   assert.equal(hitW1.summaryAll.total, 3, "the unfiltered summary is still available to the workspace row");
 
   const fallbackHit = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: ["未命名"] });
@@ -540,7 +540,7 @@ test("session-model: unchanged workspaces keep view identity when one session ch
   assert.equal(third.views.get(wsKey("h1", "w2")), first.views.get(wsKey("h1", "w2")), "other workspaces keep identity");
   assert.deepEqual(ids(w1.listedTree.roots), ["a", "b"]);
   assert.equal(w1.summaryAll.running, 1);
-  assert.deepEqual(w1.summaryAll, { total: 2, running: 1, active: 1, leadKind: "running", idle: 0 });
+  assert.deepEqual(w1.summaryAll, { total: 2, running: 1, active: 2, leadKind: "running", state: "running", idle: 0 });
   const nodeBAfter = w1.listedTree.roots.find((node) => node.row.id === "b");
   assert.equal(nodeBAfter, nodeB, "an unchanged row node is reused inside the rebuilt workspace");
   const nodeA = w1.listedTree.roots.find((node) => node.row.id === "a").row;

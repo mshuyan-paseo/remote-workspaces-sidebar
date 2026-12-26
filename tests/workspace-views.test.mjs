@@ -14,6 +14,7 @@ import {
   isVisibleWorkspace,
   matchesWorkspaceQuery,
   partitionWorkspaceGroups,
+  toUnifiedWorkspaceIndicator,
   unknownHostSummary,
   workspaceGroupKeys,
 } from "../client/tree-model.ts";
@@ -100,12 +101,15 @@ function legacyViews(workspaces, prefs, terms) {
     statusGroups: query()(workspaces, {
       where: (ws) => visible(ws) && !ws.pinnedAt,
       orderBy: order,
-      groupBy: (ws) => ({ key: ws.indicator, title: ws.indicator }),
+      groupBy: (ws) => {
+        const state = toUnifiedWorkspaceIndicator(ws.indicator);
+        return { key: state, title: state };
+      },
     }),
     projectIndicatorGroups: query()(workspaces, {
-      where: (ws) => visible(ws) && ws.indicator !== "done",
+      where: (ws) => visible(ws) && toUnifiedWorkspaceIndicator(ws.indicator) !== "done",
       orderBy: severity,
-      groupBy: (ws) => ({ key: ws.project.key, title: ws.indicator }),
+      groupBy: (ws) => ({ key: ws.project.key, title: toUnifiedWorkspaceIndicator(ws.indicator) }),
     }),
   };
 }
@@ -139,8 +143,8 @@ test("the merged single projection yields the same five views as the former five
   );
   assert.equal("activePinnedCount" in views, false, "old workspace-count fields are deleted; headers sum sessions instead");
   assert.equal("pinnedIndicator" in views, false);
-  assert.equal(indicatorSummary(views.projectIndicatorGroups).get("srv_a:project:a1").title, "needs_input");
-  assert.equal(indicatorSummary(views.projectIndicatorGroups).get("srv_a:project:a2").title, "failed", "pinned active workspaces still feed native project severity");
+  assert.equal(indicatorSummary(views.projectIndicatorGroups).get("srv_a:project:a1").title, "needs_confirm");
+  assert.equal(indicatorSummary(views.projectIndicatorGroups).get("srv_a:project:a2").title, "error", "pinned active workspaces still feed normalized project severity");
 });
 
 test("the merged projection keeps its results when the search changes", () => {

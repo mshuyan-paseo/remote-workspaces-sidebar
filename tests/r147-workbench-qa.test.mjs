@@ -752,21 +752,21 @@ test("R147 decode: workbenchReview summaries are strictly validated at the bound
   const legacy41 = { source: "legacy", items: Array.from({ length: 41 }, () => ({ unreadAssistant: true, awaitingExpiresAt: null })) };
   assert.ok(qa.parseWorkbenchReviewSummary(legacy41), "legacy 41-item summary accepted");
   assert.deepEqual({ ...qa.workbenchReviewStatusFromSummary(legacy41, NOW) }, { actionable: true, pendingCount: 0, unreadCount: 41, actionableCount: 41, earliestExpiresAt: null });
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([sessionModel.decodeSessionSnapshot(JSON.stringify({ ...base, workbenchReview: legacy41 }))], null, null, NOW)[0]), "needs_input");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([sessionModel.decodeSessionSnapshot(JSON.stringify({ ...base, workbenchReview: legacy41 }))], null, null, NOW)[0]), "needs_confirm");
   const parses = qa.parseWorkbenchReviewSummary({ source: "qa-v1", items: [{ unreadAssistant: false, awaitingExpiresAt: 7 }] });
   assert.deepEqual(parses, { source: "qa-v1", items: [{ unreadAssistant: false, awaitingExpiresAt: 7 }] });
 });
 
-test("R147 decorate: any orange/blue actionable review promotes to official needs_input; expiry falls back to the original official bucket unless unreadAssistant keeps it orange", () => {
+test("R147/R165 decorate: any actionable review promotes a main session to unified needs_confirm; expiry falls back to the underlying unified state unless unreadAssistant keeps it orange", () => {
   const awaitingDoc = qaDoc({ review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: false, awaitingExpiresAt: NOW + 5000 })] }) });
   const completeAwaiting = completeAgent("a1", { status: "idle", requiresAttention: false, metadata: withQa(awaitingDoc) });
   const row = toRows([lightAgent("h1", "w1", "a1", { status: "idle", metadata: withQa(awaitingDoc) })])[0];
   const promotedComplete = sessionModel.decorateSessionStates([row], new Map([[official.agentStateKey("h1", "a1"), completeAwaiting]]), null, NOW);
-  assert.equal(sessionModel.sessionStateBucket(promotedComplete[0]), "needs_input");
-  assert.equal(sessionModel.sessionStatusLabel(promotedComplete[0]), "待查看");
-  assert.equal(sessionModel.sessionIsListed(promotedComplete[0]), true, "promoted official needs_input is always listed");
-  assert.deepEqual({ ...sessionModel.summarizeSessions(promotedComplete) }, { total: 1, running: 0, active: 1, leadKind: "needs_input", idle: 0 });
-  const visuals = treeModel.indicatorVisual("needs_input", { surface0: "#ffffff", surface1: "#f4f4f5", surface2: "#e4e4e7", border: "#d4d4d8", foreground: "#09090b", foregroundMuted: "#71717a", accent: "#16a34a", accentForeground: "#ffffff", statusSuccess: "#22c55e", statusWarning: "#d97706", statusDanger: "#dc2626" });
+  assert.equal(sessionModel.sessionStateBucket(promotedComplete[0]), "needs_confirm");
+  assert.equal(sessionModel.sessionStatusLabel(promotedComplete[0]), "待确认");
+  assert.equal(sessionModel.sessionIsListed(promotedComplete[0]), true, "promoted needs_confirm is always listed");
+  assert.deepEqual({ ...sessionModel.summarizeSessions(promotedComplete) }, { total: 1, running: 0, active: 1, leadKind: "needs_confirm", state: "needs_confirm", idle: 0 });
+  const visuals = treeModel.indicatorVisual("needs_confirm", { surface0: "#ffffff", surface1: "#f4f4f5", surface2: "#e4e4e7", border: "#d4d4d8", foreground: "#09090b", foregroundMuted: "#71717a", accent: "#16a34a", accentForeground: "#ffffff", statusSuccess: "#22c55e", statusWarning: "#d97706", statusDanger: "#dc2626" });
   assert.equal(visuals.color, "#d97706", "orange remains host theme.colors.statusWarning");
   assert.equal(visuals.glyphKind, "warning");
   // After awaiting expiry without unread the base official bucket returns.
@@ -778,16 +778,16 @@ test("R147 decorate: any orange/blue actionable review promotes to official need
   const unreadDoc = qaDoc({ review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true, awaitingExpiresAt: NOW + 5000 })] }) });
   const completeUnread = completeAgent("a1", { status: "idle", metadata: withQa(unreadDoc) });
   const rowUnread = toRows([lightAgent("h1", "w1", "a1", { status: "idle", metadata: withQa(unreadDoc) })])[0];
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([rowUnread], new Map([[official.agentStateKey("h1", "a1"), completeUnread]]), null, NOW)[0]), "needs_input");
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([rowUnread], new Map([[official.agentStateKey("h1", "a1"), completeUnread]]), null, NOW + 5000)[0]), "needs_input", "still orange after awaiting expires thanks to unreadAssistant");
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([rowUnread], new Map([[official.agentStateKey("h1", "a1"), completeUnread]]), null, NOW + 9_999_999)[0]), "needs_input");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([rowUnread], new Map([[official.agentStateKey("h1", "a1"), completeUnread]]), null, NOW)[0]), "needs_confirm");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([rowUnread], new Map([[official.agentStateKey("h1", "a1"), completeUnread]]), null, NOW + 5000)[0]), "needs_confirm", "still orange after awaiting expires thanks to unreadAssistant");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([rowUnread], new Map([[official.agentStateKey("h1", "a1"), completeUnread]]), null, NOW + 9_999_999)[0]), "needs_confirm");
 
   // Light-only pure unread (no complete data) promotes as well.
   const lightBlue = sessionModel.decodeSessionSnapshot(JSON.stringify({
     ...JSON.parse(sessionModel.encodeSessionGroup(lightAgent("h1", "w1", "a1", { status: "running" })).title),
     workbenchReview: { source: "qa-v1", items: [{ unreadAssistant: true, awaitingExpiresAt: null }] },
   }));
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([lightBlue], null, null, NOW)[0]), "needs_input");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([lightBlue], null, null, NOW)[0]), "needs_confirm");
 
   // Authority: stale/older light summary loses to live complete snapshot; invalid connection lets newer light win.
   const completeClear = completeAgent("a1", { status: "running", updatedAt: iso(NOW + 1000), metadata: withQa(qaDoc({ review: qaReview({ items: [] }) })) });
@@ -795,7 +795,7 @@ test("R147 decorate: any orange/blue actionable review promotes to official need
   const liveAuth = sessionModel.decorateSessionStates([lightActionable], new Map([[official.agentStateKey("h1", "a1"), completeClear]]), new Set(["h1"]), NOW);
   assert.equal(sessionModel.sessionStateBucket(liveAuth[0]), "running", "live complete snapshot authoritative over light review summary");
   const degradedAuth = sessionModel.decorateSessionStates([lightActionable], new Map([[official.agentStateKey("h1", "a1"), completeClear]]), new Set(), NOW);
-  assert.equal(sessionModel.sessionStateBucket(degradedAuth[0]), "needs_input", "invalid connection + strictly newer light summary wins");
+  assert.equal(sessionModel.sessionStateBucket(degradedAuth[0]), "needs_confirm", "invalid connection + strictly newer light summary wins");
   const olderLight = toRows([lightAgent("h1", "w1", "a1", { status: "running", updatedAt: iso(NOW - 2000), metadata: withQa(unreadDoc) })])[0];
   const oldDegraded = sessionModel.decorateSessionStates([olderLight], new Map([[official.agentStateKey("h1", "a1"), completeClear]]), new Set(), NOW);
   assert.equal(sessionModel.sessionStateBucket(oldDegraded[0]), "running", "degraded connection still trusts complete when it is not older");
@@ -804,37 +804,42 @@ test("R147 decorate: any orange/blue actionable review promotes to official need
   const index = sessionModel.buildSessionIndex([row], { showBackgroundSessions: true, fullAgentStates: new Map([[official.agentStateKey("h1", "a1"), completeAwaiting]]), nowMs: NOW });
   const view = index.views.get(row.workspace.key);
   assert.ok(view);
-  assert.equal(view.visibleRows[0].stateBucket, "needs_input");
-  assert.equal(view.summaryAll.leadKind, "needs_input");
-  assert.deepEqual(view.listedTree.roots.map((n) => n.row.id), ["a1"], "promoted idle row is listed as official needs_input");
+  assert.equal(view.visibleRows[0].stateBucket, "needs_confirm");
+  assert.equal(view.summaryAll.leadKind, "needs_confirm");
+  assert.equal(view.summaryAll.state, "needs_confirm");
+  assert.deepEqual(view.listedTree.roots.map((n) => n.row.id), ["a1"], "promoted idle row is listed as unified needs_confirm");
 });
 
-test("R147 labels: unified 待查看 (orange needs_input) and 有新结果 (green attention) for individual rows; R160 status grouping merges attention into orange 待查看", async () => {
-  assert.equal(treeModel.STATUS_GROUP_LABELS.needs_input, "待查看");
-  assert.equal(treeModel.STATUS_GROUP_LABELS.attention, "有新结果");
+test("R147/R165 labels: shared six-state 待确认 orange / 待查看 green; status groups keep needs_confirm and needs_review separate", async () => {
+  assert.equal(treeModel.STATUS_GROUP_LABELS.needs_confirm, "待确认");
+  assert.equal(treeModel.STATUS_GROUP_LABELS.error, "出错");
   assert.equal(treeModel.STATUS_GROUP_LABELS.running, "运行中");
-  assert.equal(treeModel.STATUS_GROUP_LABELS.failed, "失败");
   assert.equal(treeModel.STATUS_GROUP_LABELS.waiting, "等待中");
+  assert.equal(treeModel.STATUS_GROUP_LABELS.needs_review, "待查看");
   assert.equal(treeModel.STATUS_GROUP_LABELS.done, "已完成");
-  assert.equal(sessionModel.sessionStatusLabel({ status: "idle", requiresAttention: true, attentionReason: "permission", backgroundWork: { count: 0 }, stateBucket: "needs_input" }), "待查看");
-  assert.equal(sessionModel.sessionStatusLabel({ status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 0 }, stateBucket: "attention" }), "有新结果");
+  assert.equal(treeModel.STATUS_GROUP_LABELS.needs_input, undefined);
+  assert.equal(treeModel.STATUS_GROUP_LABELS.attention, undefined);
+  assert.equal(sessionModel.sessionStatusLabel({ status: "idle", requiresAttention: true, attentionReason: "permission", backgroundWork: { count: 0 }, stateBucket: "needs_confirm" }), "待确认");
+  assert.equal(sessionModel.sessionStatusLabel({ status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 0 }, stateBucket: "needs_review" }), "待查看");
   const sections = treeModel.assembleStatusSections({
     statusGroups: [
-      { key: "needs_input", title: "needs_input", color: null, items: [{ kind: "workspace", key: "w1", hostId: "h1", id: "w1" }] },
-      { key: "attention", title: "attention", color: null, items: [{ kind: "workspace", key: "w2", hostId: "h1", id: "w2" }] },
+      { key: "needs_confirm", title: "needs_confirm", color: null, items: [{ kind: "workspace", key: "w1", hostId: "h1", id: "w1" }] },
+      { key: "needs_review", title: "needs_review", color: null, items: [{ kind: "workspace", key: "w2", hostId: "h1", id: "w2" }] },
     ],
   });
-  // R160 approved_v3_unified contract update: the status view no longer emits a
-  // separate green attention group; native attention joins needs_input/待查看.
-  // Individual attention visuals below keep their green statusSuccess meaning.
-  assert.deepEqual(sections.map((s) => [s.indicator, s.label]), [["needs_input", "待查看"]]);
-  assert.deepEqual(sections[0].workspaceRefs.map((ref) => ref.id), ["w1", "w2"]);
-  assert.equal(treeModel.statusViewGroupIndicator("attention"), "needs_input");
+  // R165: needs_confirm (orange) and needs_review (green) are distinct states in priority order.
+  assert.deepEqual(sections.map((s) => [s.indicator, s.label]), [["needs_confirm", "待确认"], ["needs_review", "待查看"]]);
+  assert.deepEqual(sections[0].workspaceRefs.map((ref) => ref.id), ["w1"]);
+  assert.deepEqual(sections[1].workspaceRefs.map((ref) => ref.id), ["w2"]);
+  assert.equal(treeModel.statusViewGroupIndicator("attention"), "needs_review");
+  assert.equal(treeModel.statusViewGroupIndicator("needs_input"), "needs_confirm");
+  assert.equal(treeModel.statusViewGroupIndicator("failed"), "error");
+  assert.equal(treeModel.STATUS_GROUP_ORDER.includes("needs_review"), true);
   assert.equal(treeModel.STATUS_GROUP_ORDER.includes("attention"), false);
-  const visual = treeModel.indicatorVisual("attention", { surface0: "#ffffff", surface1: "#f4f4f5", surface2: "#e4e4e7", border: "#d4d4d8", foreground: "#09090b", foregroundMuted: "#71717a", accent: "#16a34a", accentForeground: "#ffffff", statusSuccess: "#22c55e", statusWarning: "#d97706", statusDanger: "#dc2626" });
-  assert.equal(visual.color, "#22c55e", "attention stays green statusSuccess");
-  assert.equal(visual.label, "有新结果");
-  assert.equal(sessionModel.sessionStatusLabel({ status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 0 }, stateBucket: "attention" }), "有新结果", "individual session attention label stays official");
+  const visual = treeModel.indicatorVisual("needs_review", { surface0: "#ffffff", surface1: "#f4f4f5", surface2: "#e4e4e7", border: "#d4d4d8", foreground: "#09090b", foregroundMuted: "#71717a", accent: "#16a34a", accentForeground: "#ffffff", statusSuccess: "#22c55e", statusWarning: "#d97706", statusDanger: "#dc2626" });
+  assert.equal(visual.color, "#22c55e", "needs_review is green statusSuccess");
+  assert.equal(visual.label, "待查看");
+  assert.equal(sessionModel.sessionStatusLabel({ status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 0 }, stateBucket: "needs_review" }), "待查看", "individual main session needs_review uses green 待查看");
 });
 
 // ---------------------------------------------------------------------------

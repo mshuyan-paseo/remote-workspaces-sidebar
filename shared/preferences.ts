@@ -11,8 +11,6 @@ export const hostTreePreferencesSchema = z.object({
   showBackgroundSessions: z.boolean().default(false),
   /** R153: the sidebar search box is hidden by default to save vertical space; opt in from settings. */
   showSearchBar: z.boolean().default(false),
-  /** R160 r2: graphical style of the mobile top resource bar; persisted per device, unknown/missing values fall back to bars. */
-  mobileResourceBarStyle: z.enum(["bars", "rings"]).catch("bars").default("bars"),
   /** R47: workspace keys whose session list the user expanded; collapsed by default. */
   expandedWorkspaceSessions: z.array(z.string()).default([]),
   collapsedHosts: z.array(z.string()).default([]),
@@ -26,17 +24,6 @@ export const hostTreePreferencesSchema = z.object({
 
 export type HostTreePreferences = z.infer<typeof hostTreePreferencesSchema>;
 export type TextSize = HostTreePreferences["textSize"];
-export type MobileResourceBarStyle = HostTreePreferences["mobileResourceBarStyle"];
-
-/** R160 r2: choices for the persisted mobile top resource-bar style (settings segmented control + bar renderer). */
-export const MOBILE_RESOURCE_BAR_STYLE_OPTIONS: readonly {
-  readonly value: MobileResourceBarStyle;
-  readonly label: string;
-  readonly description: string;
-}[] = [
-  { value: "bars", label: "双竖立柱", description: "均衡器 + 百分比" },
-  { value: "rings", label: "双同心圆环", description: "外环 CPU、内环内存 + 百分比" },
-];
 
 /**
  * Body text size per option. "auto" follows Paseo's appearance font size
@@ -86,7 +73,6 @@ export type PreferenceChange =
   | { type: "showBackgroundWorkspaces"; value: boolean }
   | { type: "showBackgroundSessions"; value: boolean }
   | { type: "showSearchBar"; value: boolean }
-  | { type: "mobileResourceBarStyle"; value: MobileResourceBarStyle }
   | { type: "toggleWorkspaceSessions"; workspaceKey: string }
   | { type: "textSize"; value: TextSize }
   | { type: "toggleHost"; hostId: string }
@@ -444,10 +430,6 @@ export function applyPreferenceChange(
       return current.showSearchBar === change.value
         ? current
         : { ...current, showSearchBar: change.value };
-    case "mobileResourceBarStyle":
-      return current.mobileResourceBarStyle === change.value
-        ? current
-        : { ...current, mobileResourceBarStyle: change.value };
     case "toggleWorkspaceSessions":
       return {
         ...current,

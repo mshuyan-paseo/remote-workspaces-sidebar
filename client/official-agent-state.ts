@@ -27,6 +27,11 @@ import {
   type WorkbenchReviewStatus,
   type WorkbenchReviewSummary,
 } from "./session-workbench-qa.ts";
+import {
+  deriveUnifiedSessionState,
+  isChildSessionSignals,
+  type UnifiedSessionState,
+} from "../shared/session-state-machine.ts";
 
 export {
   EMPTY_WORKBENCH_REVIEW_STATUS,
@@ -69,6 +74,11 @@ export interface OfficialAgentSnapshot {
   readonly backgroundWork?: OfficialAgentBackgroundWork | null;
   readonly background?: boolean;
   readonly archivedAt?: string | null;
+  /** R165: optional parent/label signals carried by complete public PaseoAgent snapshots. */
+  readonly parentAgentId?: string | null;
+  readonly parentAgent?: { readonly id?: string | null } | string | null;
+  readonly parent?: unknown;
+  readonly labels?: Readonly<Record<string, string>> | null;
   /**
    * R50/RWS-01: plugin-owned metadata carried verbatim by the complete
    * `PaseoAgent` snapshot AND by the real Paseo 0.22.4 light
@@ -179,6 +189,32 @@ export function deriveOfficialAgentBucket(snapshot: OfficialAgentSnapshot): Offi
     attentionReason: attentionReason(snapshot.attentionReason),
     backgroundWork: snapshot.backgroundWork ?? null,
     waitingOn: typeof snapshot.waitingOn === "number" ? snapshot.waitingOn : snapshot.waitingOn ?? null,
+  });
+}
+
+/**
+ * R165: the ONE complete-snapshot -> unified six-state adapter for the sidebar.
+ * Official Paseo buckets stay upstream in `deriveOfficialAgentBucket`; child/background
+ * classification and workbench confirmation are the two orthogonal authoritative signals
+ * normalized by the shared state machine (which also forces child QA signals inert and
+ * maps a finished child straight to `done`). `goalRunning` is the R140 display-only
+ * overlay for an idle session with an active unstalled workbench goal: it may only turn
+ * an underlying official attention/done into an effective official running bucket before
+ * the shared transition runs.
+ */
+export function deriveUnifiedAgentState(
+  snapshot: OfficialAgentSnapshot,
+  options: { readonly nowMs?: number; readonly goalRunning?: boolean } = {},
+): UnifiedSessionState {
+  const officialBucket = deriveOfficialAgentBucket(snapshot);
+  const effectiveOfficial: OfficialAgentStateBucket =
+    options.goalRunning === true && (officialBucket === "attention" || officialBucket === "done")
+      ? "running"
+      : officialBucket;
+  return deriveUnifiedSessionState({
+    officialBucket: effectiveOfficial,
+    isChild: isChildSessionSignals(snapshot),
+    hasPendingWorkbenchConfirmation: hasWorkbenchReview(snapshot, options.nowMs ?? Date.now()),
   });
 }
 

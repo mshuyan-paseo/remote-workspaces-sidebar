@@ -1,12 +1,9 @@
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Loading, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
-import { Pressable, Text, View } from "react-native";
+import { Loading, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import {
-  MOBILE_RESOURCE_BAR_STYLE_OPTIONS,
   applyPreferenceChange,
   hostTreePreferences,
   TEXT_SIZE_OPTIONS,
-  type MobileResourceBarStyle,
   type TextSize,
 } from "../shared/preferences.ts";
 import { formatUiError } from "../shared/ui-error.ts";
@@ -21,9 +18,6 @@ export function HostTreeSettingsScreen({ theme }: PluginSurfaceProps) {
     value,
     label: value === "auto" ? `${label}（当前 ${hostBaseFontSize}）` : label,
   }));
-  const barStyle: MobileResourceBarStyle = ready ? settings.values.mobileResourceBarStyle : "bars";
-  const barStyleDisabled = !ready || settings.saving;
-  const selectedBarStyle = MOBILE_RESOURCE_BAR_STYLE_OPTIONS.find((option) => option.value === barStyle) ?? MOBILE_RESOURCE_BAR_STYLE_OPTIONS[0]!;
   return (
     <SettingsSection title="显示">
       <SettingsSwitch
@@ -65,67 +59,6 @@ export function HostTreeSettingsScreen({ theme }: PluginSurfaceProps) {
           );
         }}
       />
-      <SettingsRow
-        label="顶部资源条样式"
-        hint="顶部资源条图形样式，仅保存在本设备，切换后实时生效。双竖立柱为均衡器 + 百分比；双同心圆环为外环 CPU、内环内存 + 百分比。"
-      >
-        <View
-          testID="mobile-resource-bar-style-control"
-          accessibilityRole="radiogroup"
-          accessibilityLabel="顶部资源条样式"
-          style={{ alignItems: "flex-start", gap: 5 }}
-        >
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {MOBILE_RESOURCE_BAR_STYLE_OPTIONS.map((option) => {
-              const selected = option.value === barStyle;
-              return (
-                <Pressable
-                  key={option.value}
-                  testID={`mobile-resource-bar-style-${option.value}`}
-                  accessibilityRole="radio"
-                  accessibilityLabel={`${option.label}（${option.description}）`}
-                  accessibilityState={{ checked: selected, disabled: barStyleDisabled }}
-                  aria-checked={selected}
-                  disabled={barStyleDisabled}
-                  onPress={() => {
-                    if (settings.status !== "ready") return;
-                    void settings.save(
-                      applyPreferenceChange(settings.values, { type: "mobileResourceBarStyle", value: option.value }),
-                      settings.revision,
-                    );
-                  }}
-                  style={{
-                    minHeight: 30,
-                    paddingHorizontal: 10,
-                    paddingVertical: 5,
-                    borderRadius: 7,
-                    borderWidth: 1,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    opacity: barStyleDisabled ? 0.6 : 1,
-                    borderColor: selected ? theme.colors.foregroundMuted : theme.colors.border,
-                    backgroundColor: selected ? theme.colors.surface2 : "transparent",
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      lineHeight: 17,
-                      fontWeight: selected ? "600" : "400",
-                      color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {option.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <Text testID="mobile-resource-bar-style-description" style={{ fontSize: 11, lineHeight: 15, color: theme.colors.foregroundMuted }}>
-            {selectedBarStyle.description}
-          </Text>
-        </View>
-      </SettingsRow>
       <SettingsSelect<TextSize>
         label="文字大小"
         hint="「主机与项目」侧边栏的文字与图标大小，仅保存在本设备。「跟随 Paseo 外观」会随 Paseo「设置 → 外观」中的基础字号缩放，其余档位为固定大小。"

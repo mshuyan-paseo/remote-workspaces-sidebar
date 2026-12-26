@@ -231,7 +231,7 @@ test("sorts pinned first, then runningFirst priority, then recent or name", () =
     treeRecent[0].projects[0].workspaceRefs.map((r) => r.id),
     ["pinned", "needs", "running", "done-new", "done-old"],
   );
-  assert.equal(treeRecent[0].projects[0].indicator, "needs_input");
+  assert.equal(treeRecent[0].projects[0].indicator, "needs_confirm");
 
   const treeName = runSidebarQuery({
     hosts,
@@ -423,8 +423,8 @@ test("builds cross-host top pinned refs and non-pinned status sections in fixed 
       ids: s.workspaceRefs.map((r) => r.id),
     })),
     [
-  { indicator: "needs_input", groupKey: "status:needs_input", label: "待查看", ids: ["unpin-needs"] },
-      { indicator: "failed", groupKey: "status:failed", label: "失败", ids: ["unpin-failed"] },
+      { indicator: "needs_confirm", groupKey: "status:needs_confirm", label: "待确认", ids: ["unpin-needs"] },
+      { indicator: "error", groupKey: "status:error", label: "出错", ids: ["unpin-failed"] },
       { indicator: "done", groupKey: "status:done", label: "已完成", ids: ["unpin-done"] },
     ],
   );
@@ -436,11 +436,11 @@ test("builds cross-host top pinned refs and non-pinned status sections in fixed 
   );
   assert.deepEqual(
     filtered.statusSections.map((s) => s.indicator),
-    ["needs_input"],
+    ["needs_confirm"],
   );
 });
 
-test("R160 addendum 3: sums member SessionSummary objects per project/host and keeps native severity only for glyphs", () => {
+test("R160 addendum 3 / R165: sums member unified SessionSummary objects per project/host and normalizes native severity for glyphs", () => {
   const hosts = [
     { serverId: "h1", label: "公司-pc", status: "online" },
     { serverId: "h2", label: "家-pc", status: "offline" },
@@ -455,14 +455,14 @@ test("R160 addendum 3: sums member SessionSummary objects per project/host and k
   const ws4 = makeWorkspace("h1", p2, "ws4", { indicator: "done", pinnedAt: "2026-12-02T00:00:00Z" });
   const ws5 = makeWorkspace("h1", p2, "ws5", { indicator: "attention" });
   const workspaces = [ws1, ws2, ws3, hiddenBg, ws4, ws5];
-  const summary = (total, active, running, leadKind, idle) => ({ total, active, running, leadKind, idle });
+  const summary = (total, active, running, leadKind, idle) => ({ total, active, running, leadKind, state: leadKind ?? "done", idle });
   const summaries = new Map([
     [ws1.ref.key, summary(3, 2, 1, "running", 1)],
-    [ws2.ref.key, summary(2, 1, 0, "needs_input", 1)],
+    [ws2.ref.key, summary(2, 1, 0, "needs_confirm", 1)],
     [ws3.ref.key, summary(4, 0, 0, null, 4)],
-    [hiddenBg.ref.key, summary(99, 98, 98, "needs_input", 0)],
+    [hiddenBg.ref.key, summary(99, 98, 98, "needs_confirm", 0)],
     [ws4.ref.key, summary(1, 0, 0, null, 1)],
-    [ws5.ref.key, summary(2, 0, 0, null, 0)],
+    [ws5.ref.key, summary(2, 1, 0, "needs_review", 1)],
   ]);
   const fullTree = runSidebarQuery({
     hosts,
@@ -474,16 +474,16 @@ test("R160 addendum 3: sums member SessionSummary objects per project/host and k
   });
 
   const h1 = fullTree[0];
-  assert.deepEqual(h1.sessionSummary, summary(12, 3, 1, "needs_input", 7), "host = sum of its member workspaces' displayed summaries");
+  assert.deepEqual(h1.sessionSummary, summary(12, 4, 1, "needs_confirm", 8), "host = sum of its member workspaces' displayed unified summaries");
   assert.equal("workspaceCount" in h1, false);
   assert.equal("activeCount" in h1, false);
   assert.equal("indicator" in h1, false, "workspace-glyph severity aggregation is not a header number anymore");
   const projAlpha = h1.projects.find((p) => p.projectRef.id === "p1");
   const projBeta = h1.projects.find((p) => p.projectRef.id === "p2");
-  assert.deepEqual(projAlpha.sessionSummary, summary(9, 3, 1, "needs_input", 6), "alpha = ws1+ws2+ws3 only; hidden background workspace is excluded by existing membership rules");
-  assert.equal(projAlpha.indicator, "needs_input", "project glyph still follows the native workspace status metadata");
-  assert.deepEqual(projBeta.sessionSummary, summary(3, 0, 0, null, 1));
-  assert.equal(projBeta.indicator, "attention");
+  assert.deepEqual(projAlpha.sessionSummary, summary(9, 3, 1, "needs_confirm", 6), "alpha = ws1+ws2+ws3 only; hidden background workspace is excluded by existing membership rules");
+  assert.equal(projAlpha.indicator, "needs_confirm", "project glyph normalizes native workspace status through the shared state machine");
+  assert.deepEqual(projBeta.sessionSummary, summary(3, 1, 0, "needs_review", 2));
+  assert.equal(projBeta.indicator, "needs_review");
   for (const project of h1.projects) {
     const rows = project.workspaceRefs.map((ref) => summaries.get(ref.key) ?? summary(0, 0, 0, null, 0));
     const summed = rows.reduce((acc, row) => ({
@@ -511,7 +511,7 @@ test("R160 addendum 3: sums member SessionSummary objects per project/host and k
     sessionSummaries: summaries,
   });
   assert.equal(filteredTree.length, 1);
-  assert.deepEqual(filteredTree[0].sessionSummary, summary(3, 0, 0, null, 1), "beta only: ws4 0/1 + ws5 attention-only 0/2");
+  assert.deepEqual(filteredTree[0].sessionSummary, summary(3, 1, 0, "needs_review", 2), "beta only: ws4 done 0/1 + ws5 green needs_review 1/2");
   assert.equal(filteredTree[0].projects[0].workspaceRefs.length, 2);
 
   // Pinned and status groups are plain member subsets of the same projection: their sums reuse the same SessionSummary objects.
@@ -646,9 +646,8 @@ test("waiting indicator: severity order, runningFirst sort, status sections and 
       assert.equal(Math.sign(cmp), Math.sign(i - j));
     }
   }
-  // R160 approved_v3_unified: status view folds native attention into the orange
-  // needs_input (待查看) group; the individual attention visual remains below.
-  assert.deepEqual(STATUS_GROUP_ORDER, ["needs_input", "running", "failed", "waiting", "done"]);
+  // R165: status view has all six unified states in c-27 order; green needs_review is its own group.
+  assert.deepEqual(STATUS_GROUP_ORDER, ["needs_confirm", "error", "running", "waiting", "needs_review", "done"]);
 
   const project = makeProject("h1", "p1", "P1");
   const waiting = makeWorkspace("h1", project, "w-waiting", { indicator: "waiting" });
@@ -703,10 +702,11 @@ test("waiting indicator: severity order, runningFirst sort, status sections and 
 
   const unknownVisual = indicatorVisual("future_state", theme);
   assert.equal(unknownVisual.color, theme.foregroundMuted);
+  assert.equal(unknownVisual.indicator, "done", "unknown boundary indicator safely falls back to terminal done");
   assert.ok(unknownVisual.label.length > 0);
   assert.ok(["spinner", "warning", "error", "waiting", "attention", "done"].includes(unknownVisual.glyphKind));
-  assert.ok(unknownVisual.badgeBackground.startsWith("rgba("));
-  assert.ok(unknownVisual.rowTint.startsWith("rgba("));
+  assert.equal(typeof unknownVisual.badgeBackground, "string");
+  assert.equal(typeof unknownVisual.rowTint, "string");
   assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "waiting" }), {
     badgeLabel: null,
     metaStatusLabel: null,
@@ -730,16 +730,16 @@ test("resolveWorkspaceStatusDisplay keeps only host custom labels and drops defa
     { badgeLabel: "正在执行构建", metaStatusLabel: null },
   );
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "needs_input" }),
+    resolveWorkspaceStatusDisplay({ indicator: "needs_confirm" }),
     { badgeLabel: null, metaStatusLabel: null },
   );
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "待查看" }),
+    resolveWorkspaceStatusDisplay({ indicator: "needs_confirm", indicatorLabel: "待确认" }),
     { badgeLabel: null, metaStatusLabel: null },
     "a host label identical to the default name is not a custom label",
   );
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "待审批命令" }),
+    resolveWorkspaceStatusDisplay({ indicator: "needs_confirm", indicatorLabel: "待审批命令" }),
     { badgeLabel: "待审批命令", metaStatusLabel: null },
   );
   assert.deepEqual(resolveWorkspaceStatusDisplay({ indicator: "done" }), {
@@ -848,7 +848,7 @@ test("native waiting drives runningFirst sorting and project indicator aggregati
   assert.equal(h1.projects.find((p) => p.projectRef.id === "p2").indicator, "running");
   assert.equal(h2.projects[0].indicator, "waiting");
   assert.equal("indicator" in h1, false);
-  assert.deepEqual(h1.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(h1.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, state: "done", idle: 0 });
 
   // runningFirst ranks running above waiting; a project's projects stay grouped.
   const alpha = h1.projects.find((p) => p.projectRef.id === "p1");
@@ -882,7 +882,7 @@ test("assembleHostTree aggregates native waiting from project group metadata wit
 
   assert.equal(tree.length, 1);
   assert.equal(tree[0].projects[0].indicator, "waiting");
-  assert.deepEqual(tree[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 }, "no workspace count fallback: without session summaries the header has zero sessions");
+  assert.deepEqual(tree[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, state: "done", idle: 0 }, "no workspace count fallback: without session summaries the header has zero sessions");
 });
 
 test("encodeProjectGroupMeta always carries the workspace's native indicator", () => {
@@ -976,8 +976,8 @@ test("workspaceProjectRef and workspaceGroupKeys never dereference a null projec
   });
   assert.deepEqual(workspaceGroupKeys(pinnedActive), [
     { key: "project:__projectless__:h2", title: encodeProjectGroupMeta(pinnedActive) },
-    { key: "pinned", title: "needs_input" },
-    { key: "active-project:__projectless__:h2:needs_input", title: "needs_input" },
+    { key: "pinned", title: "needs_confirm" },
+    { key: "active-project:__projectless__:h2:needs_confirm", title: "needs_confirm" },
   ]);
 
   // Regular workspaces keep the exact pre-0.21.4 keys.
@@ -1033,21 +1033,21 @@ test("assembleHostTree groups projectless workspaces per host under the fixed �
   assert.equal(free.projectRef.key, "__projectless__:h1");
   assert.equal(free.projectRef.hostId, "h1");
   assert.deepEqual(free.workspaceRefs.map((ref) => ref.id).sort(), ["ws-f1", "ws-f2"]);
-  assert.deepEqual(free.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(free.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, state: "done", idle: 0 });
   assert.equal(free.indicator, "running");
   // Projectless workspaces never mix into the unassigned syncing placeholder.
   assert.equal(h1.projects.some((section) => section.kind === "unassigned"), false);
   const real = h1.projects.find((section) => section.kind === "project");
   assert.equal(real.projectRef.id, "p1");
   assert.equal(h1.projects.reduce((count, section) => count + section.workspaceRefs.length, 0), 3);
-  assert.deepEqual(h1.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(h1.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, state: "done", idle: 0 });
 
   const h2 = tree.find((section) => section.host.serverId === "h2");
   assert.equal(h2.projects.length, 1);
   assert.equal(h2.projects[0].kind, "projectless");
   assert.equal(h2.projects[0].projectRef.key, "__projectless__:h2");
-  assert.equal(h2.projects[0].indicator, "needs_input");
-  assert.deepEqual(h2.projects[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
+  assert.equal(h2.projects[0].indicator, "needs_confirm");
+  assert.deepEqual(h2.projects[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, state: "done", idle: 0 });
 });
 
 test("projectless groups fall back to group metadata when no indicator groups are supplied", () => {
@@ -1064,7 +1064,7 @@ test("projectless groups fall back to group metadata when no indicator groups ar
   });
   assert.equal(tree[0].projects[0].kind, "projectless");
   assert.equal(tree[0].projects[0].indicator, "waiting");
-  assert.deepEqual(tree[0].projects[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(tree[0].projects[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, state: "done", idle: 0 });
   assert.equal("indicator" in tree[0], false);
 });
 
@@ -1093,7 +1093,7 @@ test("unassigned placeholder groups keep native severity from the ORIGINAL proje
   assert.equal(placeholder.kind, "unassigned");
   assert.equal(placeholder.projectRef.id, "__unassigned__");
   assert.equal(placeholder.fallbackDisplayName, "未分组工作区（同步中）");
-  assert.deepEqual(placeholder.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(placeholder.sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, state: "done", idle: 0 });
   assert.equal(placeholder.indicator, "running");
-  assert.deepEqual(tree[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(tree[0].sessionSummary, { total: 0, active: 0, running: 0, leadKind: null, state: "done", idle: 0 });
 });

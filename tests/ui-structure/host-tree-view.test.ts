@@ -298,7 +298,7 @@ test("ui-structure: empty directory renders the empty state without crashing", a
   await unmountStructure(renderer);
 });
 
-test("ui-structure: native workspace waiting stays authoritative; an official-done parent is counted alone while the remote running child session is excluded from lists and counts (R72)", async () => {
+test("ui-structure: R165 unified session aggregate overrides native waiting for an official-done parent; the remote running child session is excluded from lists and counts (R72)", async () => {
   resetHarness();
   const parentProject = makeProject("p1", "演示项目");
   const childProject = makeProject("p2", "远端项目", "h2");
@@ -327,20 +327,28 @@ test("ui-structure: native workspace waiting stays authoritative; an official-do
   assertCleanStructure(renderer.toJSON());
 
   try {
-  // Both the parent project header and the parent row show the static Clock;
-  // the remote running child contributes the only two spinners (its header and row).
+  // R165: the parent's only displayed session is official done → aggregate done.
+  // Its native waiting indicator is normalized at the boundary and overridden by
+  // the displayed-session aggregate, so neither its project header nor workspace
+  // row shows Clock/spinner. The remote running child-only workspace still keeps
+  // its normalized native running indicator and contributes both spinners.
   const clocks = renderer.root.findAll(
     (node) => String(node.type) === "Icon" && node.props.name === "Clock",
   );
-  assert.equal(clocks.length, 2, "the parent project header and row both keep the static Clock glyph");
+  assert.equal(clocks.length, 0, "no stale native waiting Clock survives an all-done displayed aggregate");
   const spinners = renderer.root.findAllByType("ActivityIndicator" as any);
   assert.equal(spinners.length, 2, "only the running remote child still spins");
 
-  assert.equal(textNodes(renderer, "等待中").length, 0, "R160: the parent keeps its native waiting indicator and Clock, without the removed default text badge");
+  assert.equal(textNodes(renderer, "等待中").length, 0, "R165: all-done aggregate is never waiting");
   assert.equal(
     renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 父工作区，等待中，0 个活跃，共 1 个会话，另有 1 个空闲未列出").length,
+    0,
+    "native waiting wording is replaced by the unified aggregate",
+  );
+  assert.equal(
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 父工作区，已完成，0 个活跃，共 1 个会话，另有 1 个空闲未列出").length,
     1,
-    "native waiting glyph stays; official-done parent is counted in the denominator and announced as hidden idle, never promoted to an active row",
+    "official-done parent is counted in the denominator and announced as hidden idle under unified done, never promoted to active or waiting",
   );
   for (const legacyLabel of ["跨主机运行中", "跨主机待确认"]) {
     assert.equal(
@@ -917,7 +925,7 @@ test("ui-structure: R73 compact micro-fold idle row aligns its glyph slot with t
   // Mixed workspace: default expansion lists only official non-done rows and ends with "3 个空闲".
   assert.deepEqual(sessionRows().map((node) => node.props.accessibilityLabel), [
     "打开会话 运行中会话，运行中，刚刚",
-    "打开会话 有新结果会话，有新结果，刚刚",
+    "打开会话 有新结果会话，待查看，刚刚",
   ]);
   assert.equal(toggleByLabel("展开 3 个空闲会话").length, 1, "collapsed toggle carries full accessible action + count");
   assert.equal(toggleByLabel("查看全部 (3 个空闲)").length, 0, "retired 查看全部 wording is gone");
@@ -1094,11 +1102,11 @@ test("ui-structure: R50 pending choices on top-level running and done sessions p
   const warning = lightTheme.colors.statusWarning;
   const pressables = () => renderer.root.findAll((node) => String(node.type) === "Pressable" && typeof node.props.accessibilityLabel === "string");
 
-  // Both top-level sessions (native running and native done) are listed as official 待查看 (needs_input).
+  // Both top-level sessions (native running and native done) are listed as unified 待确认 (needs_confirm).
   const sessionRows = pressables().filter((node) => node.props.accessibilityLabel.startsWith("打开会话 "));
   assert.deepEqual(sessionRows.map((node) => node.props.accessibilityLabel), [
-    "打开会话 运行中待确认，待查看，刚刚",
-    "打开会话 完成后待确认，待查看，刚刚",
+    "打开会话 运行中待确认，待确认，刚刚",
+    "打开会话 完成后待确认，待确认，刚刚",
   ]);
   for (const row of sessionRows) {
     const alerts = row.findAll((node) => String(node.type) === "Icon" && node.props.name === "AlertCircle");
@@ -1113,7 +1121,7 @@ test("ui-structure: R50 pending choices on top-level running and done sessions p
     const buttons = pressables().filter((node) => node.props.accessibilityLabel.startsWith(`打开工作区 ${title}，`));
     assert.equal(buttons.length, 1);
     const button = buttons[0]!;
-    assert.ok(button.props.accessibilityLabel.includes("，待查看，1 个活跃，共 1 个会话"), `workspace aria reflects effective needs_input: ${button.props.accessibilityLabel}`);
+    assert.ok(button.props.accessibilityLabel.includes("，待确认，1 个活跃，共 1 个会话"), `workspace aria reflects unified needs_confirm: ${button.props.accessibilityLabel}`);
     const alerts = button.findAll((node) => String(node.type) === "Icon" && node.props.name === "AlertCircle");
     assert.equal(alerts.length, 1, `${title}: workspace glyph upgrades to warning even though host indicator is ${title === "运行待确认" ? "running" : "done"}`);
     assert.equal(alerts[0]!.props.color, warning);

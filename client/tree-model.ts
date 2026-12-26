@@ -2,7 +2,6 @@ import type {
   PluginProjectSnapshot,
   PluginTheme,
   PluginWorkspaceSnapshot,
-  WorkspaceIndicator,
 } from "@getpaseo/plugin";
 import type {
   Group,
@@ -13,13 +12,49 @@ import type {
 import type { HostTreePreferences } from "../shared/preferences.ts";
 import { PROJECTLESS_GROUP_PREFIX, UNASSIGNED_PREFIX } from "../shared/preferences.ts";
 import {
+  UNIFIED_SESSION_STATE_LABELS,
+  UNIFIED_SESSION_STATE_ORDER,
+  aggregateUnifiedSessionState,
+  compareUnifiedSessionState,
+  deriveUnifiedSessionState,
+  isActiveUnifiedSessionState,
+  unifiedSessionStatePriority,
+  type UnifiedSessionState,
+} from "../shared/session-state-machine.ts";
+import {
   EMPTY_SESSION_SUMMARY,
   mergeSessionSummaries,
   type SessionActiveKind,
   type SessionSummary,
 } from "./session-model.ts";
 
-export type { WorkspaceIndicator };
+/** R165: every workspace/status indicator rendered by the sidebar is one of the six unified states. */
+export type WorkspaceIndicator = UnifiedSessionState;
+
+/**
+ * Boundary normalizer: native Paseo workspace snapshots still speak official buckets
+ * (needs_input/failed/running/waiting/attention/done). R165 maps them through the shared
+ * state machine exactly once at the edge; unified names already in hand pass through.
+ */
+export function toUnifiedWorkspaceIndicator(
+  indicator: PluginWorkspaceSnapshot["indicator"] | WorkspaceIndicator | string,
+): WorkspaceIndicator {
+  switch (indicator) {
+    case "needs_input":
+    case "failed":
+    case "attention":
+      return deriveUnifiedSessionState({ officialBucket: indicator, isChild: false, hasPendingWorkbenchConfirmation: false });
+    case "needs_confirm":
+    case "error":
+    case "running":
+    case "waiting":
+    case "needs_review":
+    case "done":
+      return indicator;
+    default:
+      return "done";
+  }
+}
 
 /** Fixed header label for the per-host group of workspaces without a project. */
 export const PROJECTLESS_GROUP_LABEL = "独立工作区";
@@ -36,15 +71,6 @@ export function workspaceProjectRef(
 ): ProjectRef | null {
   return ws.project ?? null;
 }
-
-const ACTIVE_PRIORITY: Record<WorkspaceIndicator, number> = {
-  needs_input: 5,
-  running: 4,
-  failed: 3,
-  waiting: 2,
-  attention: 1,
-  done: 0,
-};
 
 export function parseSearchTerms(query: string): string[] {
   return query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
@@ -137,11 +163,10 @@ export function compareWorkspaceSnapshots(
   if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
 
   if (prefs.runningFirst) {
-    const leftIndicator = resolveIndicator ? resolveIndicator(left) : left.indicator;
-    const rightIndicator = resolveIndicator ? resolveIndicator(right) : right.indicator;
-    const leftPriority = ACTIVE_PRIORITY[leftIndicator] ?? 0;
-    const rightPriority = ACTIVE_PRIORITY[rightIndicator] ?? 0;
-    if (leftPriority !== rightPriority) return rightPriority - leftPriority;
+    const leftState = resolveIndicator ? resolveIndicator(left) : toUnifiedWorkspaceIndicator(left.indicator);
+    const rightState = resolveIndicator ? resolveIndicator(right) : toUnifiedWorkspaceIndicator(right.indicator);
+    const priorityOrder = compareUnifiedSessionState(leftState, rightState);
+    if (priorityOrder !== 0) return priorityOrder;
   }
 
   const direction = prefs.direction === "asc" ? 1 : -1;
@@ -173,31 +198,25 @@ export function compareIndicatorSeverity(
   left: WorkspaceIndicator,
   right: WorkspaceIndicator,
 ): number {
-  const rank: Record<WorkspaceIndicator, number> = {
-    needs_input: 5,
-    failed: 4,
-    running: 3,
-    waiting: 2,
-    attention: 1,
-    done: 0,
-  };
-  return (rank[right] ?? 0) - (rank[left] ?? 0);
+  return compareUnifiedSessionState(toUnifiedWorkspaceIndicator(left), toUnifiedWorkspaceIndicator(right));
 }
 
 /**
- * R50 (dispatch 186): one root rule for the sidebar's effective workspace
- * indicator. A workspace whose displayed top-level sessions lead with the
- * official highest bucket `needs_input` (including pending user choices
- * promoted to it) is shown as `needs_input` everywhere: folded/expanded row
- * glyph/tint/accessibility, status grouping, project header glyph and
- * running-first ordering. Every other lead keeps the host-native indicator so
- * no other workspace semantics change.
+ * R50 -> R165: the effective workspace indicator is the shared
+ * `aggregateUnifiedSessionState` result carried by the displayed SessionSummary
+ * (`summary.state`: highest-priority unified state across visible sessions, or
+ * "done" when none/all done). It drives every folded/expanded row glyph/tint/
+ * accessibility label, status grouping, project header glyph and running-first
+ * ordering. A just-finished child is `done` and can never tint the workspace.
+ * Native host indicators are used only when no displayed SessionSummary exists,
+ * mapped once through the shared state machine at the boundary.
  */
 export function effectiveWorkspaceIndicator(
-  nativeIndicator: WorkspaceIndicator,
-  sessionSummary: Pick<SessionSummary, "leadKind"> | null | undefined,
+  nativeIndicator: WorkspaceIndicator | PluginWorkspaceSnapshot["indicator"] | string,
+  sessionSummary: Pick<SessionSummary, "state"> | null | undefined,
 ): WorkspaceIndicator {
-  return sessionSummary?.leadKind === "needs_input" ? "needs_input" : nativeIndicator;
+  if (sessionSummary) return sessionSummary.state;
+  return toUnifiedWorkspaceIndicator(nativeIndicator);
 }
 
 export interface ProjectGroupSummary {
@@ -217,7 +236,7 @@ export function encodeProjectGroupMeta(
 ): string {
   const meta: ProjectGroupSummary = {
     hostId: ws.hostId,
-    indicator: indicatorOverride ?? ws.indicator,
+    indicator: indicatorOverride ?? toUnifiedWorkspaceIndicator(ws.indicator),
     latestAt: workspaceActivityMs(ws),
   };
   return JSON.stringify(meta);
@@ -234,7 +253,8 @@ export function decodeProjectGroupMeta(title: string | null): ProjectGroupSummar
       typeof (parsed as ProjectGroupSummary).indicator === "string" &&
       typeof (parsed as ProjectGroupSummary).latestAt === "number"
     ) {
-      return parsed as ProjectGroupSummary;
+      const meta = parsed as ProjectGroupSummary;
+      return { ...meta, indicator: toUnifiedWorkspaceIndicator(meta.indicator) };
     }
   } catch {
     // Ignore malformed metadata.
@@ -348,7 +368,7 @@ export function assembleHostTree(input: {
   const activeGroupByProject = new Map<string, { indicator: WorkspaceIndicator }>();
   for (const group of input.projectIndicatorGroups ?? []) {
     activeGroupByProject.set(group.key, {
-      indicator: (group.title as WorkspaceIndicator | null) ?? "done",
+      indicator: toUnifiedWorkspaceIndicator((group.title as string | null) ?? "done"),
     });
   }
 
@@ -493,11 +513,11 @@ export function workspaceGroupKeys(
   ws: Pick<PluginWorkspaceSnapshot, "project" | "pinnedAt"> & ProjectGroupMetaSource,
   resolveIndicator?: (workspace: PluginWorkspaceSnapshot) => WorkspaceIndicator,
 ): GroupKey[] {
-  // R160 addendum 4: workspace grouping/status uses the host-native indicator
-  // unless the caller supplies the R50 effective-indicator resolver (pending
-  // user choices -> official needs_input). Without it the native semantics are
-  // unchanged for generic model consumers.
-  const indicator = resolveIndicator ? resolveIndicator(ws as PluginWorkspaceSnapshot) : ws.indicator;
+  // R165: unified indicator from the caller's aggregate resolver, or the native
+  // indicator normalized through the shared state machine at the boundary.
+  const indicator = resolveIndicator
+    ? toUnifiedWorkspaceIndicator(resolveIndicator(ws as PluginWorkspaceSnapshot))
+    : toUnifiedWorkspaceIndicator(ws.indicator);
   // Projectless workspaces (Paseo 0.21.4) join one fixed group per host instead
   // of dereferencing a null project ref; never the "__unassigned__" placeholder,
   // which means "project ref still syncing".
@@ -511,9 +531,8 @@ export function workspaceGroupKeys(
   if (ws.pinnedAt) {
     keys.push({ key: WORKSPACE_GROUP_PREFIXES.pinned, title: indicator });
   } else {
-    // R160 approved_v3_unified: native attention joins the orange 待查看 bucket
-    // at projection time too, so the status view's sort order and membership
-    // stay one merged list. Other groups keep their native indicator untouched.
+    // R165: every unified state (including green needs_review) keeps its own
+    // status group; no legacy folding into orange.
     const statusIndicator = statusViewGroupIndicator(indicator);
     keys.push({ key: WORKSPACE_GROUP_PREFIXES.status + statusIndicator, title: statusIndicator });
   }
@@ -589,32 +608,19 @@ export function partitionWorkspaceGroups(
   };
 }
 
-export const STATUS_GROUP_ORDER: readonly WorkspaceIndicator[] = [
-  "needs_input",
-  "running",
-  "failed",
-  "waiting",
-  "done",
-];
+/** R165: the one c-27 priority order from the shared state machine. */
+export const STATUS_GROUP_ORDER: readonly WorkspaceIndicator[] = UNIFIED_SESSION_STATE_ORDER;
 
-export const STATUS_GROUP_LABELS: Record<WorkspaceIndicator, string> = {
-  needs_input: "待查看",
-  running: "运行中",
-  failed: "失败",
-  waiting: "等待中",
-  attention: "有新结果",
-  done: "已完成",
-};
+/** R165: the shared six Chinese labels (待确认/出错/运行中/等待中/待查看/已完成). */
+export const STATUS_GROUP_LABELS: Readonly<Record<WorkspaceIndicator, string>> = UNIFIED_SESSION_STATE_LABELS;
 
 /**
- * R160 approved_v3_unified: the status view no longer splits out a separate
- * green `attention` ("有新结果") group. Native attention workspaces are folded
- * into the original orange `needs_input` ("待查看") group. Individual session
- * rows keep their official attention wording/dot; only status grouping is
- * unified here.
+ * R165: status grouping uses the same six unified states. Native boundary names
+ * are normalized (attention -> green needs_review, needs_input -> orange
+ * needs_confirm, failed -> error); nothing is folded into another state.
  */
-export function statusViewGroupIndicator(indicator: WorkspaceIndicator): WorkspaceIndicator {
-  return indicator === "attention" ? "needs_input" : indicator;
+export function statusViewGroupIndicator(indicator: WorkspaceIndicator | PluginWorkspaceSnapshot["indicator"] | string): WorkspaceIndicator {
+  return toUnifiedWorkspaceIndicator(indicator);
 }
 
 export interface StatusSectionModel {
@@ -630,12 +636,11 @@ export function assembleStatusSections(input: {
   statusGroups: readonly Group<WorkspaceRef>[];
   workspaceSessionSummaries?: ReadonlyMap<string, SessionSummary>;
 }): StatusSectionModel[] {
-  // R160: canonicalize every input group (including a stale/raw `attention`
-  // group passed directly by a model consumer) before ordering, so the merged
-  // needs_input group owns all of its member workspaces and one summary.
+  // R165: normalize boundary/native group names and order strictly by the c-27
+  // unified priority. Every distinct unified state keeps its own group.
   const itemsByIndicator = new Map<WorkspaceIndicator, WorkspaceRef[]>();
   for (const group of input.statusGroups) {
-    const indicator = statusViewGroupIndicator(group.key as WorkspaceIndicator);
+    const indicator = statusViewGroupIndicator(group.key);
     if (!STATUS_GROUP_ORDER.includes(indicator)) continue;
     const existing = itemsByIndicator.get(indicator);
     if (existing) existing.push(...group.items);
@@ -682,11 +687,11 @@ export interface IndicatorVisual {
 }
 
 const INDICATOR_GLYPH_KINDS: Record<WorkspaceIndicator, StatusGlyphKind> = {
+  needs_confirm: "warning",
+  error: "error",
   running: "spinner",
-  needs_input: "warning",
-  failed: "error",
   waiting: "waiting",
-  attention: "attention",
+  needs_review: "attention",
   done: "done",
 };
 
@@ -741,16 +746,16 @@ export function indicatorColor(
   indicator: WorkspaceIndicator,
   colors: PluginTheme["colors"],
 ): string {
-  switch (indicator) {
-    case "needs_input":
+  switch (toUnifiedWorkspaceIndicator(indicator)) {
+    case "needs_confirm":
       return colors.statusWarning;
-    case "failed":
+    case "error":
       return colors.statusDanger;
     case "running":
       return isDarkColor(colors.surface0) ? RUNNING_DARK_COLOR : RUNNING_LIGHT_COLOR;
     case "waiting":
       return isDarkColor(colors.surface0) ? WAITING_DARK_COLOR : WAITING_LIGHT_COLOR;
-    case "attention":
+    case "needs_review":
       return colors.statusSuccess;
     case "done":
       return colors.foregroundMuted;
@@ -764,13 +769,14 @@ export function indicatorVisual(
   indicator: WorkspaceIndicator,
   colors: PluginTheme["colors"],
 ): IndicatorVisual {
+  const state = toUnifiedWorkspaceIndicator(indicator);
   const dark = isDarkColor(colors.surface0);
-  const color = indicatorColor(indicator, colors);
-  const isActive = indicator !== "done";
+  const color = indicatorColor(state, colors);
+  const isActive = isActiveUnifiedSessionState(state);
   const rowTintAlpha =
-    indicator === "done"
+    state === "done"
       ? 0
-      : indicator === "attention"
+      : state === "needs_review"
         ? dark
           ? 0.07
           : 0.04
@@ -779,12 +785,12 @@ export function indicatorVisual(
           : 0.05;
 
   return {
-    indicator,
+    indicator: state,
     // Unknown future indicators fall back to a static, legal glyph and label
     // instead of undefined (which would crash color parsing downstream).
-    glyphKind: INDICATOR_GLYPH_KINDS[indicator] ?? "done",
+    glyphKind: INDICATOR_GLYPH_KINDS[state] ?? "done",
     color,
-    label: STATUS_GROUP_LABELS[indicator] ?? "未知状态",
+    label: STATUS_GROUP_LABELS[state] ?? "未知状态",
     isActive,
     badgeBackground: isActive
       ? withColorAlpha(color, dark ? 0.18 : 0.12, colors.surface2)
@@ -812,34 +818,28 @@ export function resolveWorkspaceStatusDisplay(input: {
   showStatusFallback?: boolean;
   hideRedundantBadge?: boolean;
 }): { badgeLabel: string | null; metaStatusLabel: string | null } {
+  const state = toUnifiedWorkspaceIndicator(input.indicator);
   const custom = input.indicatorLabel?.trim() || null;
-  const defaultLabel = STATUS_GROUP_LABELS[input.indicator] ?? "未知状态";
+  const defaultLabel = STATUS_GROUP_LABELS[state] ?? "未知状态";
   const customLabel = custom !== null && custom !== defaultLabel ? custom : null;
-  if (input.indicator === "done") {
+  if (state === "done") {
     return { badgeLabel: null, metaStatusLabel: customLabel };
   }
   return { badgeLabel: customLabel, metaStatusLabel: null };
 }
 
-const SESSION_COUNT_INDICATOR: Record<SessionActiveKind, WorkspaceIndicator> = {
-  needs_input: "needs_input",
-  failed: "failed",
-  running: "running",
-  waiting: "waiting",
-};
-
 /**
- * R160 colour of the active numerator (workspace row and, addendum 3, every
- * group header): the most urgent official active bucket rendered through the
- * same indicatorColor mapping. attention/done are never active leads; zero
- * active renders the muted total only.
+ * R165 colour of the active numerator (workspace row and every group header):
+ * the most urgent unified active state rendered through the same indicatorColor
+ * mapping. needs_review is green, needs_confirm warning, error danger, etc.;
+ * null (no active row) renders the muted total only.
  */
 export function sessionCountColor(
   kind: SessionActiveKind | null,
   colors: PluginTheme["colors"],
 ): string {
   if (kind === null) return colors.foregroundMuted;
-  return indicatorColor(SESSION_COUNT_INDICATOR[kind], colors);
+  return indicatorColor(kind, colors);
 }
 
 /** Design-pixel width a workspace title keeps no matter how many badges share its row. */

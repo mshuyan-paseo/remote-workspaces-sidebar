@@ -432,12 +432,12 @@ test("reconnect-red: complete snapshot is authoritative only while connection is
   // Invalid connection and light strictly newer: official reduced fields win (plain idle → done).
   let decorated = decorateSessionStates([newerIdle], fullMap, invalid)[0];
   assert.equal(sessionStateBucket(decorated), "done");
-  assert.equal(sessionStatusLabel(decorated), "空闲");
+  assert.equal(sessionStatusLabel(decorated), "已完成");
   // Newer reduced data can also legitimately derive active/waiting/attention via the same official function.
   const newerWaiting = reducedLight({ status: "idle", backgroundWork: { count: 1 }, updatedAt: at(4), lastActivityAt: at(4) });
   assert.equal(sessionStateBucket(decorateSessionStates([newerWaiting], fullMap, invalid)[0]), "waiting");
   const newerAttention = reducedLight({ status: "idle", requiresAttention: true, attentionReason: "finished", updatedAt: at(4), lastActivityAt: at(4) });
-  assert.equal(sessionStateBucket(decorateSessionStates([newerAttention], fullMap, invalid)[0]), "attention");
+  assert.equal(sessionStateBucket(decorateSessionStates([newerAttention], fullMap, invalid)[0]), "needs_review");
   // Invalid connection but full is not older than light (equal or newer): keep official complete bucket.
   const equalTimeIdle = reducedLight({ status: "idle", updatedAt: at(10), lastActivityAt: at(10) });
   assert.equal(sessionStateBucket(decorateSessionStates([equalTimeIdle], fullMap, invalid)[0]), "running", "equal updatedAt → full not older → use full");

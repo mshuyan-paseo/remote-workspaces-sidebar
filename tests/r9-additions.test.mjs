@@ -75,7 +75,7 @@ const ids = (nodes) => nodes.map((node) => node.row.id);
 const W1 = refKey("h1", "w1");
 const NO_BG = { showBackgroundSessions: false, searchTerms: [] };
 
-test("session-listing: addendum 4 lists only non-done official buckets; official waitingOn/pendingPermissions and reduced fallback share one function", () => {
+test("session-listing: addendum 4 lists only non-done unified states; official waitingOn/pendingPermissions and reduced fallback share the shared state machine", () => {
   const idle = makeRow("idle-plain", { status: "idle", lastActivityAt: at(1) });
   const closed = makeRow("closed-plain", { status: "closed", lastActivityAt: at(2) });
   const init = makeRow("initializing", { status: "initializing", lastActivityAt: at(3) });
@@ -110,9 +110,9 @@ test("session-listing: addendum 4 lists only non-done official buckets; official
   assert.deepEqual(
     Object.fromEntries(raw.map((row) => [row.id, sessionStatusLabel(row)])),
     {
-      "idle-plain": "空闲", "closed-plain": "空闲", initializing: "空闲", "read-error": "空闲",
-      "unread-error": "出错", permission: "待查看", "unread-finished": "有新结果",
-      running: "运行中", "waiting-bg": "等待中", "waiting-on": "空闲",
+      "idle-plain": "已完成", "closed-plain": "已完成", initializing: "已完成", "read-error": "已完成",
+      "unread-error": "出错", permission: "待确认", "unread-finished": "待查看",
+      running: "运行中", "waiting-bg": "等待中", "waiting-on": "已完成",
     },
     "reduced public fields alone follow the official function (unknown waitingOn falls back to reduced attention/done)",
   );
@@ -123,15 +123,15 @@ test("session-listing: addendum 4 lists only non-done official buckets; official
   assert.equal(view.visibleRows.length, 10, "visibleRows keeps every visible session including hidden done rows");
   assert.deepEqual(ids(view.listedTree.roots), ["permission", "unread-error", "running", "waiting-bg", "waiting-on", "unread-finished"]);
   for (const hidden of [idle, closed, init, readError]) assert.ok(!ids(view.listedTree.roots).includes(hidden.id));
-  assert.deepEqual(view.listedTree.roots.map((node) => sessionStatusLabel(node.row)), ["待查看", "出错", "运行中", "等待中", "等待中", "有新结果"]);
-  assert.deepEqual(view.summaryAll, { total: 10, running: 1, active: 5, leadKind: "needs_input", idle: 4 });
+  assert.deepEqual(view.listedTree.roots.map((node) => sessionStatusLabel(node.row)), ["待确认", "出错", "运行中", "等待中", "等待中", "待查看"]);
+  assert.deepEqual(view.summaryAll, { total: 10, running: 1, active: 6, leadKind: "needs_confirm", state: "needs_confirm", idle: 4 });
   assert.equal(view.unlistedIdle, 4);
   assert.equal(view.unlistedIdleInOwnSearch, 4);
   assert.equal(view.titleMatches, view.visibleRows);
   assert.equal(view.listedTree.summary.total, 6, "listed tree itself contains only listable rows");
   assert.equal(summarizeSessions(raw).idle, 5, "without complete data the same official function sees waiting-on as reduced done");
 
-  // Viewing 有新结果 (finished or error) flips attention→done immediately: it leaves the list but stays in total.
+  // Viewing the green 待查看 / error notice flips needs_review/error→done immediately: it leaves the list but stays in total.
   const viewedFinished = { ...unreadFinished, requiresAttention: false };
   const viewedError = { ...unreadError, requiresAttention: false };
   const afterRaw = raw.map((row) => row.id === "unread-finished" ? viewedFinished : row.id === "unread-error" ? viewedError : row);
@@ -140,12 +140,12 @@ test("session-listing: addendum 4 lists only non-done official buckets; official
   afterFull.set(agentStateKey("h1", "unread-error"), fullSnapshot(viewedError));
   const after = buildSessionIndex(afterRaw, { ...NO_BG, fullAgentStates: afterFull }).views.get(W1);
   assert.deepEqual(ids(after.listedTree.roots), ["permission", "running", "waiting-bg", "waiting-on"]);
-  assert.deepEqual(after.summaryAll, { total: 10, running: 1, active: 4, leadKind: "needs_input", idle: 6 });
+  assert.deepEqual(after.summaryAll, { total: 10, running: 1, active: 4, leadKind: "needs_confirm", state: "needs_confirm", idle: 6 });
   assert.equal(after.unlistedIdle, 6);
 
   const quiet = buildSessionIndex([idle, closed, readError, init], { ...NO_BG, fullAgentStates: complete }).views.get(W1);
   assert.equal(quiet.listedTree.roots.length, 0, "all-done workspace has no rows, no arrow target and no blank list");
-  assert.deepEqual(quiet.summaryAll, { total: 4, running: 0, active: 0, leadKind: null, idle: 4 });
+  assert.deepEqual(quiet.summaryAll, { total: 4, running: 0, active: 0, leadKind: null, state: "done", idle: 4 });
   assert.equal(quiet.unlistedIdle, 4);
 });
 
@@ -160,7 +160,7 @@ test("session-listing: addendum 2/4 + R72 drops every child from lists and count
   assert.equal(promoted.withIdleTree.roots[0].children.length, 0);
   assert.equal(sessionStateBucket(doneParent), "done", "a stopped parent with a running child is NOT synthesized as waiting");
   assert.equal(sessionStateBucket(runningChild), "running", "the raw child row keeps its own official bucket even though it is never shown");
-  assert.deepEqual(promoted.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 }, "the running child adds neither active nor total to the workspace");
+  assert.deepEqual(promoted.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, state: "done", idle: 1 }, "the running child adds neither active nor total to the workspace");
   assert.equal(promoted.unlistedIdle, 1);
 
   // Official waiting comes only from complete waitingOn>0: then the parent itself is waiting and listed, still without children.
@@ -172,16 +172,16 @@ test("session-listing: addendum 2/4 + R72 drops every child from lists and count
   assert.equal(sessionStateBucket(family.listedTree.roots[0].row), "waiting");
   assert.deepEqual(family.visibleRows.map((row) => row.id), ["waiting-parent"]);
   assert.deepEqual(family.listedTree.roots[0].children, [], "a running child never nests under a waiting parent in the display tree");
-  assert.deepEqual(family.summaryAll, { total: 1, running: 0, active: 1, leadKind: "waiting", idle: 0 });
+  assert.deepEqual(family.summaryAll, { total: 1, running: 0, active: 1, leadKind: "waiting", state: "waiting", idle: 0 });
 
   const pendingParent = makeRow("pending-parent", { status: "idle", lastActivityAt: at(48) });
   const hiddenDoneKid = makeRow("hidden-done-kid", { status: "closed", parentAgent: pendingParent.ref, lastActivityAt: at(3) });
   const pendingFull = new Map([[agentStateKey("h1", "pending-parent"), fullSnapshot(pendingParent, { pendingPermissions: [{ id: "p" }] })]]);
   const pendingView = buildSessionIndex([pendingParent, hiddenDoneKid], { ...NO_BG, fullAgentStates: pendingFull }).views.get(W1);
   assert.deepEqual(ids(pendingView.listedTree.roots), ["pending-parent"]);
-  assert.equal(sessionStateBucket(pendingView.listedTree.roots[0].row), "needs_input");
+  assert.equal(sessionStateBucket(pendingView.listedTree.roots[0].row), "needs_confirm");
   assert.equal(pendingView.listedTree.roots[0].children.length, 0);
-  assert.deepEqual(pendingView.summaryAll, { total: 1, running: 0, active: 1, leadKind: "needs_input", idle: 0 }, "a done child is not counted in total/idle either");
+  assert.deepEqual(pendingView.summaryAll, { total: 1, running: 0, active: 1, leadKind: "needs_confirm", state: "needs_confirm", idle: 0 }, "a done child is not counted in total/idle either");
   assert.equal(pendingView.unlistedIdle, 0);
 
   // Done parent + unread child + read-error child: only the top-level done parent belongs to the workspace; no child is promoted or counted.
@@ -191,7 +191,7 @@ test("session-listing: addendum 2/4 + R72 drops every child from lists and count
   assert.deepEqual(promotedKids.visibleRows.map((row) => row.id), ["done-parent"]);
   assert.deepEqual(ids(promotedKids.listedTree.roots), [], "an unread child is not promoted into the default list");
   assert.deepEqual(ids(promotedKids.withIdleTree.roots), ["done-parent"]);
-  assert.deepEqual(promotedKids.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 });
+  assert.deepEqual(promotedKids.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, state: "done", idle: 1 });
   assert.equal(promotedKids.unlistedIdle, 1);
 
   // Listed parent: children are absent from the display and every counter, but archive impact/confirmation count every complete-snapshot child.
@@ -205,14 +205,14 @@ test("session-listing: addendum 2/4 + R72 drops every child from lists and count
   assert.deepEqual(ids(view.listedTree.roots), ["failed-parent"]);
   assert.deepEqual(ids(view.listedTree.roots[0].children), [], "running and unread children are not nested under the failed parent");
   assert.deepEqual(view.withIdleTree.roots.map((node) => node.row.id), ["failed-parent"]);
-  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 1, leadKind: "failed", idle: 0 }, "only the failed top-level parent counts");
+  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 1, leadKind: "error", state: "error", idle: 0 }, "only the failed top-level parent counts as unified error");
   assert.equal(view.unlistedIdle, 0);
   assert.deepEqual(computeSessionArchiveImpact(errorFamily, failedParent), { children: 3, running: 1 }, "archive prediction still consumes the full unfiltered rows");
   assert.equal(sessionArchiveSummary(failedParent, computeSessionArchiveImpact(errorFamily, failedParent)), "连同 3 个子会话，1 个运行中将中断");
   assert.equal(sessionArchiveSummary({ status: "idle" }, { children: 3, running: 1 }), "连同 3 个子会话，1 个运行中将中断");
 });
 
-test("session-listing: addendum 2/4 显示更多 caps only official attention roots over five; active and matched done rows are exempt", () => {
+test("session-listing: addendum 2/4 显示更多 caps only unified needs_review roots over five; active and matched done rows are exempt", () => {
   assert.equal(SESSION_UNREAD_LIMIT, 5);
   const active = [
     makeRow("needs", { status: "idle", requiresAttention: true, attentionReason: "permission", lastActivityAt: at(100) }),
@@ -233,14 +233,14 @@ test("session-listing: addendum 2/4 显示更多 caps only official attention ro
   assert.deepEqual(ids(view.listedTree.roots), [
     "needs", "failed", "running", "waiting",
     "attention-1", "attention-2", "attention-3", "attention-4", "attention-5", "attention-6",
-  ], "official priority: needs_input→failed→running→waiting→attention; done never listed");
-  assert.deepEqual(view.summaryAll, { total: 17, running: 1, active: 4, leadKind: "needs_input", idle: 7 });
+  ], "unified priority: needs_confirm→error→running→waiting→needs_review; done never listed");
+  assert.deepEqual(view.summaryAll, { total: 17, running: 1, active: 10, leadKind: "needs_confirm", state: "needs_confirm", idle: 7 });
 
   const capped = allocateVisibleRoots(view.listedTree, false);
   assert.deepEqual(ids(capped.roots), [...ids(view.listedTree.roots).slice(0, 9)]);
   assert.equal(capped.hiddenCount, 1);
   for (const node of view.listedTree.roots) {
-    assert.equal(node.exempt, !node.row.id.startsWith("attention-"), `${node.row.id}: only official attention consumes slots`);
+    assert.equal(node.exempt, !node.row.id.startsWith("attention-"), `${node.row.id}: only unified needs_review consumes slots`);
   }
   const all = allocateVisibleRoots(view.listedTree, true);
   assert.equal(all.roots.length, 10);
@@ -262,7 +262,7 @@ test("session-listing: addendum 2/4 显示更多 caps only official attention ro
   const searchView = buildSessionIndex([...matchedAttention, matchedDone], { showBackgroundSessions: false, searchTerms: ["待看"] }).views.get(W1);
   assert.equal(searchView.titleHit, true);
   assert.ok(ids(searchView.matchedTree.roots).includes("done-matched"));
-  assert.deepEqual(searchView.summaryMatched, { total: 7, running: 0, active: 0, leadKind: null, idle: 1 });
+  assert.deepEqual(searchView.summaryMatched, { total: 7, running: 0, active: 6, leadKind: "needs_review", state: "needs_review", idle: 1 });
   const searchAllocation = allocateVisibleRoots(searchView.matchedTree, false);
   assert.equal(searchAllocation.roots.length, 6);
   assert.ok(ids(searchAllocation.roots).includes("done-matched"));
@@ -271,7 +271,7 @@ test("session-listing: addendum 2/4 显示更多 caps only official attention ro
   assert.equal(searchView.matchedTree.roots.find((node) => node.row.id === "done-matched").exempt, true);
 });
 
-test("session-listing: addendum 2/4 search lists title-matched done rows, and workspace-own search lists official non-done rows plus only matched done", () => {
+test("session-listing: addendum 2/4 search lists title-matched done rows, and workspace-own search lists unified non-done rows plus only matched done", () => {
   const deploy = makeRow("deploy", { status: "running", title: "部署运行", lastActivityAt: at(1) });
   const attention = makeRow("attention", { status: "idle", requiresAttention: true, attentionReason: "finished", title: "完成待看", lastActivityAt: at(2) });
   const tidyDone = makeRow("tidy-idle", { status: "idle", title: "整理空闲", lastActivityAt: at(3) });
@@ -286,7 +286,7 @@ test("session-listing: addendum 2/4 search lists title-matched done rows, and wo
   assert.equal(normal.titleMatches, normal.visibleRows);
   assert.equal(normal.matchedTree, normal.listedTree);
   assert.equal(normal.searchListedTree, normal.listedTree);
-  assert.deepEqual(normal.summaryAll, { total: 5, running: 1, active: 1, leadKind: "running", idle: 3 }, "hidden background done is outside visible totals; attention is listed but not active");
+  assert.deepEqual(normal.summaryAll, { total: 5, running: 1, active: 2, leadKind: "running", state: "running", idle: 3 }, "hidden background done is outside visible totals; needs_review is listed and active");
   assert.equal(normal.unlistedIdle, 3);
   assert.equal(normal.unlistedIdleInOwnSearch, 3);
 
@@ -296,8 +296,8 @@ test("session-listing: addendum 2/4 search lists title-matched done rows, and wo
   assert.deepEqual(ids(idleHit.matchedTree.roots), ["tidy-idle"]);
   assert.equal(sessionStateBucket(idleHit.matchedTree.roots[0].row), "done");
   assert.equal(idleHit.matchedTree.roots[0].depth, 0);
-  assert.deepEqual(idleHit.summaryAll, { total: 5, running: 1, active: 1, leadKind: "running", idle: 3 });
-  assert.deepEqual(idleHit.summaryMatched, { total: 1, running: 0, active: 0, leadKind: null, idle: 1 });
+  assert.deepEqual(idleHit.summaryAll, { total: 5, running: 1, active: 2, leadKind: "running", state: "running", idle: 3 });
+  assert.deepEqual(idleHit.summaryMatched, { total: 1, running: 0, active: 0, leadKind: null, state: "done", idle: 1 });
   assert.equal(idleHit.unlistedIdle, 3);
   assert.equal(idleHit.unlistedIdleInOwnSearch, 2, "only the matched done title joins the workspace-own list");
   assert.deepEqual(ids(idleHit.searchListedTree.roots), ["deploy", "attention", "tidy-idle"]);
@@ -311,11 +311,11 @@ test("session-listing: addendum 2/4 search lists title-matched done rows, and wo
 
   const activeHit = buildSessionIndex(raw, options(["部署"])).views.get(W1);
   assert.deepEqual(ids(activeHit.matchedTree.roots), ["deploy"]);
-  assert.deepEqual(activeHit.summaryMatched, { total: 1, running: 1, active: 1, leadKind: "running", idle: 0 });
+  assert.deepEqual(activeHit.summaryMatched, { total: 1, running: 1, active: 1, leadKind: "running", state: "running", idle: 0 });
   assert.equal(activeHit.unlistedIdleInOwnSearch, 3);
   const attentionHit = buildSessionIndex(raw, options(["待看"])).views.get(W1);
   assert.deepEqual(ids(attentionHit.matchedTree.roots), ["attention"]);
-  assert.deepEqual(attentionHit.summaryMatched, { total: 1, running: 0, active: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(attentionHit.summaryMatched, { total: 1, running: 0, active: 1, leadKind: "needs_review", state: "needs_review", idle: 0 });
 
   const ownOnly = buildSessionIndex(raw, options(["前端"])).views.get(W1);
   assert.equal(ownOnly.titleHit, false);
@@ -329,7 +329,7 @@ test("session-listing: addendum 2/4 search lists title-matched done rows, and wo
   assert.equal(bgOffSearch.titleHit, false);
   assert.equal(bgOffSearch.unlistedIdle, 3);
   const bgOn = buildSessionIndex(raw, options([], true)).views.get(W1);
-  assert.deepEqual(bgOn.summaryAll, { total: 6, running: 1, active: 1, leadKind: "running", idle: 4 });
+  assert.deepEqual(bgOn.summaryAll, { total: 6, running: 1, active: 2, leadKind: "running", state: "running", idle: 4 });
   assert.equal(bgOn.unlistedIdle, 4);
   const bgOnHit = buildSessionIndex(raw, options(["后台空闲"], true)).views.get(W1);
   assert.equal(bgOnHit.titleHit, true);
@@ -337,11 +337,11 @@ test("session-listing: addendum 2/4 search lists title-matched done rows, and wo
   assert.equal(bgOnHit.unlistedIdleInOwnSearch, 3);
 
   const direct = buildSessionTree(decorateSessionStates([deploy, attention]));
-  assert.deepEqual(direct.roots.map((node) => sessionStateBucket(node.row)), ["running", "attention"]);
-  assert.deepEqual(direct.summary, { total: 2, running: 1, active: 1, leadKind: "running", idle: 0 });
+  assert.deepEqual(direct.roots.map((node) => sessionStateBucket(node.row)), ["running", "needs_review"]);
+  assert.deepEqual(direct.summary, { total: 2, running: 1, active: 2, leadKind: "running", state: "running", idle: 0 });
 });
 
-test("session-counts: addendum 3 group sums reuse SessionSummary and official priority for the group lead color", () => {
+test("session-counts: addendum 3 group sums reuse SessionSummary and unified priority/state for the group lead color", () => {
   const running = [makeRow("r1", { status: "running" }), makeRow("r2", { status: "running" })];
   const waiting = [makeRow("w1", { status: "idle", backgroundWork: { count: 1 } })];
   const done = [makeRow("d1", { status: "idle" }), makeRow("d2", { status: "closed" })];
@@ -355,21 +355,22 @@ test("session-counts: addendum 3 group sums reuse SessionSummary and official pr
     ["p3", summarizeSessions([...failed, ...needs])],
     ["p4", summarizeSessions([])],
   ]);
-  assert.deepEqual(summaries.get("p1"), { total: 3, running: 2, active: 3, leadKind: "running", idle: 0 }, "user scenario: 2 running + 1 waiting + 2 done displays 3/5 with blue lead");
-  assert.deepEqual(summaries.get("p2"), { total: 3, running: 0, active: 0, leadKind: null, idle: 2 }, "attention is neither active nor hidden done");
-  assert.deepEqual(summaries.get("p4"), { total: 0, running: 0, active: 0, leadKind: null, idle: 0 });
+  assert.deepEqual(summaries.get("p1"), { total: 3, running: 2, active: 3, leadKind: "running", state: "running", idle: 0 }, "user scenario: 2 running + 1 waiting displays 3/3 with blue lead");
+  assert.deepEqual(summaries.get("p2"), { total: 3, running: 0, active: 1, leadKind: "needs_review", state: "needs_review", idle: 2 }, "needs_review is an active green lead; done stays hidden idle");
+  assert.deepEqual(summaries.get("p4"), { total: 0, running: 0, active: 0, leadKind: null, state: "done", idle: 0 });
 
   const whole = mergeSessionSummaries(summaries.values());
   assert.deepEqual(whole, summarizeSessions(all), "merging member summaries equals summarizing the union");
-  assert.deepEqual(whole, { total: 8, running: 2, active: 5, leadKind: "needs_input", idle: 2 });
-  assert.deepEqual(mergeSessionSummaries([summaries.get("p1"), summaries.get("p2")]), { total: 6, running: 2, active: 3, leadKind: "running", idle: 2 });
+  assert.deepEqual(whole, { total: 8, running: 2, active: 6, leadKind: "needs_confirm", state: "needs_confirm", idle: 2 });
+  assert.deepEqual(mergeSessionSummaries([summaries.get("p1"), summaries.get("p2")]), { total: 6, running: 2, active: 4, leadKind: "running", state: "running", idle: 2 });
   const reversed = mergeSessionSummaries([summaries.get("p2"), summaries.get("p1")]);
   assert.deepEqual(reversed, mergeSessionSummaries([summaries.get("p1"), summaries.get("p2")]), "order independent");
-  const priorities = ["done", "attention", "waiting", "running", "failed", "needs_input"];
+  const priorities = ["done", "needs_review", "waiting", "running", "error", "needs_confirm"];
   for (const kind of priorities) {
-    const row = kind === "needs_input" ? needs[0] : kind === "failed" ? failed[0] : kind === "running" ? running[0] : kind === "waiting" ? waiting[0] : kind === "attention" ? attention[0] : done[0];
+    const row = kind === "needs_confirm" ? needs[0] : kind === "error" ? failed[0] : kind === "running" ? running[0] : kind === "waiting" ? waiting[0] : kind === "needs_review" ? attention[0] : done[0];
     const summary = summarizeSessions([row]);
-    if (["needs_input", "failed", "running", "waiting"].includes(kind)) assert.equal(summary.leadKind, kind);
+    assert.equal(summary.state, kind);
+    if (kind !== "done") assert.equal(summary.leadKind, kind);
     else assert.equal(summary.leadKind, null);
   }
 });

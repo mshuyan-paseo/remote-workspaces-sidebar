@@ -422,7 +422,7 @@ test("R147 r2 R147-03: malformed light-wire workbenchReview (incl explicit null)
   const legacyWire = sessionModel.decodeSessionSnapshot(JSON.stringify({ ...base, pendingChoices: { expiresAt: [NOW + 60_000] } }));
   assert.equal(Object.prototype.hasOwnProperty.call(base, "workbenchReview"), false, "encode of empty metadata omits workbenchReview entirely");
   assert.equal(legacyWire.workbenchReviewStatus, undefined);
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([legacyWire], null, null, NOW)[0]), "needs_input", "absent new key legacy pendingChoices still promotes");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([legacyWire], null, null, NOW)[0]), "needs_confirm", "absent new key legacy pendingChoices still promotes");
   const clock = createFakeClock(NOW);
   const directory = new official.OfficialAgentStateDirectory({ getClient: () => ({ agents: { list: async () => { throw new Error("offline"); } } }), scheduler: clock.scheduler, now: clock.now });
   directory.setLightStates(new Map([[official.agentStateKey(legacyWire.hostId, legacyWire.id), { updatedAt: legacyWire.updatedAt, pendingChoices: legacyWire.pendingChoices, workbenchReview: null, workbenchReviewStatus: legacyWire.workbenchReviewStatus }]]));
@@ -432,7 +432,7 @@ test("R147 r2 R147-03: malformed light-wire workbenchReview (incl explicit null)
   const validRow = sessionModel.decodeSessionSnapshot(JSON.stringify({ ...base, workbenchReview: { source: "qa-v1", items: [{ unreadAssistant: true, awaitingExpiresAt: null }] } }));
   assert.equal(validRow.workbenchReviewStatus, undefined);
   assert.deepEqual(validRow.workbenchReview, { source: "qa-v1", items: [{ unreadAssistant: true, awaitingExpiresAt: null }] });
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([validRow], null, null, NOW)[0]), "needs_input");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([validRow], null, null, NOW)[0]), "needs_confirm");
 });
 
 test("R147 r2 suggestion: 41+ unread legacy qa-answers stay actionable and identical on complete/light wire/decorate/directory (no silent 40-item truncation)", () => {
@@ -453,8 +453,8 @@ test("R147 r2 suggestion: 41+ unread legacy qa-answers stay actionable and ident
   assert.equal(row.workbenchReview.items.length, 41);
   const lightStatus = qa.workbenchReviewStatusFromSummary(row.workbenchReview, NOW);
   assert.deepEqual({ ...lightStatus }, { ...completeStatus }, "light summary counts/actionable match complete path exactly");
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, null, NOW)[0]), "needs_input", "light-only 41 unread promotes");
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], new Map([[official.agentStateKey("h1", "a1"), complete]]), new Set(["h1"]), NOW)[0]), "needs_input", "complete+live authoritative path promotes the same");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, null, NOW)[0]), "needs_confirm", "light-only 41 unread promotes");
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], new Map([[official.agentStateKey("h1", "a1"), complete]]), new Set(["h1"]), NOW)[0]), "needs_confirm", "complete+live authoritative path promotes the same");
   const clock = createFakeClock(NOW);
   const directory = new official.OfficialAgentStateDirectory({ getClient: () => ({ agents: { list: async () => { throw new Error("offline"); } } }), scheduler: clock.scheduler, now: clock.now });
   directory.setLightStates(new Map([[official.agentStateKey("h1", "a1"), { updatedAt: row.updatedAt, pendingChoices: row.pendingChoices ?? null, workbenchReview: row.workbenchReview ?? null, workbenchReviewStatus: row.workbenchReviewStatus }]]));

@@ -71,7 +71,7 @@ function assertValidEverywhere(raw, expected, label) {
   const row = sessionModel.decodeSessionSnapshot(JSON.stringify(wire));
   assert.equal(row.workbenchReviewStatus, undefined, `${label}: valid wire never invalid`);
   assert.ok(row.workbenchReview, `${label}: decoded row carries summary`);
-  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, null, NOW)[0]), expected.actionable ? "needs_input" : "running", `${label}: light promotion parity`);
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, null, NOW)[0]), expected.actionable ? "needs_confirm" : "running", `${label}: light promotion parity`);
 }
 
 function paddedDoc(targetBytes, fill = "x") {
