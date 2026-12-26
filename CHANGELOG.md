@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.12.10（2026-12-26）
 
 > 242-RWS-r140 系列未发版变更，基于 `v0.12.9`；仅功能分支 `feat/r140-242-audit-fixes`，版本号保持 `0.12.9`。
 
