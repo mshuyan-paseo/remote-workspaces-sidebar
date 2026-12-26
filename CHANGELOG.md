@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.13.1（2026-12-26）
 
 ### R153 手机端 UI v2 1:1 预览落地、默认隐藏搜索框与 R151 调度抽屉（2026-12-26，预发布版本保持 `0.13.0`，后续发版目标 `v0.13.1`）
 
