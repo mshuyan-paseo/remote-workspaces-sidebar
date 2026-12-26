@@ -5,11 +5,12 @@
  * (≤640px). Wide PC desktop renders nothing (PC uses cross-host-orchestrator's
  * addSidebarFooterItem instead, so the two never duplicate).
  *
- * R153 visual contract (approved 1:1 preview-mobile-v2):
- *  - the bar lives in the official quota surface (theme.colors.surface1), frameless,
+ * R153 visual contract (approved 1:1 preview-mobile-v2) with R160 polish:
+ *  - the bar lives in the native quota surface (theme.colors.surface2), frameless,
  *    with only a 1px bottom hairline;
- *  - collapsed: restrained typographic chips (muted short alias + 13px/500 tabular
- *    numerals, muted slash, amber only ≥65%, soft red only ≥85%) — no green dots;
+ *  - collapsed: ~36px row with 14px restrained typographic chips (muted 14px/400
+ *    alias + 14px/500 tabular numerals, muted slash, amber only ≥65%, soft red only ≥85%)
+ *    plus invisible vertical hitSlop for ≥44px touch; no green dots;
  *  - expanded: compact 28px single-line rows inside the same gray block, CPU/memory
  *    percentages on the right with honest "—" for unready CPU; tapping anywhere
  *    opens the detail drawer;
@@ -61,6 +62,7 @@ import {
   shortHostNames,
   writeHostResourcePreferences,
 } from "./host-resource-monitor.ts";
+import { Icon } from "@getpaseo/plugin/client/ui";
 
 export interface MobileHostResourceBarTheme {
   readonly colors: HostResourceThemeColors & {
@@ -196,20 +198,26 @@ interface SummaryChipModel {
   readonly severity: HostMetricSeverity;
 }
 
+/** R160: collapsed mobile summary matches the native quota row: 14px alias and 14px/500 tabular numerals. */
+const SUMMARY_NAME_FONT_SIZE = 14;
+const SUMMARY_NAME_FONT_WEIGHT = 400;
+const SUMMARY_VALUE_FONT_SIZE = 14;
+const SUMMARY_VALUE_FONT_WEIGHT = 500;
+
 function SummaryChip({ chip, colors }: { chip: SummaryChipModel; colors: ThemeColors }) {
   const valueColor = metricColor(colors, chip.severity);
   return (
     <View testID={`host-resource-chip-${chip.serverId}`} style={{ flexDirection: "row", alignItems: "baseline", flexShrink: 0 }}>
       <Text
         testID={`host-resource-chip-name-${chip.serverId}`}
-        style={{ fontSize: 12.5, lineHeight: 17, fontWeight: "400", color: colors.foregroundMuted }}
+        style={{ fontSize: SUMMARY_NAME_FONT_SIZE, lineHeight: 18, fontWeight: "400", color: colors.foregroundMuted }}
       >
         {`${chip.shortName} `}
       </Text>
       <Text
         testID={`host-resource-chip-value-${chip.serverId}`}
         style={{
-          fontSize: 13,
+          fontSize: SUMMARY_VALUE_FONT_SIZE,
           lineHeight: 18,
           fontWeight: "500",
           fontVariant: ["tabular-nums"],
@@ -655,9 +663,8 @@ function ResourceDetailDrawer({
                     opacity: controlPending ? 0.6 : 1,
                   }}
                 >
-                  <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: "500", color: colors.foreground }}>
-                    {`${paused ? "▶" : "⏸"} ${pauseLabel}`}
-                  </Text>
+                  <Icon name={paused ? "Play" : "Pause"} size={14} color={colors.foreground} />
+                  <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: "500", color: colors.foreground }}>{pauseLabel}</Text>
                 </Pressable>
               ) : null}
               <Pressable
@@ -919,11 +926,11 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
     [samples, shortNames],
   );
   // Budget the one-line summary against the measured inner row width and each
-  // chip's mixed-weight typographic width (muted alias at 12.5/400 + numerals at 13/500).
+  // chip's mixed-weight typographic width (muted alias at 14/400 + numerals at 14/500).
   const summaryPlan = useMemo(() => {
     const chipWidths = summaryChips.map((chip) =>
-      measureHostResourceSummaryTextWidth(`${chip.shortName} `, 12.5, 400)
-      + measureHostResourceSummaryTextWidth(`${chip.cpuText}/${chip.memText}`, 13, 500)
+      measureHostResourceSummaryTextWidth(`${chip.shortName} `, SUMMARY_NAME_FONT_SIZE, SUMMARY_NAME_FONT_WEIGHT)
+      + measureHostResourceSummaryTextWidth(`${chip.cpuText}/${chip.memText}`, SUMMARY_VALUE_FONT_SIZE, SUMMARY_VALUE_FONT_WEIGHT)
       + 0.8,
     );
     const fallbackWidth = viewportWidth !== null && Number.isFinite(viewportWidth) && viewportWidth > 0
@@ -970,7 +977,7 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
   return (
     <View
       testID="host-resource-bar"
-      style={{ backgroundColor: colors.surface1, borderBottomWidth: 1, borderBottomColor: colors.border }}
+      style={{ backgroundColor: colors.surface2, borderBottomWidth: 1, borderBottomColor: colors.border }}
     >
       <Pressable
         testID="host-resource-summary"
@@ -978,10 +985,10 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
         accessibilityLabel={collapsed ? "主机资源摘要，点击展开" : "主机资源摘要，点击收起"}
         accessibilityState={{ expanded: !collapsed }}
         aria-expanded={!collapsed}
-        hitSlop={{ top: 5, bottom: 5, left: 0, right: 0 }}
+        hitSlop={{ top: 4, bottom: 4, left: 0, right: 0 }}
         onPress={toggleCollapsed}
         style={{
-          minHeight: 34,
+          minHeight: 36,
           paddingHorizontal: 16,
           paddingVertical: 6,
           flexDirection: "row",
@@ -1003,6 +1010,8 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
               style={{
                 height: 16,
                 paddingHorizontal: HOST_RESOURCE_SUMMARY_BADGE_PADDING / 2,
+                borderWidth: 1,
+                borderColor: colors.border,
                 borderRadius: 999,
                 backgroundColor: colors.surface2,
                 alignItems: "center",

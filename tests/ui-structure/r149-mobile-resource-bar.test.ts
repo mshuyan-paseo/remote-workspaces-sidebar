@@ -105,7 +105,7 @@ function barProps(extra: Record<string, unknown> = {}) {
   return { hosts: [], theme: lightTheme, layout: { compact: true, platform: "web" }, ...extra } as any;
 }
 
-test("R149/R153 ui-structure: bar stays fused in surface1 with typographic chips (no dot glyph); 5+ hosts fold the tail into +K while the expanded list keeps every host", async () => {
+test("R149/R153/R160 ui-structure: bar stays fused in surface2 with typographic chips (no dot glyph); 5+ hosts fold the tail into +K while the expanded list keeps every host", async () => {
   clearPool();
   const zHosts = ["零一", "零二", "零三", "零四", "零五"].map((label, index) => ({ serverId: `z${index + 1}`, label, status: "online" }));
   const zSnapshots = Object.fromEntries(zHosts.map((host, index) => [host.serverId, snapshot(host.serverId, { cpuPercent: 41 + index, memPercent: 61 + index })]));
@@ -114,7 +114,7 @@ test("R149/R153 ui-structure: bar stays fused in surface1 with typographic chips
   await flushUi();
   assertCleanStructure(renderer.toJSON());
   const bar = byTestId(renderer, "host-resource-bar")!;
-  assert.equal(flat(bar.props.style).backgroundColor, lightTheme.colors.surface1, "fuses into the official quota gray block");
+  assert.equal(flat(bar.props.style).backgroundColor, lightTheme.colors.surface2, "R160 fuses into the official quota surface2 gray block");
   assert.equal(flat(bar.props.style).borderBottomWidth, 1);
   const summary = byTestId(renderer, "host-resource-summary")!;
   const text = textOf(summary).replace(/\s+/g, " ").trim();
@@ -267,7 +267,7 @@ test("R149/R153 ui-structure: HostTreeSidebarView renders the bar at its very to
   const orderedIds = rootView.findAll((n) => typeof n.type === "string" && (n.props.testID === "host-resource-bar" || n.props.testID === "host-tree-toolbar"));
   assert.equal(orderedIds[0]?.props.testID, "host-resource-bar", "resource bar is the first child at the very top, directly above the toolbar");
   assert.equal(orderedIds[1]?.props.testID, "host-tree-toolbar");
-  assert.equal(flat(bar!.props.style).backgroundColor, lightTheme.colors.surface1, "fuses with the official quota surface1");
+  assert.equal(flat(bar!.props.style).backgroundColor, lightTheme.colors.surface2, "R160 fuses with the official quota surface2");
   assert.equal(mobile.root.findAll((n) => String(n.type) === "TextInput" && n.props.accessibilityLabel === "搜索主机与工作区").length, 0, "search is hidden by default — zero nodes");
   await unmountStructure(mobile);
 

@@ -646,7 +646,9 @@ test("waiting indicator: severity order, runningFirst sort, status sections and 
       assert.equal(Math.sign(cmp), Math.sign(i - j));
     }
   }
-  assert.deepEqual(STATUS_GROUP_ORDER, ["needs_input", "running", "failed", "waiting", "attention", "done"]);
+  // R160 approved_v3_unified: status view folds native attention into the orange
+  // needs_input (待查看) group; the individual attention visual remains below.
+  assert.deepEqual(STATUS_GROUP_ORDER, ["needs_input", "running", "failed", "waiting", "done"]);
 
   const project = makeProject("h1", "p1", "P1");
   const waiting = makeWorkspace("h1", project, "w-waiting", { indicator: "waiting" });

@@ -3114,15 +3114,19 @@ test('R47: R160追加三/四 官方完整会话驱动状态与计数——置顶
     await pageBundle.page.close();
   }
 
-  // --- loading/0 sessions: no invented 0/0 or workspace count; digits appear only when session rows arrive ---
+  // --- loading/0 sessions (R160 approved_v3_unified): workspace rows still omit counts, but every visible group header shows an accurate muted 0 instead of blank ---
   const loading = await openPage({ width: 1280, height: 900 });
   await seedAndMount(loading.page, { prefs: defaultPrefs({ viewMode: 'host' }), data: { hosts: [{ serverId: 'h1', label: '空主机', status: 'online' }], projects: [scene.p1], workspaces: [scene.pin, scene.docs], agents: [] } });
   await loading.page.getByRole('button', { name: /^打开工作区 周报整理，/ }).first().waitFor({ state: 'visible' });
   assert.equal(await workspaceRowCount(loading.page, '周报整理'), null, 'no sessions loaded: workspace row shows no badge, never workspace count or 0');
-  assert.equal(await headerCount(loading.page, '切换置顶分组', 'pinned-count'), null, 'no sessions: pinned header has no number, never 0/0 or workspace count');
-  assert.equal(await headerCount(loading.page, '主机 空主机，', 'host-count'), null, 'no sessions: host header has no number');
-  assert.equal(await headerCount(loading.page, '切换项目 核心项目', 'project-count'), null, 'no sessions: project header has no number');
-  assert.equal(await loading.page.getByText(/^0(\/0)?$/).count(), 0, 'no visible standalone zero count');
+  assert.equal((await headerCount(loading.page, '切换置顶分组', 'pinned-count'))?.text, '0', 'R160: visible pinned header shows a muted 0 instead of blank');
+  assert.equal((await headerCount(loading.page, '主机 空主机', 'host-count'))?.text, '0', 'R160: visible host header shows a muted 0 instead of blank');
+  assert.equal((await headerCount(loading.page, '切换项目 核心项目', 'project-count'))?.text, '0', 'R160: visible project header shows a muted 0 instead of blank');
+  for (const [prefix, testId] of [['切换置顶分组', 'pinned-count'], ['主机 空主机', 'host-count'], ['切换项目 核心项目', 'project-count']]) {
+    const zero = await headerCount(loading.page, prefix, testId);
+    assert.ok(zero && zero.spans.every((span) => span.color === 'rgb(113, 113, 122)'), `${prefix}: zero uses muted grey, never a fabricated active colour or 0/0`);
+  }
+  assert.equal(await loading.page.getByText('0/0', { exact: true }).count(), 0, 'never invent an active 0/0 ratio');
   await loading.page.evaluate((agents) => window.fixture.seed({ agents }), scene.agents.filter((agent) => agent.workspace.key === JSON.stringify(['h1', scene.pin.id])));
   await waitWorkspaceCount(loading.page, '周报整理', '1/2');
   assert.equal((await headerCount(loading.page, '切换置顶分组', 'pinned-count'))?.text, '1/2', 'digits appear together with loaded session data');
@@ -3352,24 +3356,44 @@ test('R47: R160 1280/300/390 浅色与深色——右侧数字与主机行数字
     const countBadge = openWorkspace?.parentElement?.querySelector('[data-testid="workspace-session-count"]');
     const hostCount = [...document.querySelectorAll('[role="button"]')]
       .find((node) => (node.getAttribute('aria-label') ?? '').startsWith('主机 主机一，'))?.querySelector('[data-testid="host-count"]');
+    const arrowNode = byLabel(`折叠会话 ${target}`);
+    const menuNode = byLabel(`工作区操作 ${target}`);
+    const sessionMenuNode = byLabel(`会话操作 ${sessionTitle}`);
     return {
       frame: box(document.querySelector('[data-testid="sidebar-view-frame"]')),
       workspaceOpen: box(openWorkspace),
-      workspaceArrow: box(byLabel(`折叠会话 ${target}`)),
-      workspaceMenu: box(byLabel(`工作区操作 ${target}`)),
+      workspaceArrow: box(arrowNode),
+      workspaceArrowHitSlop: arrowNode?.getAttribute('data-hitslop') ?? null,
+      workspaceMenu: box(menuNode),
+      workspaceMenuHitSlop: menuNode?.getAttribute('data-hitslop') ?? null,
       workspaceCount: box(countBadge),
       hostCount: box(hostCount),
       sessionOpen: box([...document.querySelectorAll('[role="button"]')]
         .find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开会话 ${sessionTitle}，`))),
-      sessionMenu: box(byLabel(`会话操作 ${sessionTitle}`)),
+      sessionMenu: box(sessionMenuNode),
+      sessionMenuHitSlop: sessionMenuNode?.getAttribute('data-hitslop') ?? null,
     };
   }, { target: longTitle, sessionTitle: '布局运行会话' });
-  for (const key of ['workspaceOpen', 'workspaceArrow', 'workspaceMenu', 'sessionOpen', 'sessionMenu']) {
+  const parseHitSlop = (raw) => {
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return typeof parsed === 'number' ? { top: parsed, bottom: parsed, left: parsed, right: parsed } : parsed;
+  };
+  for (const key of ['workspaceOpen', 'workspaceArrow', 'sessionOpen']) {
     assert.ok(touchGeometry[key], `touch: ${key} exists`);
     assert.ok(touchGeometry[key].height >= 44 - 0.1, `touch: ${key} hit height >= 44 (${touchGeometry[key].height})`);
-    if (key !== 'workspaceOpen' && key !== 'sessionOpen') {
-      assert.ok(touchGeometry[key].width >= 44 - 0.1, `touch: ${key} hit width >= 44 (${touchGeometry[key].width})`);
-    }
+  }
+  // R160: painted arrow/menu boxes are compact; invisible hitSlop keeps the ≥44px touch target.
+  assert.ok(touchGeometry.workspaceArrow.width > 0 && touchGeometry.workspaceArrow.width <= 24, `touch: workspace arrow painted slot is compact ≤24px (${touchGeometry.workspaceArrow.width})`);
+  for (const [key, slopKey] of [['workspaceArrow', 'workspaceArrowHitSlop'], ['workspaceMenu', 'workspaceMenuHitSlop'], ['sessionMenu', 'sessionMenuHitSlop']]) {
+    const boxValue = touchGeometry[key];
+    assert.ok(boxValue, `touch: ${key} exists`);
+    assert.ok(boxValue.width <= 28, `touch: ${key} stays a compact painted width ≤28px (${boxValue.width}×${boxValue.height})`);
+    // The arrow uses the full 44px coarse row height as its painted hit box, while row-end … stays ~22×22.
+    if (key !== 'workspaceArrow') assert.ok(boxValue.height <= 28, `touch: ${key} stays a compact painted trigger ≤28px (${boxValue.width}×${boxValue.height})`);
+    const slop = parseHitSlop(touchGeometry[slopKey]);
+    assert.ok(boxValue.width + (slop.left ?? 0) + (slop.right ?? 0) >= 44 - 0.1, `touch: ${key} effective hit width reaches ≥44 via invisible hitSlop (${boxValue.width}+${JSON.stringify(slop)})`);
+    assert.ok(boxValue.height + (slop.top ?? 0) + (slop.bottom ?? 0) >= 44 - 0.1, `touch: ${key} effective hit height reaches ≥44 via invisible hitSlop (${boxValue.height}+${JSON.stringify(slop)})`);
   }
   assert.ok(touchGeometry.workspaceOpen.right <= touchGeometry.frame.right + 0.5);
   assert.ok(touchGeometry.workspaceCount && touchGeometry.workspaceCount.width > 0);
@@ -3689,7 +3713,7 @@ test('R47: R160追加二 用户场景——5个会话2运行1等待2空闲：展
   }
 });
 
-test('R47: R160 r9-ui-fix 置顶/主机/状态层级——有会话即有箭头、展开块箭头列引导线贯穿并有块后间距、计数固定列右对齐使各行…同列、图标仍同列（390/1280 × 浅/深）', { timeout: 240000 }, async () => {
+test('R47: R160 r9-ui-fix/R160-v3 置顶/主机/状态层级——有会话即有箭头、展开块箭头列引导线贯穿并有块后间距、计数紧凑按内容右对齐、…紧贴计数且无计数行贴右边缘、图标仍同列（390/1280 × 浅/深）', { timeout: 240000 }, async () => {
   for (const entry of [
     { width: 390, height: 844, theme: 'light', shotName: 'r9-fix-hierarchy-390-light.png', label: '390-light' },
     { width: 390, height: 844, theme: 'dark', shotName: 'r9-fix-hierarchy-390-dark.png', label: '390-dark' },
@@ -3722,7 +3746,7 @@ test('R47: R160 r9-ui-fix 置顶/主机/状态层级——有会话即有箭头�
         const rect = (node) => { const r = node.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, centerX: r.left + r.width / 2 }; };
         const wsButton = (title) => find(`打开工作区 ${title}，`)[0];
         const wsOuter = (title) => wsButton(title).parentElement;
-        const menuLefts = find('工作区操作 ').map((node) => ({ label: node.getAttribute('aria-label'), left: rect(node).left }));
+        const menus = find('工作区操作 ').map((node) => ({ label: node.getAttribute('aria-label'), ...rect(node) }));
         const guide = document.querySelector('[data-testid="workspace-session-guide"]');
         const block = document.querySelector('[data-testid="workspace-session-block"]');
         const sessions = find('打开会话 ').map((node) => ({ label: node.getAttribute('aria-label'), outer: rect(node.parentElement), press: rect(node) }));
@@ -3732,7 +3756,7 @@ test('R47: R160 r9-ui-fix 置顶/主机/状态层级——有会话即有箭头�
           return [title, badge ? { text: [...badge.querySelectorAll('span')].map((span) => span.textContent).join(''), rect: rect(badge) } : null];
         }));
         const nextWorkspaceTop = Math.min(...buttons.filter((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 ')).map((node) => node.parentElement.getBoundingClientRect().top).filter((top) => block && top > block.getBoundingClientRect().bottom - 0.5));
-        return { nextWorkspaceTop, guide: guide ? rect(guide) : null, guideColor: guide ? getComputedStyle(guide).backgroundColor : null, block: block ? rect(block) : null, sessions, wsOpen: ws('发布收尾'), wsIdle: ws('设备管理'), wsZero: ws('空白归档准备区'), wsMany: ws('跨部门长期维护与发布流程总览工作区'), menuLefts, counts };
+        return { nextWorkspaceTop, guide: guide ? rect(guide) : null, guideColor: guide ? getComputedStyle(guide).backgroundColor : null, block: block ? rect(block) : null, sessions, wsOpen: ws('发布收尾'), wsIdle: ws('设备管理'), wsZero: ws('空白归档准备区'), wsMany: ws('跨部门长期维护与发布流程总览工作区'), menus, counts };
       });
       const label = entry.label;
       assert.equal(await page.getByRole('button', { name: '折叠会话 发布收尾', exact: true }).count(), 1, `${label}: expanded active workspace keeps collapse arrow`);
@@ -3751,16 +3775,39 @@ test('R47: R160 r9-ui-fix 置顶/主机/状态层级——有会话即有箭头�
       assert.equal(snap.guideColor, entry.theme === 'dark' ? 'rgb(55, 65, 81)' : 'rgb(212, 212, 216)', `${label}: guide uses existing border token`);
       const gap = snap.nextWorkspaceTop - snap.block.bottom;
       assert.ok(gap >= 4 && gap <= 10, `${label}: clear small gap ${gap}px after expanded block before next workspace`);
-      const lefts = snap.menuLefts.map((m) => m.left);
-      assert.ok(Math.abs(Math.max(...lefts) - Math.min(...lefts)) <= 0.5, `${label}: every workspace … stays in one column regardless of 1 / 3/5 / 10/25 / no badge: ${JSON.stringify(snap.menuLefts)}`);
+      // R160 approved_v3_unified: the old fixed 34px count column is gone.
+      // Counts shrink to content and right-align; … hugs each count instead of
+      // sitting in one artificial vertical column, and no-count rows push … to
+      // the right edge directly.
+      const menuByTitle = Object.fromEntries(snap.menus.map((menu) => [menu.label.replace(/^工作区操作 /, ''), menu]));
+      const outerByTitle = {
+        发布收尾: snap.wsOpen.outer,
+        设备管理: snap.wsIdle.outer,
+        空白归档准备区: snap.wsZero.outer,
+        '跨部门长期维护与发布流程总览工作区': snap.wsMany.outer,
+      };
       assert.equal(snap.counts['设备管理'].text, '1');
       assert.equal(snap.counts['跨部门长期维护与发布流程总览工作区'].text, '10/25');
       assert.equal(snap.counts['空白归档准备区'], null);
+      const countedMenuLefts = [];
       for (const title of ['发布收尾', '设备管理', '空白归档准备区', '跨部门长期维护与发布流程总览工作区']) {
-        const info = snap.counts[title]; if (!info) continue;
-        const rightAnchor = snap.wsOpen.outer.right - 32; // numeric column right edge before the fixed … hit box
-        assert.ok(info.rect.right <= snap.wsOpen.outer.right && info.rect.width > 0, `${label}: ${title} number visible and right-aligned in reserved column`);
+        const info = snap.counts[title];
+        const menu = menuByTitle[title];
+        const outer = outerByTitle[title];
+        assert.ok(menu, `${label}: ${title} … trigger measured`);
+        assert.ok(menu.width > 0 && menu.width <= 28 && menu.height <= 28, `${label}: ${title} … stays compact ~22px (${menu.width}×${menu.height})`);
+        if (!info) {
+          assert.ok(Math.abs((outer.right - menu.right) - 8) <= 0.75, `${label}: ${title} no-count row puts … flush at the 8px right padding (${outer.right - menu.right})`);
+          continue;
+        }
+        assert.ok(info.rect.width > 0 && info.rect.width < 44, `${label}: ${title} count column is sized by its own digits, not a fixed 34px slot (${info.rect.width})`);
+        assert.ok(Math.abs((outer.right - info.rect.right) - 8) <= 0.75, `${label}: ${title} number is right-aligned to the row's 8px right padding (${outer.right - info.rect.right})`);
+        const menuToCount = info.rect.left - menu.right;
+        assert.ok(menuToCount >= 3.5 && menuToCount <= 6.5, `${label}: ${title} … hugs the right count column by ~4-6px (${menuToCount})`);
+        countedMenuLefts.push(menu.left);
       }
+      assert.ok(snap.counts['设备管理'].rect.width < 30, `${label}: single-digit count 1 is much narrower than the old fixed 34px column (${snap.counts['设备管理'].rect.width})`);
+      assert.ok(Math.max(...countedMenuLefts) - Math.min(...countedMenuLefts) > 0.5, `${label}: … follows the varying content width of 3/3 vs 1 vs 10/25 instead of a fixed dead column: ${JSON.stringify(countedMenuLefts)}`);
       const topSession = snap.sessions.find((s) => s.label.startsWith('打开会话 运行一，'));
       assert.ok(topSession, `${label}: listed session measured`);
       // Session status glyph is the first child box inside its Pressable; workspace glyph likewise.
@@ -4851,9 +4898,10 @@ test('R73 compact idle row: ▸ N 个空闲 / ▾ 收起空闲 tight row aligns 
       assert.ok(Math.abs(geo.icon.centerX - row.visual.centerX) <= 0.5, `${tag}: painted chevron center aligns with painted status glyph center (${geo.icon.centerX} vs ${row.visual.centerX})`);
       assert.ok(Math.abs(geo.text.left - row.title.left) <= 0.75, `${tag}: label starts on the session title column (${geo.text.left} vs ${row.title.left})`);
     }
-    const expectedPaddingLeft = entry.width === 390 ? 54 : 38; // 10 outer + 44 coarse arrow slot / 28 regular arrow slot
+    // R160: coarse uses the compact 18px arrow slot + 6px spacing (10 outer + 18 + 6 = 34); fine pointers keep 10 + 28 = 38.
+    const expectedPaddingLeft = entry.width === 390 ? 34 : 38;
     assert.ok(Math.abs(Number.parseFloat(geo.toggle.paddingLeft) - expectedPaddingLeft) <= 0.01, `${tag}: same top-level paddingLeft (${expectedPaddingLeft}px) as session rows (${geo.toggle.paddingLeft})`);
-    assert.equal(geo.toggle.gap, '7px', `${tag}: same 7px glyph-to-text gap as session rows`);
+    assert.equal(geo.toggle.gap, entry.width === 390 ? '6px' : '7px', `${tag}: same compact glyph-to-text gap as session rows (6px coarse / 7px fine)`);
     assert.ok(Math.abs(geo.text.fontSize - 11) <= 0.1, `${tag}: compact text renders at 11px at default host scale (smaller than the 13px session title)`);
     assert.ok(geo.text.fontSize < 13, `${tag}: label is one size smaller than session titles`);
     assert.ok(geo.text.lineHeight <= 15.1, `${tag}: compact line height (${geo.text.lineHeight})`);

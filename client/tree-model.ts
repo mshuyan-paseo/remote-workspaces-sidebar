@@ -511,7 +511,11 @@ export function workspaceGroupKeys(
   if (ws.pinnedAt) {
     keys.push({ key: WORKSPACE_GROUP_PREFIXES.pinned, title: indicator });
   } else {
-    keys.push({ key: WORKSPACE_GROUP_PREFIXES.status + indicator, title: indicator });
+    // R160 approved_v3_unified: native attention joins the orange 待查看 bucket
+    // at projection time too, so the status view's sort order and membership
+    // stay one merged list. Other groups keep their native indicator untouched.
+    const statusIndicator = statusViewGroupIndicator(indicator);
+    keys.push({ key: WORKSPACE_GROUP_PREFIXES.status + statusIndicator, title: statusIndicator });
   }
   if (indicator !== "done") {
     keys.push({
@@ -590,7 +594,6 @@ export const STATUS_GROUP_ORDER: readonly WorkspaceIndicator[] = [
   "running",
   "failed",
   "waiting",
-  "attention",
   "done",
 ];
 
@@ -602,6 +605,17 @@ export const STATUS_GROUP_LABELS: Record<WorkspaceIndicator, string> = {
   attention: "有新结果",
   done: "已完成",
 };
+
+/**
+ * R160 approved_v3_unified: the status view no longer splits out a separate
+ * green `attention` ("有新结果") group. Native attention workspaces are folded
+ * into the original orange `needs_input` ("待查看") group. Individual session
+ * rows keep their official attention wording/dot; only status grouping is
+ * unified here.
+ */
+export function statusViewGroupIndicator(indicator: WorkspaceIndicator): WorkspaceIndicator {
+  return indicator === "attention" ? "needs_input" : indicator;
+}
 
 export interface StatusSectionModel {
   indicator: WorkspaceIndicator;
@@ -616,22 +630,29 @@ export function assembleStatusSections(input: {
   statusGroups: readonly Group<WorkspaceRef>[];
   workspaceSessionSummaries?: ReadonlyMap<string, SessionSummary>;
 }): StatusSectionModel[] {
-  const groupByIndicator = new Map<string, Group<WorkspaceRef>>();
+  // R160: canonicalize every input group (including a stale/raw `attention`
+  // group passed directly by a model consumer) before ordering, so the merged
+  // needs_input group owns all of its member workspaces and one summary.
+  const itemsByIndicator = new Map<WorkspaceIndicator, WorkspaceRef[]>();
   for (const group of input.statusGroups) {
-    groupByIndicator.set(group.key, group);
+    const indicator = statusViewGroupIndicator(group.key as WorkspaceIndicator);
+    if (!STATUS_GROUP_ORDER.includes(indicator)) continue;
+    const existing = itemsByIndicator.get(indicator);
+    if (existing) existing.push(...group.items);
+    else itemsByIndicator.set(indicator, [...group.items]);
   }
 
   const sections: StatusSectionModel[] = [];
   for (const indicator of STATUS_GROUP_ORDER) {
-    const group = groupByIndicator.get(indicator);
-    if (!group || group.items.length === 0) continue;
+    const items = itemsByIndicator.get(indicator);
+    if (!items || items.length === 0) continue;
     sections.push({
       indicator,
       groupKey: `status:${indicator}`,
       label: STATUS_GROUP_LABELS[indicator],
-      workspaceRefs: group.items,
+      workspaceRefs: items,
       sessionSummary: mergeSessionSummaries(
-        group.items
+        items
           .map((ref) => input.workspaceSessionSummaries?.get(ref.key))
           .filter((summary): summary is SessionSummary => summary !== undefined),
       ),

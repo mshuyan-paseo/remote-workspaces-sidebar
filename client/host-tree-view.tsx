@@ -395,8 +395,17 @@ const WORKSPACE_ROW_PADDING_LEFT = 10;
 // exactly the same x in every view.
 const WORKSPACE_ROW_PADDING_RIGHT = 8;
 const WORKSPACE_ROW_GAP = 7;
+const WORKSPACE_ROW_GAP_COARSE = 6;
 const WORKSPACE_ARROW_SLOT_REGULAR = 28;
 const WORKSPACE_ARROW_SLOT_COMPACT = 36;
+/** R160: coarse pointers keep an ~18px painted arrow column (plus the 6px row gap) and use invisible hitSlop for the ≥44px touch target. */
+const WORKSPACE_ARROW_SLOT_COARSE = 18;
+const WORKSPACE_ARROW_COARSE_HIT_SLOP = 13;
+/** R160: coarse rows leave 6px between the painted arrow slot and the status glyph (invisible layout gap, not part of the painted hit box). */
+const WORKSPACE_ARROW_SPACING_COARSE = 6;
+/** R160: row-end … is a compact 22×22 painted trigger with invisible hitSlop reaching ≥44×44. */
+const ROW_MENU_VISUAL_SIZE = 22;
+const ROW_MENU_COARSE_HIT_SLOP = 11;
 /** Coarse-pointer (touch) minimum hit target for the row controls. */
 const TOUCH_TARGET_SIZE = 44;
 const ROW_GLYPH_MIN_SIZE = 16;
@@ -430,11 +439,19 @@ function idleToggleRowMinimumHeight(compact: boolean, coarse: boolean): number {
 }
 
 function workspaceArrowSlotWidth(compact: boolean, coarse = false): number {
-  return coarse ? TOUCH_TARGET_SIZE : compact ? WORKSPACE_ARROW_SLOT_COMPACT : WORKSPACE_ARROW_SLOT_REGULAR;
+  return coarse ? WORKSPACE_ARROW_SLOT_COARSE : compact ? WORKSPACE_ARROW_SLOT_COMPACT : WORKSPACE_ARROW_SLOT_REGULAR;
+}
+
+function workspaceArrowSpacing(coarse: boolean): number {
+  return coarse ? WORKSPACE_ARROW_SPACING_COARSE : 0;
+}
+
+function workspaceRowGap(coarse: boolean): number {
+  return coarse ? WORKSPACE_ROW_GAP_COARSE : WORKSPACE_ROW_GAP;
 }
 
 function workspaceRowContentStart(compact: boolean, coarse = false): number {
-  return WORKSPACE_ROW_PADDING_LEFT + workspaceArrowSlotWidth(compact, coarse);
+  return WORKSPACE_ROW_PADDING_LEFT + workspaceArrowSlotWidth(compact, coarse) + workspaceArrowSpacing(coarse);
 }
 
 function rowGlyphBoxSize(fs: (size: number) => number): number {
@@ -468,7 +485,7 @@ function sessionTopLevelPaddingLeft(fs: (size: number) => number, compact: boole
  * no child rows and no cross-host "来自 …" origin sub-line.
  */
 function sessionContentLeft(fs: (size: number) => number, compact: boolean, coarse = false): number {
-  return sessionTopLevelPaddingLeft(fs, compact, coarse) + rowGlyphBoxSize(fs) + WORKSPACE_ROW_GAP;
+  return sessionTopLevelPaddingLeft(fs, compact, coarse) + rowGlyphBoxSize(fs) + workspaceRowGap(coarse);
 }
 
 function SessionStatusIcon({
@@ -588,7 +605,7 @@ const SessionRow = memo(function SessionRow({
           flex: 1,
           flexDirection: "row",
           alignItems: "center",
-          gap: WORKSPACE_ROW_GAP,
+          gap: workspaceRowGap(coarse),
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
           minHeight: rowMinimumHeight(compact, coarse),
@@ -658,12 +675,15 @@ const SessionRow = memo(function SessionRow({
               onOpenMenu(session.ref, anchor),
             )
           }
-          hitSlop={6}
-          style={
-            coarse
-              ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center", padding: 4, borderRadius: 4 }
-              : { padding: 4, borderRadius: 4 }
-          }
+          hitSlop={coarse ? ROW_MENU_COARSE_HIT_SLOP : 6}
+          style={{
+            width: ROW_MENU_VISUAL_SIZE,
+            height: ROW_MENU_VISUAL_SIZE,
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 0,
+            borderRadius: 4,
+          }}
         >
           <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
         </Pressable>
@@ -853,7 +873,7 @@ function IdleToggleRow({
         alignSelf: "stretch",
         flexDirection: "row",
         alignItems: "center",
-        gap: WORKSPACE_ROW_GAP,
+        gap: workspaceRowGap(coarse),
         minHeight: idleToggleRowMinimumHeight(compact, coarse),
         paddingLeft: sessionTopLevelPaddingLeft(fs, compact, coarse),
         paddingRight: WORKSPACE_ROW_PADDING_RIGHT,
@@ -983,8 +1003,6 @@ function SessionList({
   );
 }
 
-/** r9-ui-fix: fixed numeric column keeps every workspace … trigger on one vertical line. */
-const WORKSPACE_COUNT_COLUMN_WIDTH = 34;
 /** r9-ui-fix: breathing room after an expanded session block before the next workspace row. */
 const SESSION_BLOCK_BOTTOM_GAP = 6;
 
@@ -1079,6 +1097,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   sessionView,
   savedSessionsExpanded = false,
   temporarilyCollapsedBySearch = false,
+  statusViewIndicator,
   nowMs,
   onToggleSessions,
   onOpenSessionMenu = NOOP_OPEN_SESSION_MENU,
@@ -1099,6 +1118,8 @@ const WorkspaceRow = memo(function WorkspaceRow({
   sessionView?: WorkspaceSessionsView;
   savedSessionsExpanded?: boolean;
   temporarilyCollapsedBySearch?: boolean;
+  /** R160 approved_v3_unified: inside the status view, rows inherit the canonical group indicator (native attention renders as the orange 待查看 bucket there). Other views keep the native indicator. */
+  statusViewIndicator?: WorkspaceIndicator;
   nowMs: number;
   onToggleSessions?: (workspaceKey: string) => void;
   onOpenSessionMenu?: (ref: AgentRef, anchor: AnchorRect) => void;
@@ -1149,7 +1170,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   // included) shows the orange needs_input glyph/tint/text even while folded,
   // regardless of the host-native indicator. Other leads keep the native look.
   const nativeIndicator = workspace.indicator;
-  const effectiveIndicator = effectiveWorkspaceIndicator(nativeIndicator, sessionSummary);
+  const effectiveIndicator = statusViewIndicator ?? effectiveWorkspaceIndicator(nativeIndicator, sessionSummary);
   const visual = indicatorVisual(effectiveIndicator, theme.colors);
   const { badgeLabel, metaStatusLabel } = resolveWorkspaceStatusDisplay({
     indicator: effectiveIndicator,
@@ -1201,6 +1222,11 @@ const WorkspaceRow = memo(function WorkspaceRow({
           accessibilityState={{ expanded: sessionsOpen }}
           aria-expanded={sessionsOpen}
           onPress={() => onToggleSessions?.(reference.key)}
+          hitSlop={
+            coarse
+              ? { top: 0, bottom: 0, left: WORKSPACE_ARROW_COARSE_HIT_SLOP, right: WORKSPACE_ARROW_COARSE_HIT_SLOP }
+              : undefined
+          }
           style={{
             alignSelf: "stretch",
             justifyContent: "center",
@@ -1208,6 +1234,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
             width: workspaceArrowSlotWidth(compact, coarse),
             minWidth: workspaceArrowSlotWidth(compact, coarse),
             minHeight: rowMinimumHeight(compact, coarse),
+            marginRight: workspaceArrowSpacing(coarse),
             flexShrink: 0,
           }}
         >
@@ -1232,10 +1259,10 @@ const WorkspaceRow = memo(function WorkspaceRow({
           flex: 1,
           flexDirection: "row",
           alignItems: "center",
-          gap: WORKSPACE_ROW_GAP,
+          gap: workspaceRowGap(coarse),
           // Without an arrow the reserved slot stays inside this Pressable, so
           // its blank area still opens the workspace and titles stay aligned.
-          paddingLeft: hasSessionsForArrow ? 0 : workspaceArrowSlotWidth(compact, coarse),
+          paddingLeft: hasSessionsForArrow ? 0 : workspaceArrowSlotWidth(compact, coarse) + workspaceArrowSpacing(coarse),
           paddingVertical: compact ? 6 : 4,
           minWidth: 0,
           minHeight: rowMinimumHeight(compact, coarse),
@@ -1316,26 +1343,28 @@ const WorkspaceRow = memo(function WorkspaceRow({
               onOpenMenu(reference, anchor),
             )
           }
-          hitSlop={6}
-          style={
-            coarse
-              ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center", padding: 4, borderRadius: 4 }
-              : { padding: 4, borderRadius: 4 }
-          }
+          hitSlop={coarse ? ROW_MENU_COARSE_HIT_SLOP : 6}
+          style={{
+            width: ROW_MENU_VISUAL_SIZE,
+            height: ROW_MENU_VISUAL_SIZE,
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 0,
+            borderRadius: 4,
+          }}
         >
           <Icon name="MoreHorizontal" size={fs(14)} color={theme.colors.foregroundMuted} />
         </Pressable>
       </View>
-      <View
-        style={{
-          marginLeft: coarse ? 6 : 4,
-          width: fs(WORKSPACE_COUNT_COLUMN_WIDTH),
-          flexShrink: 0,
-          alignItems: "flex-end",
-          justifyContent: "center",
-        }}
-      >
-        {hasSessionCount && sessionSummary && (
+      {hasSessionCount && sessionSummary && (
+        <View
+          style={{
+            marginLeft: coarse ? 6 : 4,
+            flexShrink: 0,
+            alignItems: "flex-end",
+            justifyContent: "center",
+          }}
+        >
           <CountBadge
             activeCount={sessionSummary.active}
             totalCount={sessionSummary.total}
@@ -1344,8 +1373,8 @@ const WorkspaceRow = memo(function WorkspaceRow({
             testID="workspace-session-count"
             theme={theme}
           />
-        )}
-      </View>
+        </View>
+      )}
     </View>
     {sessionsOpen && activeSessionTree && (activeSessionTree.roots.length > 0 || hiddenIdleCount > 0) && (
       <View
@@ -1393,6 +1422,7 @@ function CountBadge({
   theme,
   activeColor: activeColorOverride,
   testID,
+  showZero = false,
 }: {
   activeCount: number;
   totalCount: number;
@@ -1401,9 +1431,18 @@ function CountBadge({
   /** R160: explicit numerator colour (workspace session counts pass the most urgent session kind). */
   activeColor?: string;
   testID?: string;
+  /** R160: group headers always show an accurate count, including a muted 0 for a visible zero-session group. Workspace rows keep omitting the badge. */
+  showZero?: boolean;
 }) {
   const fs = useScaleSize();
-  if (totalCount <= 0) return null;
+  if (totalCount <= 0) {
+    if (!showZero) return null;
+    return (
+      <View testID={testID} style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
+        <Text style={{ fontSize: fs(11), color: theme.colors.foregroundMuted }}>0</Text>
+      </View>
+    );
+  }
   if (activeCount <= 0) {
     return (
       <View testID={testID} style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
@@ -1551,6 +1590,7 @@ function ProjectSectionFrame({
             indicator={section.indicator}
             activeColor={sessionCountColor(section.sessionSummary.leadKind, theme.colors)}
             testID="project-count"
+            showZero
             theme={theme}
           />
         </Pressable>
@@ -1746,6 +1786,7 @@ function PinnedSection({
           indicator="done"
           activeColor={sessionCountColor(sessionSummary.leadKind, theme.colors)}
           testID="pinned-count"
+          showZero
           theme={theme}
         />
       </Pressable>
@@ -1863,6 +1904,7 @@ function StatusSection({
           indicator={section.indicator}
           activeColor={sessionCountColor(section.sessionSummary.leadKind, theme.colors)}
           testID="status-count"
+          showZero
           theme={theme}
         />
       </Pressable>
@@ -1888,6 +1930,7 @@ function StatusSection({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
+              statusViewIndicator={section.indicator}
               registerSessionFocusTarget={registerSessionFocusTarget}
               onFocusSession={onFocusSession}
               onBlurSession={onBlurSession}
@@ -1969,6 +2012,7 @@ function HostHeader({
         indicator="done"
         activeColor={sessionCountColor(sessionSummary.leadKind, theme.colors)}
         testID="host-count"
+        showZero
         theme={theme}
       />
     </Pressable>

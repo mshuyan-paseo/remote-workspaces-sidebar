@@ -799,6 +799,9 @@ function IconShape({ name }) {
     case 'Pin': return <><path d="M12 15v6" /><path d="M9 3h6l-1 6 3 3H7l3-3-1-6Z" /></>;
     case 'PinOff': return <><path d="M12 15v6" /><path d="M9 3h6l-1 6 3 3H7l3-3-1-6Z" /><path d="M4 4l16 16" /></>;
     case 'MoreHorizontal': return <><circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none" /></>;
+    // R160 scheduler drawer: monochrome Lucide-style pause/play line icons.
+    case 'Pause': return <><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></>;
+    case 'Play': return <path d="m8 5 11 7-11 7V5Z" />;
     case 'Search': return <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.6-3.6" /></>;
     case 'Plus': return <path d="M12 5v14M5 12h14" />;
     case 'Copy': return <><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5h10" /></>;

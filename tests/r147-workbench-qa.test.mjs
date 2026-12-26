@@ -809,7 +809,7 @@ test("R147 decorate: any orange/blue actionable review promotes to official need
   assert.deepEqual(view.listedTree.roots.map((n) => n.row.id), ["a1"], "promoted idle row is listed as official needs_input");
 });
 
-test("R147 labels: unified 待查看 (orange needs_input) and 有新结果 (green attention) everywhere, no old visible residual", async () => {
+test("R147 labels: unified 待查看 (orange needs_input) and 有新结果 (green attention) for individual rows; R160 status grouping merges attention into orange 待查看", async () => {
   assert.equal(treeModel.STATUS_GROUP_LABELS.needs_input, "待查看");
   assert.equal(treeModel.STATUS_GROUP_LABELS.attention, "有新结果");
   assert.equal(treeModel.STATUS_GROUP_LABELS.running, "运行中");
@@ -824,10 +824,17 @@ test("R147 labels: unified 待查看 (orange needs_input) and 有新结果 (gree
       { key: "attention", title: "attention", color: null, items: [{ kind: "workspace", key: "w2", hostId: "h1", id: "w2" }] },
     ],
   });
-  assert.deepEqual(sections.map((s) => [s.indicator, s.label]), [["needs_input", "待查看"], ["attention", "有新结果"]]);
+  // R160 approved_v3_unified contract update: the status view no longer emits a
+  // separate green attention group; native attention joins needs_input/待查看.
+  // Individual attention visuals below keep their green statusSuccess meaning.
+  assert.deepEqual(sections.map((s) => [s.indicator, s.label]), [["needs_input", "待查看"]]);
+  assert.deepEqual(sections[0].workspaceRefs.map((ref) => ref.id), ["w1", "w2"]);
+  assert.equal(treeModel.statusViewGroupIndicator("attention"), "needs_input");
+  assert.equal(treeModel.STATUS_GROUP_ORDER.includes("attention"), false);
   const visual = treeModel.indicatorVisual("attention", { surface0: "#ffffff", surface1: "#f4f4f5", surface2: "#e4e4e7", border: "#d4d4d8", foreground: "#09090b", foregroundMuted: "#71717a", accent: "#16a34a", accentForeground: "#ffffff", statusSuccess: "#22c55e", statusWarning: "#d97706", statusDanger: "#dc2626" });
   assert.equal(visual.color, "#22c55e", "attention stays green statusSuccess");
   assert.equal(visual.label, "有新结果");
+  assert.equal(sessionModel.sessionStatusLabel({ status: "idle", requiresAttention: true, attentionReason: "finished", backgroundWork: { count: 0 }, stateBucket: "attention" }), "有新结果", "individual session attention label stays official");
 });
 
 // ---------------------------------------------------------------------------

@@ -217,7 +217,7 @@ function barProps(extra: Record<string, unknown> = {}) {
 // ---------------------------------------------------------------------------
 // 1. Resource bar collapsed + expanded
 // ---------------------------------------------------------------------------
-test("R153 ui-structure: collapsed bar fuses into surface1 with no green dot — muted 12.5px alias + 13px/500 tabular numerals, threshold colors only ≥65/≥85, compact ~34px visual row with invisible hitSlop, aria-expanded intact", async () => {
+test("R153/R160 ui-structure: collapsed bar fuses into surface2 with no green dot — muted 14px alias + 14px/500 tabular numerals, threshold colors only ≥65/≥85, compact ~36px visual row with invisible hitSlop, aria-expanded intact", async () => {
   clearPool();
   const snaps = previewSnapshots();
   snaps.h3.memPercent = 88;
@@ -228,7 +228,7 @@ test("R153 ui-structure: collapsed bar fuses into surface1 with no green dot —
   const bar = byTestId(renderer, "host-resource-bar")!;
   assert.ok(bar);
   const barStyle = flat(bar.props.style);
-  assert.equal(barStyle.backgroundColor, lightTheme.colors.surface1, "fused into the official quota surface1 gray block");
+  assert.equal(barStyle.backgroundColor, lightTheme.colors.surface2, "R160 fused into the official quota surface2 gray block");
   assert.notEqual(barStyle.backgroundColor, lightTheme.colors.surface0);
   assert.equal(barStyle.borderBottomWidth, 1);
   assert.equal(barStyle.borderBottomColor, lightTheme.colors.border);
@@ -242,9 +242,9 @@ test("R153 ui-structure: collapsed bar fuses into surface1 with no green dot —
   assert.equal(summary.props["aria-expanded"], false);
   const summaryStyle = flat(summary.props.style);
   assert.equal(summaryStyle.paddingHorizontal, 16);
-  assert.equal(summaryStyle.minHeight, 34, "compact official-quota-like visual height");
-  assert.equal(summary.props.hitSlop?.top, 5);
-  assert.equal(summary.props.hitSlop?.bottom, 5);
+  assert.equal(summaryStyle.minHeight, 36, "R160 compact official-quota-like visual height ~36px");
+  assert.equal(summary.props.hitSlop?.top, 4);
+  assert.equal(summary.props.hitSlop?.bottom, 4);
   assert.ok(summaryStyle.minHeight + summary.props.hitSlop.top + summary.props.hitSlop.bottom >= 44, "invisible vertical hitSlop keeps a ≥44px touch target");
   const row = byTestId(renderer, "host-resource-summary-row")!;
   assert.equal(flat(row.props.style).gap, 12, "measured chip gap 12px");
@@ -269,10 +269,10 @@ test("R153 ui-structure: collapsed bar fuses into surface1 with no green dot —
     assert.equal(textOf(valueNode), value);
     const nameStyle = flat(name.props.style);
     assert.equal(nameStyle.color, lightTheme.colors.foregroundMuted);
-    assert.equal(nameStyle.fontSize, 12.5);
+    assert.equal(nameStyle.fontSize, 14, "R160 alias lifts to 14px like the native quota row");
     assert.equal(nameStyle.fontWeight, "400");
     const valueStyle = flat(valueNode.props.style);
-    assert.equal(valueStyle.fontSize, 13);
+    assert.equal(valueStyle.fontSize, 14, "R160 numerals lift to 14px like the native quota row");
     assert.equal(valueStyle.fontWeight, "500");
     assert.ok(Array.isArray(valueStyle.fontVariant) && valueStyle.fontVariant.includes("tabular-nums"));
     const expectedColor = severity === "warning" ? lightTheme.colors.statusWarning : severity === "danger" ? lightTheme.colors.statusDanger : lightTheme.colors.foreground;
@@ -285,12 +285,12 @@ test("R153 ui-structure: collapsed bar fuses into surface1 with no green dot —
   for (const forbidden of ["插件", "▾", "多机资源", "在线", "详情"]) {
     assert.equal(visible.includes(forbidden), false, `visible text never contains ${forbidden}`);
   }
-  // Dark theme: same surface1 token, adaptive numeral colors.
+  // Dark theme: same surface2 token, adaptive numeral colors.
   clearPool();
   installPool({ h1: { snapshot: snaps.h1 }, h2: { snapshot: snaps.h2 }, h3: { snapshot: snaps.h3 }, h4: { snapshot: snaps.h4 } });
   const dark = await renderStructure(h(MobileHostResourceBar, barProps({ theme: darkTheme })));
   await flushUi();
-  assert.equal(flat(byTestId(dark, "host-resource-bar")!.props.style).backgroundColor, darkTheme.colors.surface1);
+  assert.equal(flat(byTestId(dark, "host-resource-bar")!.props.style).backgroundColor, darkTheme.colors.surface2);
   assert.equal(flat(byTestId(dark, "host-resource-chip-value-h1")!.props.style).color, darkTheme.colors.foreground);
   assert.equal(flat(byTestId(dark, "host-resource-chip-value-h2")!.props.style).color, darkTheme.colors.statusWarning);
   assert.equal(flat(byTestId(dark, "host-resource-chip-value-h3")!.props.style).color, darkTheme.colors.statusDanger);
@@ -299,7 +299,7 @@ test("R153 ui-structure: collapsed bar fuses into surface1 with no green dot —
   clearPool();
 });
 
-test("R153 ui-structure: expanding stays in surface1 — 28px single-line rows, full name shrinks/tail-ellipsizes, right metrics shrink-0 show CPU/内存 percentages (honest — for unready CPU), no dots/progress bars in the expanded list", async () => {
+test("R153/R160 ui-structure: expanding stays in surface2 — 28px single-line rows, full name shrinks/tail-ellipsizes, right metrics shrink-0 show CPU/内存 percentages (honest — for unready CPU), no dots/progress bars in the expanded list", async () => {
   clearPool();
   const snaps = previewSnapshots();
   snaps.h3.memPercent = 88; // warning/danger color coverage for the expanded numerals
@@ -314,7 +314,7 @@ test("R153 ui-structure: expanding stays in surface1 — 28px single-line rows, 
   const summary = byTestId(renderer, "host-resource-summary")!;
   assert.equal(summary.props.accessibilityState?.expanded, true);
   assert.equal(summary.props["aria-expanded"], true);
-  assert.equal(flat(byTestId(renderer, "host-resource-bar")!.props.style).backgroundColor, lightTheme.colors.surface1, "expanded list stays inside the same gray block");
+  assert.equal(flat(byTestId(renderer, "host-resource-bar")!.props.style).backgroundColor, lightTheme.colors.surface2, "R160 expanded list stays inside the same surface2 gray block");
   const details = byTestId(renderer, "host-resource-details")!;
   assert.ok(details, "expanded block renders");
   assert.equal(details.props.accessibilityRole, "button", "whole expanded block is the tap target");

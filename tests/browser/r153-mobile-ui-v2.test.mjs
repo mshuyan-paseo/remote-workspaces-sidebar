@@ -393,7 +393,7 @@ async function inspectDrawer(page) {
 }
 
 for (const themeName of ['light', 'dark']) {
-  test(`R153 Edge ${themeName} 390×844 — fused surface1 summary (no dots), compact 26px toolbar, hidden search + settings toggle, 28px expanded rows, full R151 scheduler drawer pause/cancel, old-CHO degraded drawer; screenshots saved`, { timeout: 180000 }, async () => {
+  test(`R153/R160 Edge ${themeName} 390×844 — fused surface2 36px/14px summary (no dots), compact 26px toolbar, hidden search + settings toggle, 28px expanded rows, full R151 scheduler drawer pause/cancel, old-CHO degraded drawer; screenshots saved`, { timeout: 180000 }, async () => {
     const dark = themeName === 'dark';
     const T = dark ? DARK : LIGHT;
 
@@ -403,7 +403,7 @@ for (const themeName of ['light', 'dark']) {
     const collapsed = await inspectCollapsed(page);
     assert.ok(Math.abs(collapsed.frame.width - 390) <= 1);
     assert.ok(Math.abs(collapsed.bar.width - 390) <= 1, `bar spans full width: ${collapsed.bar.width}`);
-    assert.equal(collapsed.barStyle.backgroundColor, rgb(T.surface1), 'bar fused into the official quota surface1 gray block');
+    assert.equal(collapsed.barStyle.backgroundColor, rgb(T.surface2), 'R160 bar fused into the official quota surface2 gray block');
     assert.notEqual(collapsed.barStyle.backgroundColor, rgb(T.surface0));
     assert.equal(collapsed.barStyle.borderTopWidth, '0px');
     assert.equal(collapsed.barStyle.borderLeftWidth, '0px');
@@ -415,27 +415,27 @@ for (const themeName of ['light', 'dark']) {
     assert.ok(Math.abs(collapsed.bar.top - collapsed.frame.top) <= 0.5, 'bar sits at the very top of the sidebar, directly under the official quota row region');
     assert.equal(collapsed.summaryExpanded, 'false');
     assert.equal(JSON.parse(collapsed.summaryAccessibilityState).expanded, false);
-    assert.equal(collapsed.summaryStyle.minHeight, '34px', 'compact official-quota-like summary height');
+    assert.equal(collapsed.summaryStyle.minHeight, '36px', 'R160 compact official-quota-like summary height ~36px');
     assert.equal(collapsed.summaryStyle.paddingLeft, '16px');
     assert.equal(collapsed.summaryStyle.paddingRight, '16px');
-    assert.ok(collapsed.summary.height >= 30 && collapsed.summary.height <= 40, `summary visual height compact (~34px): ${collapsed.summary.height}`);
+    assert.ok(collapsed.summary.height >= 35 && collapsed.summary.height <= 37.5, `R160 summary visual height compact (~36px): ${collapsed.summary.height}`);
     assert.equal(collapsed.summaryStyle.cursor, 'pointer');
     assert.equal(collapsed.rowGap, '12px');
     const cText = norm(collapsed.summaryText);
     for (const expected of ['公 38/59', '家 34/76', '本 31/49', '笼 9/51']) assert.ok(cText.includes(expected), `summary shows ${expected}: ${cText}`);
     assert.equal(collapsed.barText.includes('●'), false, 'no glaring status dot anywhere in the bar');
-    assert.ok(collapsed.bar.height <= 44, `collapsed bar stays compact, not bulky: ${collapsed.bar.height}`);
+    assert.ok(collapsed.bar.height >= 36 && collapsed.bar.height <= 39, `R160 collapsed bar stays ~36px plus hairline, not bulky: ${collapsed.bar.height}`);
     for (const sid of ['h1', 'h2', 'h3', 'h4']) {
       const chip = collapsed.chipsReport[sid];
       assert.ok(chip.rect, `${sid} chip painted`);
       assert.ok(chip.rect.left >= collapsed.summary.left && chip.rect.right <= collapsed.summary.right + 0.5, `${sid} chip inside summary`);
       assert.ok(chip.rect.top >= collapsed.summary.top && chip.rect.bottom <= collapsed.summary.bottom + 0.5, `${sid} chip on the single summary line`);
       assert.equal(chip.name.color, rgb(T.foregroundMuted), `${sid} short alias muted`);
-      assert.equal(chip.name.fontSize, '12.5px');
+      assert.equal(chip.name.fontSize, '14px', 'R160 alias matches the native quota row at 14px');
       assert.equal(chip.name.fontWeight, '400');
       const expectedValueColor = sid === 'h2' ? rgb(T.statusWarning) : rgb(T.foreground);
       assert.equal(chip.value.color, expectedValueColor, `${sid} numerals use restrained foreground, amber only for the ≥65% host`);
-      assert.equal(chip.value.fontSize, '13px');
+      assert.equal(chip.value.fontSize, '14px', 'R160 numerals match the native quota row at 14px');
       assert.equal(chip.value.fontWeight, '500');
       assert.ok(chip.value.fontVariantNumeric.includes('tabular-nums'), `${sid} tabular numerals`);
       assert.equal(chip.slash.color, rgb(T.foregroundMuted), `${sid} slash muted`);
@@ -472,7 +472,7 @@ for (const themeName of ['light', 'dark']) {
     await page.locator('[data-testid="host-resource-details"]').waitFor({ state: 'visible' });
     assert.equal(await page.locator('[data-testid="host-resource-summary"]').getAttribute('aria-expanded'), 'true');
     const expanded = await inspectExpanded(page);
-    assert.equal(expanded.barBg, rgb(T.surface1), 'expanded list remains inside the same gray block');
+    assert.equal(expanded.barBg, rgb(T.surface2), 'R160 expanded list remains inside the same surface2 gray block');
     assert.equal(expanded.detailsRole, 'button');
     assert.equal(expanded.detailsPaddingLeft, '16px');
     assert.equal(expanded.detailsPaddingRight, '16px');
