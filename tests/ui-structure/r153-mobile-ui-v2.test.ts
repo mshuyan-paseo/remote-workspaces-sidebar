@@ -74,6 +74,8 @@ function snapshot(serverId: string, over: Record<string, unknown> = {}) {
     cpuUsedCores: 7,
     cpuPercent: 44,
     cpuReady: true,
+    // R153 r3 X-02: emit the real CHO v0.11.0 19-key get-host-resources shape.
+    cpuAvg60s: 0.4375,
     totalMemMB: 32 * GB,
     availMemMB: 14 * GB,
     usedMemMB: 17.5 * GB,
@@ -81,6 +83,8 @@ function snapshot(serverId: string, over: Record<string, unknown> = {}) {
     memPercent: 55,
     containerCapped: false,
     capacityState: "open",
+    runningCount: 2,
+    dshRunningCount: 1,
     sampledAt: NOW,
     ...over,
   };

@@ -84,8 +84,10 @@ function snapshot(serverId, over = {}) {
   return {
     serverId, hostname: `${serverId}-host`, platform: 'win32',
     cpuCores: 16, cpuUsageRatio: 0.44, cpuUsedCores: 7, cpuPercent: 44, cpuReady: true,
+    // R153 r3 X-02: real CHO v0.11.0 fa9421dc emits these three optional fields (19 keys total).
+    cpuAvg60s: 0.4375,
     totalMemMB: 32 * GB, availMemMB: 14 * GB, usedMemMB: 17.5 * GB, memUsageRatio: 0.55, memPercent: 55,
-    containerCapped: false, capacityState: 'open', sampledAt: NOW, ...over,
+    containerCapped: false, capacityState: 'open', runningCount: 2, dshRunningCount: 1, sampledAt: NOW, ...over,
   };
 }
 /** Preview values: 公 38/59, 家 34/76, 本 31/49, 笼 9/51. */

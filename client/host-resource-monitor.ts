@@ -122,7 +122,12 @@ export interface SchedulerControlResult {
   readonly message: string | null;
 }
 
-/** Strict read-only output of `cross-host-orchestrator.get-host-resources`. */
+/**
+ * Strict read-only output of `cross-host-orchestrator.get-host-resources`.
+ * Mirrors CHO v0.11.0 `shared/host-resources.ts @ fa9421dc`: the original 16
+ * required keys plus three R151 optional nullable fields. Old CHO v0.10.1
+ * snapshots omit the optional trio; new snapshots always emit all 19 keys.
+ */
 export interface HostResourceSnapshot {
   readonly serverId: string;
   readonly hostname: string;
@@ -132,6 +137,7 @@ export interface HostResourceSnapshot {
   readonly cpuUsedCores: number | null;
   readonly cpuPercent: number | null;
   readonly cpuReady: boolean;
+  readonly cpuAvg60s?: number | null;
   readonly totalMemMB: number;
   readonly availMemMB: number;
   readonly usedMemMB: number;
@@ -139,6 +145,8 @@ export interface HostResourceSnapshot {
   readonly memPercent: number;
   readonly containerCapped: boolean;
   readonly capacityState: HostResourceCapacityState;
+  readonly runningCount?: number | null;
+  readonly dshRunningCount?: number | null;
   readonly sampledAt: number;
 }
 
@@ -237,7 +245,10 @@ function isFiniteInRange(value: unknown, min: number, max: number): value is num
 
 const SNAPSHOT_KEYS: ReadonlySet<string> = new Set([
   "serverId", "hostname", "platform", "cpuCores", "cpuUsageRatio", "cpuUsedCores", "cpuPercent", "cpuReady",
-  "totalMemMB", "availMemMB", "usedMemMB", "memUsageRatio", "memPercent", "containerCapped", "capacityState", "sampledAt",
+  "cpuAvg60s",
+  "totalMemMB", "availMemMB", "usedMemMB", "memUsageRatio", "memPercent", "containerCapped", "capacityState",
+  "runningCount", "dshRunningCount",
+  "sampledAt",
 ]);
 const CAPACITY_STATES: ReadonlySet<string> = new Set(["open", "cruise", "full", "paused", "controller", "unknown"]);
 
@@ -288,6 +299,11 @@ export function parseHostResourceSnapshot(raw: unknown, expectedServerId?: strin
     if (cpuPercent !== null && !isIntInRange(cpuPercent, 0, 100)) return null;
     const cpuReady = input.cpuReady;
     if (typeof cpuReady !== "boolean") return null;
+    // R151 optional nullable fields (CHO v0.11.0 fa9421dc): absent, explicit
+    // undefined or null are accepted; present finite values must stay in range.
+    const hasCpuAvg60s = "cpuAvg60s" in input;
+    const cpuAvg60s = input.cpuAvg60s;
+    if (cpuAvg60s !== undefined && cpuAvg60s !== null && !isFiniteInRange(cpuAvg60s, 0, 1)) return null;
     const totalMemMB = input.totalMemMB;
     if (!isFiniteInRange(totalMemMB, 0, 1_000_000_000)) return null;
     const availMemMB = input.availMemMB;
@@ -302,6 +318,12 @@ export function parseHostResourceSnapshot(raw: unknown, expectedServerId?: strin
     if (typeof containerCapped !== "boolean") return null;
     const capacityState = input.capacityState;
     if (typeof capacityState !== "string" || !CAPACITY_STATES.has(capacityState)) return null;
+    const hasRunningCount = "runningCount" in input;
+    const runningCount = input.runningCount;
+    if (runningCount !== undefined && !nullableIntMin(runningCount, 0, 1_000_000)) return null;
+    const hasDshRunningCount = "dshRunningCount" in input;
+    const dshRunningCount = input.dshRunningCount;
+    if (dshRunningCount !== undefined && !nullableIntMin(dshRunningCount, 0, 1_000_000)) return null;
     const sampledAt = input.sampledAt;
     if (!isFiniteNumber(sampledAt) || sampledAt < 0) return null;
     return Object.freeze({
@@ -313,6 +335,7 @@ export function parseHostResourceSnapshot(raw: unknown, expectedServerId?: strin
       cpuUsedCores,
       cpuPercent,
       cpuReady,
+      ...(hasCpuAvg60s ? { cpuAvg60s: cpuAvg60s as number | null | undefined } : {}),
       totalMemMB,
       availMemMB,
       usedMemMB,
@@ -320,6 +343,8 @@ export function parseHostResourceSnapshot(raw: unknown, expectedServerId?: strin
       memPercent,
       containerCapped,
       capacityState: capacityState as HostResourceCapacityState,
+      ...(hasRunningCount ? { runningCount: runningCount as number | null | undefined } : {}),
+      ...(hasDshRunningCount ? { dshRunningCount: dshRunningCount as number | null | undefined } : {}),
       sampledAt,
     });
   } catch {
