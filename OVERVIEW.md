@@ -22,6 +22,8 @@ Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个�
 - **R6 空标题校验**（`client/host-tree-view.tsx`）：清空重命名输入后不再被 `draft.length>0` 隐藏，正常显示「会话标题不能为空。」，保存禁用且 Enter 不发请求；真实浏览器 R67 回归覆盖。
 - **R7 Node 环境声明**：`package.json` 仅新增 `engines.node: ">=22.15.0"`（`version` 仍 `0.12.9`，依赖/lock 未动）；本文件开发段与 `RELEASING.md` 同步最低版本及推荐/实测 Node 24（`v24.24.0`）。
 
+- **r2 R1 对齐真实跨仓契约（父提交 `577bff7f` 追加）**：R2~R7 实现保持不变。新增零依赖纯模块 `client/session-workbench-choices.ts`（随客户端打包、无任何静态 `node:*` import），完整快照、light 摘要、到期定时器三处统一消费单次解析产出的冻结快照：17 个受限字符串改为 Unicode code point 计长；`cards` 精确镜像 `z.record(z.string(), card)`（仅普通对象、可枚举 symbol 拒收、忽略非枚举/继承键、自有可枚举 `__proto__` 读值前跳过）；7 个 strict object 按 `choices.ts` 字段声明顺序逐字段单读并即时校验，保留继承已知字段，读取完已知字段/嵌套后用 `for...in` 拒继承未知键、`Object.prototype` 污染与读取期注入，`resolved` 拒数组；`selectedIds/groups/items/actions` 以 `snapshotArray` 单读 `.length` 与各索引后冻结纯数组，Node 下经可选 `process.getBuiltinModule('node:util').types.isProxy` 对 Proxy 数组入口 fail-closed。新增 `tests/r140-r1-r2-oracle.test.mjs` 检测只读隔离克隆 `session-workbench v0.7.4` + `zod 4.6.7` 真实 oracle 差分（外部缺失时确定性反例仍全跑），删除手抄 schema。
+
 ## 功能
 
 | 区域 | 能力 |
@@ -122,7 +124,7 @@ node --test scripts/release-selftest.mjs
 git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" client/ index.client.tsx   # 期望 0 命中
 ```
 
-**Node 工具链（R140 R7）**：`package.json` 已声明 `engines.node >=22.15.0`；本仓 `npm test`（含 `test:ui-structure` 的 `--experimental-strip-types` 与 `module.registerHooks`）要求 Node `>=22.15.0`，推荐并使用实测 **Node 24**（`v24.24.0`，如本机 `D:\software\dsh-node24\node.exe`），不要用默认 PATH 的 Node 20 运行或降级脚本。测试使用 Node 原生 type stripping 直接导入 `.ts` 文件，因此被测模块不使用 `enum` 与构造函数参数属性。Paseo 运行时加载已打包产物，不直接依赖开发机 Node 版本。发布流程见 [RELEASING.md](./RELEASING.md)。
+**Node 工具链（R140 R7）**：`package.json` 已声明 `engines.node >=22.15.0`；本仓 `npm test`（含 `test:ui-structure` 的 `--experimental-strip-types` 与 `module.registerHooks`）要求 Node `>=22.15.0`，推荐并使用实测 **Node 24**（`v24.24.0`）；如本机默认 Node 低于最低版本，请在 `PATH` 前置 Node 22.15+/24 可执行目录，不要用默认 PATH 的 Node 20 运行或降级脚本。测试使用 Node 原生 type stripping 直接导入 `.ts` 文件，因此被测模块不使用 `enum` 与构造函数参数属性。Paseo 运行时加载已打包产物，不直接依赖开发机 Node 版本。发布流程见 [RELEASING.md](./RELEASING.md)。
 
 - R9-ui-fix（2026-12-23，v0.12.1，用户手机置顶区截图新报；先于会话重命名单独提交）：有会话 total>0 即画箭头，全空闲展开显示空闲入口（原隐藏提示，v0.12.3已改为可点击查看全部/收起空闲）；展开块箭头列 border 令牌1px引导线+块后6px间距；计数固定列右对齐（34px经字号缩放）使1、3/5、10/25/空槽的…同列。不改图标同列/600/400字重/行高热区；真实Chromium390、1280浅深四组合覆盖。
 

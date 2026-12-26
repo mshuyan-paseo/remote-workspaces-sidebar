@@ -15,6 +15,14 @@
 - **R7 环境声明**：`package.json` 仅新增 `engines.node >=22.15.0`（版本仍 `0.12.9`、依赖与 lock 未动）；`OVERVIEW.md` 与 `RELEASING.md` 明示最低 Node 与推荐/实测 Node 24。
 - **验证**：先红后绿；`tests/r140-audit-fixes.test.mjs` 8 条 + 真实浏览器 R140 R3/R67 R6 2 条。证据在仓外 `artifacts/work-242-rws-r140/`（不入 Git）。
 
+### 242-RWS-r140 r2 集中收口：R1 与真实 `session-workbench v0.7.4` + `zod@4.6.7` 精确对齐（2026-12-26，父提交 `577bff7f` 追加；版本保持 `0.12.9`）
+
+- 保留 r1 已通过独立审查的 R2~R7 实现不变；新增零静态依赖客户端模块 `client/session-workbench-choices.ts`，`client/official-agent-state.ts` 删除手写布尔校验并统一调用其单次读取快照解析器，完整快照、light 摘要、目录到期定时器三处只消费冻结快照。
+- **Unicode code point 计长**：`codePointLength` 对齐 `zod@4.6.7`（代理对计 1、孤立代理计 1、trim 后按码点）；全部 17 个受限字符串字段在 `.max(n)` 边界与真实 Zod 一致，`😀`.repeat(61) 标题不再误拒自身或拖累同档正常 pending 卡。
+- **`cards` record 精确镜像**：Zod `isPlainObject` 拒 Date/Map/Set/RegExp/class/TypedArray/Array；`Reflect.ownKeys + propertyIsEnumerable`；可枚举 symbol 整档拒收；非枚举/继承键忽略；自有可枚举 `__proto__` 在读值前跳过且不连累合法兄弟卡。
+- **7 个 strict object**：doc/card/group/item/action/submission/resolved 按 `choices.ts` 字段声明顺序逐字段单次读取、即时校验并产出冻结快照；允许继承已知字段；读完全部已知字段与嵌套值后用 `for...in` 拒继承未知键、`Object.prototype` 污染、getter 动态注入未知键；`resolved` 严格拒数组。有状态 `expiresAt`/`submission`/`resolved`/`cards` getter 不再造成幻影橙或丢橙。
+- **`snapshotArray`**：`selectedIds/groups/items/actions` 固定单次读取 `.length`（非负安全整数且不超上限）并逐索引各读一次拷贝为 `Object.freeze` 纯数组；客户端零静态 `node:*` import，Node 下经安全可选 `process.getBuiltinModule('node:util').types.isProxy` 对 Proxy 数组入口 fail-closed，浏览器/RN 走单读冻结快照。
+- **真实跨仓 oracle 测试**：删除 r1 手抄 zod schema，新增 `tests/r140-r1-r2-oracle.test.mjs` 检测 `SESSION_WORKBENCH_ROOT` 只读 `session-workbench v0.7.4` + 本仓 `zod 4.6.7` 直接差分，外部检出缺失时全部确定性反例仍断言显式期望；本机 700 例 seeded 合法/变异文档零分歧。文档中私有本机 Node 绝对路径清理为通用 `Node >=22.15.0`/`PATH` 前置说明。r2 红基线 7/7 红 → 修复后 7/7 绿，全套门禁与证据见仓外报告 `report-242-RWS-r140-r2.md`。
 ## v0.12.9（2026-12-25）
 
 ### 派单 240-H / R98 共享脱敏母版同步与契约适配（目标版本 v0.12.9，2026-12-25）
