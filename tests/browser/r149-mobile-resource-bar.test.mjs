@@ -343,9 +343,10 @@ test('R149 Edge: 390px mobile light interactions — real click summary expands/
   const dText = norm(drawerReport.text);
   assert.ok(dText.includes('主机资源详情'));
   for (const full of ['公司-pc', '家-pc', '公司-笔记本', 'cage']) assert.ok(dText.includes(full), `drawer lists ${full}`);
-  for (const token of ['7.0/16核', '17.5/32G', '1.4/8核', '26.5/51G', '8.6/12核', '42.0/48G', '--/8核', '7.0/51G', '容器限额：是', '容器限额：否', '5s', '10s', '15s', '30s', '手动刷新', '关闭']) {
+  for (const token of ['7.0/16核', '17.5/32G', '1.4/8核', '26.5/51G', '8.6/12核', '42.0/48G', 'CPU：采样中… · --%', '7.0/51G', '容器限额：是', '容器限额：否', '5s', '10s', '15s', '30s', '手动刷新', '关闭']) {
     assert.ok(dText.includes(token), `drawer shows ${token}: ${dText}`);
   }
+  assert.equal(dText.includes('--/8核'), false, 'drawer unready host uses 采样中…, never the expanded-row --/N核 placeholder');
   assert.ok(drawerReport.rect.left >= 0 && drawerReport.rect.right <= 390.5 && drawerReport.rect.bottom <= 844.5 && drawerReport.rect.top >= 0, `bottom sheet inside viewport: ${JSON.stringify(drawerReport.rect)}`);
   assert.ok(drawerReport.rect.width >= 380, 'bottom sheet spans the phone width');
   assert.ok(Math.abs(drawerReport.rect.bottom - 844) <= 0.5, `detail sheet is anchored to the bottom of the viewport: ${JSON.stringify(drawerReport.rect)}`);
@@ -715,6 +716,59 @@ test('R149 Edge R148-2/3/4: 390px expanded unknown long CJK/English host names t
   await summary.click();
   assert.equal(await summary.getAttribute('aria-expanded'), 'false', 'summary expanded state returns to false after collapse');
   assert.deepEqual(errors, [], 'zero console/page errors for boundary names/cpu null');
+  assert.equal(await page.evaluate(() => window.fixture.toasts.length), 0);
+  await page.close();
+});
+
+test('R149 Edge R149-01 r2: 390px cpuReady:false never shows used cores for cpuUsedCores 7 / 0 / null — expanded rows show --/N核 and drawer shows 采样中…, never 7.0/N核 or fake 0.0/N核', { timeout: 120000 }, async () => {
+  const { page, errors } = await openPage({ width: 390, height: 844 }, { dark: false, touch: true });
+  await setFrameWidth(page, 390);
+  const hosts = [
+    { serverId: 'u7', label: '甲未就绪', status: 'online' },
+    { serverId: 'u0', label: '乙未就绪', status: 'online' },
+    { serverId: 'un', label: '丙未就绪', status: 'online' },
+  ];
+  const resources = {
+    // Even though the raw used-core fields look usable (7 / 0), cpuReady:false must win and hide them completely.
+    u7: { snapshot: snapshot('u7', { cpuCores: 16, cpuReady: false, cpuUsedCores: 7, cpuPercent: 42, cpuUsageRatio: 0.42, memPercent: 21, usedMemMB: 7 * GB, totalMemMB: 32 * GB }) },
+    u0: { snapshot: snapshot('u0', { cpuCores: 8, cpuReady: false, cpuUsedCores: 0, cpuPercent: 0, cpuUsageRatio: 0, memPercent: 31, usedMemMB: 8 * GB, totalMemMB: 32 * GB }) },
+    un: { snapshot: snapshot('un', { cpuCores: 12, cpuReady: false, cpuUsedCores: null, cpuPercent: null, cpuUsageRatio: null, memPercent: 41, usedMemMB: 9 * GB, totalMemMB: 32 * GB }) },
+  };
+  await seedAndMount(page, { hosts, resources });
+  await waitBar(page);
+  const summaryText = norm(await page.locator('[data-testid="host-resource-summary"]').innerText());
+  for (const expected of ['●甲 --/21', '●乙 --/31', '●丙 --/41']) assert.ok(summaryText.includes(expected), `unready CPU summary shows --/memory%: ${summaryText}`);
+  for (const forbidden of ['7/', '0/21', '42/21', '0/31']) assert.equal(summaryText.includes(forbidden), false, `unready summary never leaks raw used cores/percent: ${forbidden}`);
+  await shot(page, 'r149-390-unready-collapsed.png');
+  await page.locator('[data-testid="host-resource-summary"]').click();
+  const details = page.locator('[data-testid="host-resource-details"]');
+  await details.waitFor({ state: 'visible' });
+  const expanded = await page.evaluate(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    return Object.fromEntries(['u7', 'u0', 'un'].map((id) => [id, { row: q(`host-resource-row-${id}`).innerText, used: q(`host-resource-used-${id}`).innerText, cpuBar: q(`host-resource-cpu-fill-${id}`).getBoundingClientRect().width }]));
+  });
+  assert.ok(expanded.u7.row.includes('--/16核') && expanded.u7.row.includes('--%'), `u7 unready expanded row: ${expanded.u7.row}`);
+  assert.ok(expanded.u0.row.includes('--/8核') && expanded.u0.row.includes('--%'), `u0 unready expanded row: ${expanded.u0.row}`);
+  assert.ok(expanded.un.row.includes('--/12核') && expanded.un.row.includes('--%'), `un unready expanded row: ${expanded.un.row}`);
+  for (const [id, info] of Object.entries(expanded)) {
+    assert.equal(/7\.0\/\d+核/.test(info.row) || /0\.0\/\d+核/.test(info.row), false, `${id}: unready expanded row never shows 7.0/N核 or 0.0/N核: ${info.row}`);
+    assert.equal(/\b42%|\b0%/.test(info.row), false, `${id}: unready CPU raw percent (42% / 0%) never shown: ${info.row}`);
+    assert.equal(info.cpuBar, 0, `${id}: unready CPU progress fill stays empty`);
+  }
+  assert.ok(expanded.u7.used.includes('--/16核') && !expanded.u7.used.includes('7.0/16核'));
+  assert.ok(expanded.u0.used.includes('--/8核') && !expanded.u0.used.includes('0.0/8核'));
+  await shot(page, 'r149-390-unready-expanded.png');
+  await page.locator('[data-testid="host-resource-row-u7"]').click();
+  const drawer = page.locator('[data-testid="host-resource-drawer"]');
+  await drawer.waitFor({ state: 'visible' });
+  const drawerText = norm(await drawer.innerText());
+  const samplingLines = drawerText.match(/CPU：采样中… · --%/g) ?? [];
+  assert.equal(samplingLines.length, 3, `all three unready hosts show drawer sampling state: ${drawerText}`);
+  for (const forbidden of ['7.0/16核', '0.0/8核', '--/16核', '--/8核', '--/12核', '· 42%', '· 0%']) {
+    assert.equal(drawerText.includes(forbidden), false, `unready drawer never shows ${forbidden}: ${drawerText}`);
+  }
+  await shot(page, 'r149-390-unready-drawer.png');
+  assert.deepEqual(errors, [], 'zero console/page errors for unready CPU boundary');
   assert.equal(await page.evaluate(() => window.fixture.toasts.length), 0);
   await page.close();
 });

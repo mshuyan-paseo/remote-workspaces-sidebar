@@ -1,5 +1,5 @@
 /**
- * R147 — unified Workbench QA review contract for the sidebar.
+ * R147 — unified Workbench QA review contract for the sidebar (r2 hardened).
  *
  * Authority (in priority order):
  *   1. `metadata["session-workbench-qa"]` v1 — present own key (even explicit
@@ -11,29 +11,39 @@
  *      `metadata["session-workbench-qa-answers"]` (only `read: false` items
  *      count as unread assistant answers).
  *
- * The cross-repo input is `review`; counts are recomputed live at any `now`:
- *   pending  := awaitingExpiresAt !== null && awaitingExpiresAt > now
- *   unread   := !pending && unreadAssistant === true
- *   actionable := pendingCount + unreadCount > 0
- *   earliestExpiresAt := min(awaitingExpiresAt where awaitingExpiresAt > now)
- * Pure blue unread items never arm an expiry timer; when an awaiting item
- * expires with unreadAssistant=true it simply stays actionable as unread.
+ * r2 (eagor-pc e3a943f6) R147-01/02 hardening:
+ *   - Accessors/getters are NEVER executed. Every property/index read of a
+ *     strict object or array goes through `Object.getOwnPropertyDescriptor`
+ *     first and accepts only own ENUMERABLE DATA properties (`"value" in desc`,
+ *     no get/set). An accessor is fail-closed with zero side effects.
+ *   - Strict plain objects: `!Proxy && !Array && prototype ∈ {Object.prototype, null}`.
+ *     Strict pure arrays: `!Proxy && Array.isArray && prototype === Array.prototype`.
+ *   - All own keys (Reflect.ownKeys, including non-enumerable + Symbol keys)
+ *     are validated: objects only whitelisted enumerable own data properties;
+ *     arrays only standard `0..length-1` enumerable own data indices + `length`.
+ *   - Object.prototype / Array.prototype are checked against their pristine
+ *     own-key baseline (enumerable flags included) so enumerable string or
+ *     Symbol pollution cannot bypass validation or fall back to legacy.
+ *   - Legacy qa-answers uses the same own-data descriptor reads (item getters
+ *     never run). Legacy summaries allow >40 unread items so 41+ legacy answers
+ *     stay consistent between complete and light paths; QA v1 remains <=40.
  *
- * ZERO imports of Node builtins — bundled into browser / React Native. Proxy
- * detection uses the optional guarded `process.getBuiltinModule("node:util")`
- * check (no static import) and strict objects mirror R140's get -> parse ->
- * `key in obj` presence timing with live array loops.
+ * ZERO static imports of Node builtins; Proxy detection uses the optional
+ * guarded `process.getBuiltinModule("node:util")?.types?.isProxy` check.
  */
 import { readPendingChoiceExpiries } from "./session-workbench-choices.ts";
 
 export const SESSION_WORKBENCH_QA_METADATA_KEY = "session-workbench-qa";
 export const SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY = "session-workbench-qa-answers";
 export const MAX_WORKBENCH_REVIEW_ITEMS = 40;
+/** Legacy R122 answers / R140 choices can legitimately exceed 40 unread/pending items. */
+export const MAX_LEGACY_WORKBENCH_REVIEW_ITEMS = 512;
 export const MAX_QA_TOPIC_ID_DIGITS = 9;
 
 const TOPIC_ID_RE = /^qa-[1-9]\d{0,8}$/;
 const ANSWER_ID_RE = /^qa-[1-9]\d{0,8}$/;
 const QA_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const LEGACY_CHOICES_METADATA_KEY = "session-workbench-choices";
 const QA_DOC_KEYS: ReadonlySet<string> = new Set([
   "version", "agentId", "revision", "nextSeq", "archivedAt", "updatedAt", "review", "topics",
 ]);
@@ -100,14 +110,14 @@ interface QaV1DocSnapshot {
   readonly updatedAt: number;
   readonly review: QaReviewSnapshot;
 }
-
 interface LegacyQaAnswersSnapshot {
   readonly agentId: string;
   readonly unreadCount: number;
 }
 
 // ---------------------------------------------------------------------------
-// Shared strict-parse primitives (R140-compatible timing, zero side effects)
+// Shared hardened primitives — descriptor-only reads, strict prototypes,
+// prototype-pollution detection. Zero getter execution anywhere below.
 // ---------------------------------------------------------------------------
 function isProxyValue(value: unknown): boolean {
   const runtime = (globalThis as {
@@ -124,71 +134,229 @@ function isProxyValue(value: unknown): boolean {
   }
 }
 
-function isStrictObjectInput(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+interface PrototypeBaselineEntry {
+  readonly enumerable: boolean;
+}
+const OBJECT_PROTOTYPE = Object.prototype;
+const ARRAY_PROTOTYPE = Array.prototype;
+function snapshotPrototypeBaseline(proto: object): ReadonlyMap<PropertyKey, PrototypeBaselineEntry> {
+  const baseline = new Map<PropertyKey, PrototypeBaselineEntry>();
+  for (const key of Reflect.ownKeys(proto)) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+    baseline.set(key, Object.freeze({ enumerable: descriptor?.enumerable === true }));
+  }
+  return baseline;
+}
+// Captured once when this pure module is evaluated. Any later own key addition
+// (string or Symbol, enumerable or hidden) or enumerability flip is pollution.
+const OBJECT_PROTOTYPE_BASELINE = snapshotPrototypeBaseline(OBJECT_PROTOTYPE);
+const ARRAY_PROTOTYPE_BASELINE = snapshotPrototypeBaseline(ARRAY_PROTOTYPE);
+
+function prototypeMatchesBaseline(proto: object, baseline: ReadonlyMap<PropertyKey, PrototypeBaselineEntry>): boolean {
+  let keys: PropertyKey[];
+  try {
+    keys = Reflect.ownKeys(proto);
+  } catch {
+    return false;
+  }
+  if (keys.length !== baseline.size) return false;
+  for (const key of keys) {
+    const expected = baseline.get(key);
+    if (!expected) return false;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+    if (!descriptor || descriptor.enumerable !== expected.enumerable) return false;
+  }
+  return true;
 }
 
-function isSafeNonNegInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+function prototypesUnpolluted(): boolean {
+  return prototypeMatchesBaseline(OBJECT_PROTOTYPE, OBJECT_PROTOTYPE_BASELINE)
+    && prototypeMatchesBaseline(ARRAY_PROTOTYPE, ARRAY_PROTOTYPE_BASELINE);
 }
 
 function isFiniteNow(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function hasOnlyEnumerableKnownKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
-  for (const key in record) {
-    if (!allowed.has(key)) return false;
+function isSafeNonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Strict plain object: non-Proxy, non-array, prototype exactly Object.prototype or null. */
+function isStrictPlainObject(value: unknown): value is Record<PropertyKey, unknown> {
+  if (isProxyValue(value)) return false;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  let proto: object | null;
+  try {
+    proto = Object.getPrototypeOf(value);
+  } catch {
+    return false;
   }
-  return true;
+  return proto === OBJECT_PROTOTYPE || proto === null;
 }
 
-/** ① one live get; ② full nested validation; ③ required presence checked only afterwards. */
-function parseRequiredField<T>(
-  input: Record<string, unknown>,
-  key: string,
-  parse: (raw: unknown) => T | null,
-): T | null {
-  const raw = input[key];
-  const parsed = parse(raw);
-  if (parsed === null) return null;
-  if (!(key in input)) return null;
-  return parsed;
+/**
+ * Snapshot a strict plain object's own enumerable DATA properties. Reflect.ownKeys
+ * inspects every own key (including non-enumerable + Symbol keys): any key not in
+ * the whitelist, any Symbol, any accessor (getter/setter) or non-enumerable field
+ * fails closed. Descriptor values are returned in a Map so later code never
+ * touches the live object or invokes a getter.
+ */
+function snapshotStrictFields(raw: unknown, allowed: ReadonlySet<string>): ReadonlyMap<string, unknown> | null {
+  try {
+    if (!isStrictPlainObject(raw)) return null;
+    if (!prototypesUnpolluted()) return null;
+    const keys = Reflect.ownKeys(raw);
+    const fields = new Map<string, unknown>();
+    for (const key of keys) {
+      if (typeof key !== "string" || !allowed.has(key)) return null;
+      const descriptor = Object.getOwnPropertyDescriptor(raw, key);
+      if (!descriptor) return null;
+      if (!("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return null;
+      if (descriptor.enumerable !== true) return null;
+      fields.set(key, descriptor.value);
+    }
+    return fields;
+  } catch {
+    return null;
+  }
 }
 
-/** Required nullable safe non-negative integer: null or safeNonNegInt, then final presence. */
-function parseRequiredNullableInt(input: Record<string, unknown>, key: string): number | null | undefined {
-  const raw = input[key];
-  let parsed: number | null;
-  if (raw === null) parsed = null;
-  else if (isSafeNonNegInt(raw)) parsed = raw;
-  else return undefined;
-  if (!(key in input)) return undefined;
-  return parsed;
+const ABSENT = Symbol("r147-absent");
+const INVALID = Symbol("r147-invalid");
+
+/** Descriptor-only read of one own enumerable data property on an already-trusted plain object. */
+function readOwnEnumerableData(target: Record<PropertyKey, unknown>, key: string): unknown {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (!descriptor) return ABSENT;
+    if (!("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return INVALID;
+    if (descriptor.enumerable !== true) return INVALID;
+    return descriptor.value;
+  } catch {
+    return INVALID;
+  }
 }
 
-/** Real Zod `$ZodArray` live-loop timing for ordinary non-Proxy arrays. */
-function validateArrayElements<T>(
-  value: unknown,
+/**
+ * Validate a metadata container without executing any getter. Real Paseo
+ * metadata is a plain JSON object: plain prototype, only own enumerable string
+ * data properties. Other plugin keys are allowed; Symbol/non-enumerable/accessor
+ * own entries fail closed for the new QA contract (no legacy fallback).
+ */
+function snapshotMetadataFields(metadata: unknown): ReadonlyMap<string, unknown> | null {
+  try {
+    if (!isStrictPlainObject(metadata)) return null;
+    // Prototype cleanliness is checked once by inspectSourceRoot (or explicitly
+    // by the hot complete-evaluator fast path) instead of repeating per object.
+    const keys = Reflect.ownKeys(metadata);
+    const fields = new Map<string, unknown>();
+    for (const key of keys) {
+      if (typeof key !== "string" || key === "__proto__") return null;
+      const descriptor = Object.getOwnPropertyDescriptor(metadata, key);
+      if (!descriptor) return null;
+      if (!("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return null;
+      if (descriptor.enumerable !== true) return null;
+      fields.set(key, descriptor.value);
+    }
+    return fields;
+  } catch {
+    return null;
+  }
+}
+
+interface SourceInspection {
+  readonly status: string;
+  readonly id: string;
+  readonly archived: boolean;
+  readonly metadataFields: ReadonlyMap<string, unknown>;
+}
+
+/**
+ * Descriptor-only inspection of a complete/light agent snapshot root. No
+ * getters on `status`/`id`/`archivedAt`/`metadata` are executed; non-plain root
+ * or polluted prototypes fail closed (null → no promotion, no legacy fallback).
+ */
+function inspectSourceRoot(source: unknown, checkPrototypes = true): SourceInspection | null {
+  try {
+    if (!isStrictPlainObject(source)) return null;
+    if (checkPrototypes && !prototypesUnpolluted()) return null;
+    const status = readOwnEnumerableData(source, "status");
+    if (typeof status !== "string") return null;
+    const id = readOwnEnumerableData(source, "id");
+    if (typeof id !== "string" || id.length === 0) return null;
+    const archivedAt = readOwnEnumerableData(source, "archivedAt");
+    if (archivedAt === INVALID) return null;
+    const archived = archivedAt !== ABSENT && archivedAt !== null && archivedAt !== undefined;
+    const metadata = readOwnEnumerableData(source, "metadata");
+    if (metadata === INVALID || metadata === ABSENT) return null;
+    const metadataFields = snapshotMetadataFields(metadata);
+    if (metadataFields === null) return null;
+    return { status, id, archived, metadataFields };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Snapshot a strict pure array from own descriptors only. Rejects Proxies,
+ * Array subclasses/custom prototypes, extra/hidden/Symbol properties, holes,
+ * non-enumerable indices and accessor indices (without invoking them).
+ */
+function snapshotStrictArray(raw: unknown, maxItems: number): readonly unknown[] | null {
+  try {
+    if (isProxyValue(raw)) return null;
+    if (!Array.isArray(raw)) return null;
+    if (Object.getPrototypeOf(raw) !== ARRAY_PROTOTYPE) return null;
+    if (!prototypesUnpolluted()) return null;
+    const lengthDescriptor = Object.getOwnPropertyDescriptor(raw, "length");
+    if (!lengthDescriptor || !("value" in lengthDescriptor)) return null;
+    if (lengthDescriptor.get !== undefined || lengthDescriptor.set !== undefined) return null;
+    const length = lengthDescriptor.value;
+    if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > maxItems) return null;
+    const keys = Reflect.ownKeys(raw);
+    if (keys.length !== length + 1) return null;
+    let sawLength = false;
+    for (const key of keys) {
+      if (key === "length") { sawLength = true; continue; }
+      if (typeof key !== "string" || !/^(0|[1-9]\d*)$/.test(key)) return null;
+      const index = Number(key);
+      if (!Number.isSafeInteger(index) || index < 0 || index >= length) return null;
+    }
+    if (!sawLength) return null;
+    const values: unknown[] = new Array(length);
+    for (let index = 0; index < length; index += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(raw, String(index));
+      if (!descriptor) return null;
+      if (!("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return null;
+      if (descriptor.enumerable !== true) return null;
+      values[index] = descriptor.value;
+    }
+    return Object.freeze(values);
+  } catch {
+    return null;
+  }
+}
+
+function parseStrictArrayElements<T>(
+  raw: unknown,
   maxItems: number,
   parseElement: (raw: unknown) => T | null,
 ): readonly T[] | null {
-  if (isProxyValue(value)) return null;
-  if (!Array.isArray(value)) return null;
-  const source = value as readonly unknown[];
-  const entryLength = source.length;
-  if (typeof entryLength !== "number" || !Number.isSafeInteger(entryLength) || entryLength < 0 || entryLength > maxItems) return null;
-  const parsedItems: T[] = [];
-  for (let index = 0; ; index += 1) {
-    const liveLength = source.length;
-    if (typeof liveLength !== "number" || !Number.isSafeInteger(liveLength) || liveLength < 0 || liveLength > maxItems) return null;
-    if (!(index < liveLength)) break;
-    const rawElement = source[index];
-    const parsedElement = parseElement(rawElement);
-    if (parsedElement === null) return null;
-    parsedItems.push(parsedElement);
+  const values = snapshotStrictArray(raw, maxItems);
+  if (values === null) return null;
+  const parsed: T[] = [];
+  for (const value of values) {
+    const element = parseElement(value);
+    if (element === null) return null;
+    parsed.push(element);
   }
-  return Object.freeze(parsedItems);
+  return Object.freeze(parsed);
+}
+
+function hasOnlyWhitelistedFields(fields: ReadonlyMap<string, unknown>, required: readonly string[]): boolean {
+  for (const key of required) if (!fields.has(key)) return false;
+  return true;
 }
 
 function codePointLength(value: string): number {
@@ -219,69 +387,53 @@ function boundedCodePoints(value: unknown, min: number, max: number): string | n
   return length >= min && length <= max ? value : null;
 }
 
-function isPlainRecord(value: unknown): value is Record<PropertyKey, unknown> {
-  if (isProxyValue(value)) return false;
-  if (!isStrictObjectInput(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 // ---------------------------------------------------------------------------
-// R147 QA v1 strict parser (top-level + review)
+// R147 QA v1 strict parser (metadata + doc + review + topics), descriptor-only
 // ---------------------------------------------------------------------------
 function parseQaReviewItem(raw: unknown): QaReviewItemSnapshot | null {
-  if (isProxyValue(raw)) return null;
-  if (!isStrictObjectInput(raw)) return null;
-  const input = raw;
-  const topicId = parseRequiredField(input, "topicId", (value) =>
-    typeof value === "string" && TOPIC_ID_RE.test(value) ? value : null);
-  if (topicId === null) return null;
-  const unreadAssistant = parseRequiredField(input, "unreadAssistant", (value) =>
-    typeof value === "boolean" ? value : null);
-  if (unreadAssistant === null) return null;
-  const awaitingExpiresAt = parseRequiredNullableInt(input, "awaitingExpiresAt");
-  if (awaitingExpiresAt === undefined) return null;
-  if (!hasOnlyEnumerableKnownKeys(input, QA_ITEM_KEYS)) return null;
-  return Object.freeze({ topicId, unreadAssistant, awaitingExpiresAt });
+  const fields = snapshotStrictFields(raw, QA_ITEM_KEYS);
+  if (fields === null) return null;
+  if (!hasOnlyWhitelistedFields(fields, ["topicId", "unreadAssistant", "awaitingExpiresAt"])) return null;
+  const topicId = fields.get("topicId");
+  if (typeof topicId !== "string" || !TOPIC_ID_RE.test(topicId)) return null;
+  const unreadAssistant = fields.get("unreadAssistant");
+  if (typeof unreadAssistant !== "boolean") return null;
+  const awaitingExpiresAt = fields.get("awaitingExpiresAt");
+  if (awaitingExpiresAt !== null && !isSafeNonNegInt(awaitingExpiresAt)) return null;
+  return Object.freeze({ topicId, unreadAssistant, awaitingExpiresAt: awaitingExpiresAt as number | null });
 }
 
 function parseQaReview(raw: unknown): QaReviewSnapshot | null {
-  if (isProxyValue(raw)) return null;
-  if (!isStrictObjectInput(raw)) return null;
-  const input = raw;
-  const alertRevision = parseRequiredField(input, "alertRevision", (value) => isSafeNonNegInt(value) ? value : null);
-  if (alertRevision === null) return null;
-  const pendingCount = parseRequiredField(input, "pendingCount", (value) => isSafeNonNegInt(value) ? value : null);
-  if (pendingCount === null) return null;
-  const unreadCount = parseRequiredField(input, "unreadCount", (value) => isSafeNonNegInt(value) ? value : null);
-  if (unreadCount === null) return null;
-  const actionableCount = parseRequiredField(input, "actionableCount", (value) => isSafeNonNegInt(value) ? value : null);
-  if (actionableCount === null) return null;
-  const earliestExpiresAt = parseRequiredNullableInt(input, "earliestExpiresAt");
-  if (earliestExpiresAt === undefined) return null;
+  const fields = snapshotStrictFields(raw, QA_REVIEW_KEYS);
+  if (fields === null) return null;
+  if (!hasOnlyWhitelistedFields(fields, ["alertRevision", "pendingCount", "unreadCount", "actionableCount", "earliestExpiresAt", "items"])) return null;
+  const alertRevision = fields.get("alertRevision");
+  const pendingCount = fields.get("pendingCount");
+  const unreadCount = fields.get("unreadCount");
+  const actionableCount = fields.get("actionableCount");
+  if (!isSafeNonNegInt(alertRevision) || !isSafeNonNegInt(pendingCount) || !isSafeNonNegInt(unreadCount) || !isSafeNonNegInt(actionableCount)) return null;
+  const earliestExpiresAt = fields.get("earliestExpiresAt");
+  if (earliestExpiresAt !== null && !isSafeNonNegInt(earliestExpiresAt)) return null;
   const seen = new Set<string>();
-  const items = parseRequiredField(input, "items", (value) =>
-    validateArrayElements(value, MAX_WORKBENCH_REVIEW_ITEMS, (element) => {
-      const item = parseQaReviewItem(element);
-      if (item === null) return null;
-      if (seen.has(item.topicId)) return null;
-      seen.add(item.topicId);
-      return item;
-    }));
+  const items = parseStrictArrayElements(fields.get("items"), MAX_WORKBENCH_REVIEW_ITEMS, (element) => {
+    const item = parseQaReviewItem(element);
+    if (item === null) return null;
+    if (seen.has(item.topicId)) return null;
+    seen.add(item.topicId);
+    return item;
+  });
   if (items === null) return null;
-  if (!hasOnlyEnumerableKnownKeys(input, QA_REVIEW_KEYS)) return null;
-  return Object.freeze({ alertRevision, pendingCount, unreadCount, actionableCount, earliestExpiresAt, items });
+  return Object.freeze({ alertRevision, pendingCount, unreadCount, actionableCount, earliestExpiresAt: earliestExpiresAt as number | null, items });
 }
 
 /**
  * `topics` is the QA plugin's full private document body; the sidebar never
- * reads or projects its content, but the whole document must still be a
- * bounded plain-JSON container so corrupt/Proxy/accessor payloads cannot slip
- * past strict whole-document validation. Array or plain record accepted.
+ * reads or projects its content, but it must be a bounded plain-JSON container
+ * validated through own descriptors only: no getters, no Proxy, no Symbol or
+ * hidden keys, plain objects / pure arrays only.
  */
 function validateTopicsJson(raw: unknown): boolean {
   if (isProxyValue(raw)) return false;
-  if (!Array.isArray(raw) && !isPlainRecord(raw)) return false;
   const budget = { nodes: 0 };
   const MAX_NODES = 20000;
   const MAX_DEPTH = 16;
@@ -294,32 +446,46 @@ function validateTopicsJson(raw: unknown): boolean {
     if (kind === "number") return Number.isFinite(value);
     if (kind !== "object") return false;
     if (isProxyValue(value)) return false;
+    if (!prototypesUnpolluted()) return false;
     if (Array.isArray(value)) {
-      const length = value.length;
-      if (!Number.isSafeInteger(length) || length < 0 || length > 5000) return false;
+      if (Object.getPrototypeOf(value) !== ARRAY_PROTOTYPE) return false;
+      const lengthDescriptor = Object.getOwnPropertyDescriptor(value, "length");
+      if (!lengthDescriptor || !("value" in lengthDescriptor) || lengthDescriptor.get !== undefined || lengthDescriptor.set !== undefined) return false;
+      const length = lengthDescriptor.value;
+      if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > 5000) return false;
+      const keys = Reflect.ownKeys(value);
+      if (keys.length !== length + 1) return false;
+      let sawLength = false;
+      for (const key of keys) {
+        if (key === "length") { sawLength = true; continue; }
+        if (typeof key !== "string" || !/^(0|[1-9]\d*)$/.test(key)) return false;
+        const index = Number(key);
+        if (!Number.isSafeInteger(index) || index < 0 || index >= length) return false;
+      }
+      if (!sawLength) return false;
       for (let index = 0; index < length; index += 1) {
-        const descriptor = Object.getOwnPropertyDescriptor(value, index);
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
         if (!descriptor) return false;
-        if ("get" in descriptor || "set" in descriptor) return false;
+        if (!("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return false;
+        if (descriptor.enumerable !== true) return false;
         if (!visit(descriptor.value, depth + 1)) return false;
       }
       return true;
     }
-    const record = value as Record<PropertyKey, unknown>;
-    const proto = Object.getPrototypeOf(record);
-    if (proto !== Object.prototype && proto !== null) return false;
-    const keys = Reflect.ownKeys(record);
+    if (!isStrictPlainObject(value)) return false;
+    const keys = Reflect.ownKeys(value);
     for (const key of keys) {
-      if (typeof key === "symbol") return false;
-      if (key === "__proto__") return false;
-      const descriptor = Object.getOwnPropertyDescriptor(record, key);
+      if (typeof key !== "string" || key === "__proto__") return false;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor) return false;
-      if ("get" in descriptor || "set" in descriptor) return false;
+      if (!("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return false;
+      if (descriptor.enumerable !== true) return false;
       if (!visit(descriptor.value, depth + 1)) return false;
     }
     return true;
   };
   try {
+    if (!Array.isArray(raw) && !isStrictPlainObject(raw)) return false;
     return visit(raw, 0);
   } catch {
     return false;
@@ -327,32 +493,28 @@ function validateTopicsJson(raw: unknown): boolean {
 }
 
 function parseQaV1Doc(raw: unknown): QaV1DocSnapshot | null {
-  if (isProxyValue(raw)) return null;
-  if (!isStrictObjectInput(raw)) return null;
-  const input = raw;
-  const version = parseRequiredField(input, "version", (value) => value === 1 ? 1 : null);
-  if (version === null) return null;
-  const agentId = parseRequiredField(input, "agentId", (value) => boundedCodePoints(value, 1, 256));
+  const fields = snapshotStrictFields(raw, QA_DOC_KEYS);
+  if (fields === null) return null;
+  if (!hasOnlyWhitelistedFields(fields, ["version", "agentId", "revision", "nextSeq", "archivedAt", "updatedAt", "review", "topics"])) return null;
+  if (fields.get("version") !== 1) return null;
+  const agentId = boundedCodePoints(fields.get("agentId"), 1, 256);
   if (agentId === null) return null;
-  const revision = parseRequiredField(input, "revision", (value) => isSafeNonNegInt(value) ? value : null);
-  if (revision === null) return null;
-  const nextSeq = parseRequiredField(input, "nextSeq", (value) =>
-    isSafeNonNegInt(value) && value <= 999_999_999 ? value : null);
-  if (nextSeq === null) return null;
-  const archivedAt = parseRequiredNullableInt(input, "archivedAt");
-  if (archivedAt === undefined) return null;
-  const updatedAt = parseRequiredField(input, "updatedAt", (value) => isSafeNonNegInt(value) ? value : null);
-  if (updatedAt === null) return null;
-  const review = parseRequiredField(input, "review", parseQaReview);
+  const revision = fields.get("revision");
+  if (!isSafeNonNegInt(revision)) return null;
+  const nextSeq = fields.get("nextSeq");
+  if (!isSafeNonNegInt(nextSeq) || nextSeq > 999_999_999) return null;
+  const archivedAt = fields.get("archivedAt");
+  if (archivedAt !== null && !isSafeNonNegInt(archivedAt)) return null;
+  const updatedAt = fields.get("updatedAt");
+  if (!isSafeNonNegInt(updatedAt)) return null;
+  const review = parseQaReview(fields.get("review"));
   if (review === null) return null;
-  const topics = parseRequiredField(input, "topics", (value) => validateTopicsJson(value) ? true : null);
-  if (topics === null) return null;
-  if (!hasOnlyEnumerableKnownKeys(input, QA_DOC_KEYS)) return null;
-  return Object.freeze({ version: 1, agentId, revision, nextSeq, archivedAt, updatedAt, review });
+  if (!validateTopicsJson(fields.get("topics"))) return null;
+  return Object.freeze({ version: 1, agentId, revision, nextSeq, archivedAt: archivedAt as number | null, updatedAt, review });
 }
 
 // ---------------------------------------------------------------------------
-// Legacy R122 session-workbench-qa-answers strict reader (read:false only)
+// Legacy R122 session-workbench-qa-answers strict reader (descriptor-only)
 // ---------------------------------------------------------------------------
 interface LegacyItemSnapshot {
   readonly answerId: string;
@@ -360,129 +522,94 @@ interface LegacyItemSnapshot {
   readonly readAt: number | null;
 }
 
-function parseLegacyOptionalText(input: Record<string, unknown>, key: string, max: number): boolean {
-  const raw = input[key];
-  if (raw === undefined) return true;
-  return trimmedBoundedCodePoints(raw, 0, max) !== null;
-}
-
 function parseLegacyAnswerItem(raw: unknown): LegacyItemSnapshot | null {
-  if (isProxyValue(raw)) return null;
-  if (!isStrictObjectInput(raw)) return null;
-  const input = raw;
-  const answerId = parseRequiredField(input, "answerId", (value) =>
-    typeof value === "string" && ANSWER_ID_RE.test(value) ? value : null);
-  if (answerId === null) return null;
-  const question = parseRequiredField(input, "question", (value) => trimmedBoundedCodePoints(value, 1, 200));
-  if (question === null) return null;
-  const rawSummary = input["summary"];
-  if (rawSummary !== undefined && trimmedBoundedCodePoints(rawSummary, 0, 300) === null) return null;
-  const answer = parseRequiredField(input, "answer", (value) => trimmedBoundedCodePoints(value, 1, 6000));
-  if (answer === null) return null;
-  const rawDetail = input["detail"];
-  if (rawDetail !== undefined && trimmedBoundedCodePoints(rawDetail, 0, 4000) === null) return null;
-  const read = parseRequiredField(input, "read", (value) => typeof value === "boolean" ? value : null);
-  if (read === null) return null;
-  const readAt = parseRequiredNullableInt(input, "readAt");
-  if (readAt === undefined) return null;
-  const createdAt = parseRequiredField(input, "createdAt", (value) => isSafeNonNegInt(value) ? value : null);
-  if (createdAt === null) return null;
-  const updatedAt = parseRequiredField(input, "updatedAt", (value) => isSafeNonNegInt(value) ? value : null);
-  if (updatedAt === null) return null;
-  if (!hasOnlyEnumerableKnownKeys(input, LEGACY_ITEM_KEYS)) return null;
-  if (read) {
-    if (typeof readAt !== "number") return null;
-  } else if (readAt !== null) {
-    return null;
-  }
-  return Object.freeze({ answerId, read, readAt });
+  const fields = snapshotStrictFields(raw, LEGACY_ITEM_KEYS);
+  if (fields === null) return null;
+  if (!hasOnlyWhitelistedFields(fields, ["answerId", "question", "answer", "read", "readAt", "createdAt", "updatedAt"])) return null;
+  const answerId = fields.get("answerId");
+  if (typeof answerId !== "string" || !ANSWER_ID_RE.test(answerId)) return null;
+  if (trimmedBoundedCodePoints(fields.get("question"), 1, 200) === null) return null;
+  if (fields.has("summary") && trimmedBoundedCodePoints(fields.get("summary"), 0, 300) === null) return null;
+  if (trimmedBoundedCodePoints(fields.get("answer"), 1, 6000) === null) return null;
+  if (fields.has("detail") && trimmedBoundedCodePoints(fields.get("detail"), 0, 4000) === null) return null;
+  const read = fields.get("read");
+  if (typeof read !== "boolean") return null;
+  const readAt = fields.get("readAt");
+  if (readAt !== null && !isSafeNonNegInt(readAt)) return null;
+  if (read && typeof readAt !== "number") return null;
+  if (!read && readAt !== null) return null;
+  if (!isSafeNonNegInt(fields.get("createdAt")) || !isSafeNonNegInt(fields.get("updatedAt"))) return null;
+  return Object.freeze({ answerId, read, readAt: readAt as number | null });
 }
 
 function parseLegacyItemsRecord(raw: unknown): ReadonlyMap<string, LegacyItemSnapshot> | null {
-  if (isProxyValue(raw)) return null;
-  if (!isPlainRecord(raw)) return null;
-  const keys = Reflect.ownKeys(raw);
-  const items = new Map<string, LegacyItemSnapshot>();
-  for (const key of keys) {
-    if (typeof key !== "string" || !ANSWER_ID_RE.test(key)) return null;
-    const descriptor = Object.getOwnPropertyDescriptor(raw, key);
-    if (!descriptor) return null;
-    if ("get" in descriptor || "set" in descriptor) return null;
-    const parsed = parseLegacyAnswerItem(descriptor.value);
-    if (parsed === null) return null;
-    if (parsed.answerId !== key) return null;
-    items.set(key, parsed);
+  try {
+    if (!isStrictPlainObject(raw)) return null;
+    if (!prototypesUnpolluted()) return null;
+    const keys = Reflect.ownKeys(raw);
+    const items = new Map<string, LegacyItemSnapshot>();
+    for (const key of keys) {
+      if (typeof key !== "string" || !ANSWER_ID_RE.test(key)) return null;
+      const descriptor = Object.getOwnPropertyDescriptor(raw, key);
+      if (!descriptor) return null;
+      if (!("value" in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) return null;
+      if (descriptor.enumerable !== true) return null;
+      const parsed = parseLegacyAnswerItem(descriptor.value);
+      if (parsed === null || parsed.answerId !== key) return null;
+      items.set(key, parsed);
+    }
+    return items;
+  } catch {
+    return null;
   }
-  return items;
+}
+
+function parseLegacyAnswersFromRoot(root: SourceInspection): LegacyQaAnswersSnapshot | null {
+  if (root.status === "closed" || root.archived) return null;
+  if (!root.metadataFields.has(SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY)) return null;
+  const rawDoc = root.metadataFields.get(SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY);
+  const fields = snapshotStrictFields(rawDoc, LEGACY_DOC_KEYS);
+  if (fields === null) return null;
+  if (!hasOnlyWhitelistedFields(fields, ["version", "agentId", "seq", "order", "items"])) return null;
+  if (fields.get("version") !== 1) return null;
+  const agentId = fields.get("agentId");
+  if (typeof agentId !== "string" || agentId.length < 1 || agentId.length > 256 || !QA_AGENT_ID_RE.test(agentId)) return null;
+  if (!isSafeNonNegInt(fields.get("seq"))) return null;
+  const order = parseStrictArrayElements(fields.get("order"), 500, (id) => typeof id === "string" && ANSWER_ID_RE.test(id) ? id : null);
+  if (order === null) return null;
+  const items = parseLegacyItemsRecord(fields.get("items"));
+  if (items === null) return null;
+  const seen = new Set<string>();
+  for (const id of order) {
+    if (seen.has(id)) return null;
+    seen.add(id);
+    if (!items.has(id)) return null;
+  }
+  if (order.length !== items.size) return null;
+  for (const key of items.keys()) if (!seen.has(key)) return null;
+  if (agentId !== root.id) return null;
+  let unreadCount = 0;
+  for (const item of items.values()) if (item.read === false) unreadCount += 1;
+  return Object.freeze({ agentId, unreadCount });
 }
 
 function readLegacyQaAnswers(complete: unknown): LegacyQaAnswersSnapshot | null {
   try {
-    if (isProxyValue(complete)) return null;
-    if (!isStrictObjectInput(complete)) return null;
-    const status = complete.status;
-    if (isProxyValue(status)) return null;
-    if (status === "closed") return null;
-    if (complete.archivedAt != null) return null;
-    const currentAgentId = complete.id;
-    if (typeof currentAgentId !== "string" || currentAgentId.length === 0) return null;
-    const metadata = complete.metadata;
-    if (isProxyValue(metadata)) return null;
-    if (!isStrictObjectInput(metadata)) return null;
-    if (!Object.prototype.hasOwnProperty.call(metadata, SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY)) return null;
-    const rawDoc = metadata[SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY];
-    if (isProxyValue(rawDoc)) return null;
-    if (!isPlainRecord(rawDoc)) return null;
-    const doc = rawDoc as Record<string, unknown>;
-    const version = parseRequiredField(doc, "version", (value) => value === 1 ? 1 : null);
-    if (version === null) return null;
-    const agentId = parseRequiredField(doc, "agentId", (value) =>
-      typeof value === "string" && value.length >= 1 && value.length <= 256 && QA_AGENT_ID_RE.test(value) ? value : null);
-    if (agentId === null) return null;
-    const seq = parseRequiredField(doc, "seq", (value) => isSafeNonNegInt(value) ? value : null);
-    if (seq === null) return null;
-    const order = parseRequiredField(doc, "order", (value) =>
-      validateArrayElements(value, 500, (id) => typeof id === "string" && ANSWER_ID_RE.test(id) ? id : null));
-    if (order === null) return null;
-    const items = parseRequiredField(doc, "items", parseLegacyItemsRecord);
-    if (items === null) return null;
-    if (!hasOnlyEnumerableKnownKeys(doc, LEGACY_DOC_KEYS)) return null;
-    const seen = new Set<string>();
-    for (const id of order) {
-      if (seen.has(id)) return null;
-      seen.add(id);
-      if (!items.has(id)) return null;
-    }
-    if (order.length !== items.size) return null;
-    for (const key of items.keys()) {
-      if (!seen.has(key)) return null;
-    }
-    if (agentId !== currentAgentId) return null;
-    let unreadCount = 0;
-    for (const item of items.values()) if (item.read === false) unreadCount += 1;
-    return Object.freeze({ agentId, unreadCount });
+    const root = inspectSourceRoot(complete);
+    if (root === null) return null;
+    return parseLegacyAnswersFromRoot(root);
   } catch {
     return null;
   }
 }
 
 // ---------------------------------------------------------------------------
-// Live review evaluation
+// Live review evaluation + compact wire summary
 // ---------------------------------------------------------------------------
-function statusFromCounts(
-  pendingCount: number,
-  unreadCount: number,
-  earliestExpiresAt: number | null,
-): WorkbenchReviewStatus {
+function statusFromCounts(pendingCount: number, unreadCount: number, earliestExpiresAt: number | null): WorkbenchReviewStatus {
   const actionableCount = pendingCount + unreadCount;
   if (actionableCount === 0) return EMPTY_WORKBENCH_REVIEW_STATUS;
-  return Object.freeze({
-    actionable: true,
-    pendingCount,
-    unreadCount,
-    actionableCount,
-    earliestExpiresAt,
-  });
+  return Object.freeze({ actionable: true, pendingCount, unreadCount, actionableCount, earliestExpiresAt });
 }
 
 /** Evaluate sanitized review items at `now`. Pure blue unread never contributes an expiry. */
@@ -508,29 +635,31 @@ export function evaluateWorkbenchReviewItems(
   return statusFromCounts(pendingCount, unreadCount, earliestExpiresAt);
 }
 
+function parseSummaryItem(raw: unknown): WorkbenchReviewItem | null {
+  const fields = snapshotStrictFields(raw, SUMMARY_ITEM_KEYS);
+  if (fields === null) return null;
+  if (!hasOnlyWhitelistedFields(fields, ["unreadAssistant", "awaitingExpiresAt"])) return null;
+  const unread = fields.get("unreadAssistant");
+  if (typeof unread !== "boolean") return null;
+  const awaiting = fields.get("awaitingExpiresAt");
+  if (awaiting !== null && !isSafeNonNegInt(awaiting)) return null;
+  return Object.freeze({ unreadAssistant: unread, awaitingExpiresAt: awaiting as number | null });
+}
+
 /** Strict boundary parser for the compact light-wire summary. Malformed → null. */
 export function parseWorkbenchReviewSummary(raw: unknown): WorkbenchReviewSummary | null {
   try {
-    if (isProxyValue(raw)) return null;
-    if (!isStrictObjectInput(raw)) return null;
-    const sourceRaw = raw.source;
-    if (sourceRaw !== "qa-v1" && sourceRaw !== "legacy") return null;
-    const source: WorkbenchReviewSource = sourceRaw;
-    const rawItems = raw.items;
-    if (isProxyValue(rawItems)) return null;
-    if (!Array.isArray(rawItems)) return null;
-    const items = validateArrayElements(rawItems, MAX_WORKBENCH_REVIEW_ITEMS, (element) => {
-      if (isProxyValue(element)) return null;
-      if (!isStrictObjectInput(element)) return null;
-      const unread = element.unreadAssistant;
-      if (typeof unread !== "boolean") return null;
-      const awaiting = element.awaitingExpiresAt;
-      if (awaiting !== null && !isSafeNonNegInt(awaiting)) return null;
-      if (!hasOnlyEnumerableKnownKeys(element, SUMMARY_ITEM_KEYS)) return null;
-      return Object.freeze({ unreadAssistant: unread, awaitingExpiresAt: awaiting as number | null });
-    });
+    const fields = snapshotStrictFields(raw, SUMMARY_KEYS);
+    if (fields === null) return null;
+    if (!fields.has("source") || !fields.has("items")) return null;
+    const source = fields.get("source");
+    if (source !== "qa-v1" && source !== "legacy") return null;
+    // QA v1 is bounded by the cross-repo review contract (<=40). Legacy answers/choices
+    // may legitimately exceed 40; keep them intact up to the legacy bound so light and
+    // complete paths report identical actionable counts.
+    const maxItems = source === "qa-v1" ? MAX_WORKBENCH_REVIEW_ITEMS : MAX_LEGACY_WORKBENCH_REVIEW_ITEMS;
+    const items = parseStrictArrayElements(fields.get("items"), maxItems, parseSummaryItem);
     if (items === null) return null;
-    if (!hasOnlyEnumerableKnownKeys(raw, SUMMARY_KEYS)) return null;
     return Object.freeze({ source, items });
   } catch {
     return null;
@@ -549,34 +678,29 @@ export function earliestWorkbenchReviewExpiresFromSummary(summary: unknown, now:
 
 /**
  * Complete-snapshot evaluator. New key present → only new contract; new key
- * absent → legacy choices + legacy answers. Any throw/malformed/foreign owner
- * returns the empty status (never promotes, never falls back from new to old).
+ * absent → legacy choices + legacy answers. Any accessor/malformed/foreign
+ * owner fails closed and never falls back from new to legacy.
  */
 export function workbenchReviewStatus(complete: unknown, now: number): WorkbenchReviewStatus {
   try {
     if (!isFiniteNow(now)) return EMPTY_WORKBENCH_REVIEW_STATUS;
-    if (isProxyValue(complete)) return EMPTY_WORKBENCH_REVIEW_STATUS;
-    if (!isStrictObjectInput(complete)) return EMPTY_WORKBENCH_REVIEW_STATUS;
-    const status = complete.status;
-    if (isProxyValue(status)) return EMPTY_WORKBENCH_REVIEW_STATUS;
-    if (status === "closed") return EMPTY_WORKBENCH_REVIEW_STATUS;
-    if (complete.archivedAt != null) return EMPTY_WORKBENCH_REVIEW_STATUS;
-    const currentAgentId = complete.id;
-    if (typeof currentAgentId !== "string" || currentAgentId.length === 0) return EMPTY_WORKBENCH_REVIEW_STATUS;
-    const metadata = complete.metadata;
-    if (isProxyValue(metadata)) return EMPTY_WORKBENCH_REVIEW_STATUS;
-    if (!isStrictObjectInput(metadata)) return EMPTY_WORKBENCH_REVIEW_STATUS;
-
-    if (Object.prototype.hasOwnProperty.call(metadata, SESSION_WORKBENCH_QA_METADATA_KEY)) {
-      const rawDoc = metadata[SESSION_WORKBENCH_QA_METADATA_KEY];
-      const doc = parseQaV1Doc(rawDoc);
-      if (doc === null) return EMPTY_WORKBENCH_REVIEW_STATUS;
-      if (doc.agentId !== currentAgentId) return EMPTY_WORKBENCH_REVIEW_STATUS;
-      if (doc.archivedAt !== null) return EMPTY_WORKBENCH_REVIEW_STATUS;
+    // Hot path: descriptor validation here; prototype cleanliness is enforced
+    // below whenever any review/legacy authority key is actually present (the
+    // strict doc parser checks again). A metadata object with no relevant key
+    // can never promote, so it avoids repeated prototype scans in timer loops.
+    const root = inspectSourceRoot(complete, false);
+    if (root === null || root.status === "closed" || root.archived) return EMPTY_WORKBENCH_REVIEW_STATUS;
+    if (root.metadataFields.has(SESSION_WORKBENCH_QA_METADATA_KEY)) {
+      const doc = parseQaV1Doc(root.metadataFields.get(SESSION_WORKBENCH_QA_METADATA_KEY));
+      if (doc === null || doc.agentId !== root.id || doc.archivedAt !== null) return EMPTY_WORKBENCH_REVIEW_STATUS;
       return evaluateWorkbenchReviewItems(doc.review.items, now);
     }
-
-    // Legacy fallback only when the new key is completely absent.
+    const hasLegacyChoices = root.metadataFields.has(LEGACY_CHOICES_METADATA_KEY);
+    const hasLegacyAnswers = root.metadataFields.has(SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY);
+    if (!hasLegacyChoices && !hasLegacyAnswers) return EMPTY_WORKBENCH_REVIEW_STATUS;
+    if (!prototypesUnpolluted()) return EMPTY_WORKBENCH_REVIEW_STATUS;
+    // Legacy fallback only when the new key is completely absent. Root + metadata
+    // were already verified plain/data/enumerable with clean prototypes and no getter ran.
     let pendingCount = 0;
     let unreadCount = 0;
     let earliestExpiresAt: number | null = null;
@@ -592,8 +716,8 @@ export function workbenchReviewStatus(complete: unknown, now: number): Workbench
     } catch {
       // damaged legacy choices cannot promote; legacy answers remains an independent key
     }
-    const answers = readLegacyQaAnswers(complete);
-    if (answers !== null && answers.agentId === currentAgentId) unreadCount = answers.unreadCount;
+    const answers = parseLegacyAnswersFromRoot(root);
+    if (answers !== null && answers.agentId === root.id) unreadCount = answers.unreadCount;
     return statusFromCounts(pendingCount, unreadCount, earliestExpiresAt);
   } catch {
     return EMPTY_WORKBENCH_REVIEW_STATUS;
@@ -610,18 +734,44 @@ export function earliestWorkbenchReviewExpiresAt(complete: unknown, now: number)
 
 /**
  * True only when the snapshot's own metadata object carries the exclusive new
- * key (value irrelevant: explicit null/undefined still counts as present).
- * Used by the light encoder to suppress legacy summaries when the new key is
- * present but corrupt, so the wire can never fall back to legacy promotion.
+ * key (value irrelevant: explicit null/undefined counts as present). Descriptor
+ * only: an accessor on the key is still "declared" and suppresses legacy without
+ * ever being executed.
  */
 export function hasOwnWorkbenchQaMetadataKey(source: unknown): boolean {
   try {
-    if (isProxyValue(source)) return false;
-    if (!isStrictObjectInput(source)) return false;
-    const metadata = source.metadata;
-    if (isProxyValue(metadata)) return false;
-    if (!isStrictObjectInput(metadata)) return false;
-    return Object.prototype.hasOwnProperty.call(metadata, SESSION_WORKBENCH_QA_METADATA_KEY);
+    const root = inspectSourceRoot(source);
+    return root !== null && root.metadataFields.has(SESSION_WORKBENCH_QA_METADATA_KEY);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Legacy R140 choices fallback is allowed only for a descriptor-clean plain
+ * source whose metadata container has no accessors/Symbols/non-enumerables and
+ * whose own new QA key is absent. Corrupt sources never leak a legacy wire.
+ */
+export function canUseLegacyWorkbenchFallback(source: unknown): boolean {
+  try {
+    const root = inspectSourceRoot(source);
+    if (root === null) return false;
+    if (root.status === "closed" || root.archived) return false;
+    return !root.metadataFields.has(SESSION_WORKBENCH_QA_METADATA_KEY);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True only when the snapshot root and its metadata container are plain,
+ * descriptor-clean enumerable data objects with unpolluted prototypes. Lets
+ * sibling metadata projections (e.g. goal activity at encode time) read the
+ * metadata value without ever touching an accessor/Proxy trap.
+ */
+export function isWorkbenchSourceMetadataSafe(source: unknown): boolean {
+  try {
+    return inspectSourceRoot(source) !== null;
   } catch {
     return false;
   }
@@ -639,34 +789,22 @@ function freezeSummary(source: WorkbenchReviewSource, items: readonly WorkbenchR
  * Light-wire projection (called once per immutable light snapshot at encode).
  * New key present valid → always `{source:"qa-v1", items}` (empty is explicit
  * authoritative empty; archived valid doc projects empty). New key present but
- * invalid/foreign → null (fail closed, no legacy). New key absent → compact
- * legacy projection only when there is something to evaluate.
+ * invalid/foreign/accessor → null (fail closed, no legacy, zero getter runs).
+ * New key absent → compact legacy projection (<=512 items) when evaluable.
  */
 export function summarizeWorkbenchReview(source: unknown): WorkbenchReviewSummary | null {
   try {
-    if (isProxyValue(source)) return null;
-    if (!isStrictObjectInput(source)) return null;
-    const status = source.status;
-    if (isProxyValue(status)) return null;
-    if (status === "closed") return null;
-    if (source.archivedAt != null) return null;
-    const currentAgentId = source.id;
-    if (typeof currentAgentId !== "string" || currentAgentId.length === 0) return null;
-    const metadata = source.metadata;
-    if (isProxyValue(metadata)) return null;
-    if (!isStrictObjectInput(metadata)) return null;
-
-    if (Object.prototype.hasOwnProperty.call(metadata, SESSION_WORKBENCH_QA_METADATA_KEY)) {
-      const rawDoc = metadata[SESSION_WORKBENCH_QA_METADATA_KEY];
-      const doc = parseQaV1Doc(rawDoc);
-      if (doc === null || doc.agentId !== currentAgentId) return null;
+    const root = inspectSourceRoot(source);
+    if (root === null || root.status === "closed" || root.archived) return null;
+    if (root.metadataFields.has(SESSION_WORKBENCH_QA_METADATA_KEY)) {
+      const doc = parseQaV1Doc(root.metadataFields.get(SESSION_WORKBENCH_QA_METADATA_KEY));
+      if (doc === null || doc.agentId !== root.id) return null;
       if (doc.archivedAt !== null) return freezeSummary("qa-v1", []);
       return freezeSummary("qa-v1", doc.review.items.map((item) => ({
         unreadAssistant: item.unreadAssistant,
         awaitingExpiresAt: item.awaitingExpiresAt,
       })));
     }
-
     const items: WorkbenchReviewItem[] = [];
     try {
       const expiries = readPendingChoiceExpiries(source);
@@ -680,13 +818,13 @@ export function summarizeWorkbenchReview(source: unknown): WorkbenchReviewSummar
     } catch {
       // damaged legacy choices contribute nothing; legacy answers is independent
     }
-    const answers = readLegacyQaAnswers(source);
-    if (answers !== null && answers.agentId === currentAgentId) {
+    const answers = parseLegacyAnswersFromRoot(root);
+    if (answers !== null && answers.agentId === root.id) {
       for (let index = 0; index < answers.unreadCount; index += 1) {
         items.push({ unreadAssistant: true, awaitingExpiresAt: null });
       }
     }
-    if (items.length === 0 || items.length > MAX_WORKBENCH_REVIEW_ITEMS) return null;
+    if (items.length === 0 || items.length > MAX_LEGACY_WORKBENCH_REVIEW_ITEMS) return null;
     return freezeSummary("legacy", items);
   } catch {
     return null;

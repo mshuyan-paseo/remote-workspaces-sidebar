@@ -28,8 +28,10 @@ import {
   type PendingUserChoicesSummary,
 } from "./official-agent-state.ts";
 import {
+  canUseLegacyWorkbenchFallback,
   hasOwnWorkbenchQaMetadataKey,
   hasWorkbenchReview,
+  isWorkbenchSourceMetadataSafe,
   parseWorkbenchReviewSummary,
   summarizeWorkbenchReview,
   workbenchReviewStatusFromSummary,
@@ -130,6 +132,13 @@ export interface SessionRowSnapshot {
    * Malformed wire summaries are ignored fail-closed while the row stays usable.
    */
   readonly workbenchReview?: WorkbenchReviewSummary;
+  /**
+   * R147-03 r2 sentinel: the light wire declared its own `workbenchReview` key
+   * but the value was malformed (including explicit null). Downstream must fail
+   * closed — never promote, never arm an expiry timer, never fall back to
+   * pendingChoices. Absent entirely for valid summaries and older wires.
+   */
+  readonly workbenchReviewStatus?: "invalid";
   /**
    * R140 R5: compact display-only facts from the light snapshot's
    * `metadata["session-workbench-goal"]` (never raw goal text). Absent when no
@@ -237,11 +246,18 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
     // R147: a present `session-workbench-qa` own key (even explicit null or a
     // corrupt document) suppresses the legacy choices summary completely.
     const qaOwnKeyPresent = hasOwnWorkbenchQaMetadataKey(agent);
-    const pendingChoices = qaOwnKeyPresent ? null : summarizePendingUserChoices(agent);
+    // R147-01/02 r2: only descriptor-clean plain snapshots may take the legacy
+    // R140 choices path; corrupt/accessor metadata never leaks a legacy wire.
+    const pendingChoices = !qaOwnKeyPresent && canUseLegacyWorkbenchFallback(agent) ? summarizePendingUserChoices(agent) : null;
     const workbenchReview = summarizeWorkbenchReview(agent);
     // R140 R5: only compact goal activity facts cross the wire; raw goal text
     // and unrelated metadata never do.
-    const goalActivity = extractGoalActivity(agent.metadata);
+    // R147-01 r2: read the root metadata descriptor without ever invoking a getter.
+    const metadataDescriptor = Object.getOwnPropertyDescriptor(agent, "metadata");
+    const safeMetadata = metadataDescriptor && "value" in metadataDescriptor && metadataDescriptor.get === undefined && metadataDescriptor.set === undefined && metadataDescriptor.enumerable === true && isWorkbenchSourceMetadataSafe(agent)
+      ? metadataDescriptor.value
+      : undefined;
+    const goalActivity = extractGoalActivity(safeMetadata as PluginAgentSnapshot["metadata"]);
     const wire: EncodedSessionWire = {
       v: 1,
       ref: {
@@ -332,11 +348,14 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     // Malformed summaries fail closed to "no pending summary"; the row itself stays usable.
   }
   let workbenchReview: WorkbenchReviewSummary | undefined;
-  if (parsed.workbenchReview !== undefined && parsed.workbenchReview !== null) {
+  let workbenchReviewStatus: "invalid" | undefined;
+  if (Object.prototype.hasOwnProperty.call(parsed, "workbenchReview")) {
     const parsedReview = parseWorkbenchReviewSummary(parsed.workbenchReview);
     if (parsedReview) workbenchReview = parsedReview;
-    // R147: a malformed/forged review summary is ignored fail-closed; the row
-    // itself keeps its official bucket and stays fully usable.
+    else workbenchReviewStatus = "invalid";
+    // R147-03 r2: a present-but-malformed summary keeps an explicit sentinel.
+    // The row stays usable with its official bucket but never promotes or falls
+    // back to legacy pendingChoices. Only a completely absent key stays legacy.
   }
   let goalActivity: GoalActivityFacts | undefined;
   if (parsed.goalActivity !== undefined && parsed.goalActivity !== null) {
@@ -368,6 +387,7 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     attentionReason: parsed.attentionReason as SessionAttentionReason | null,
     ...(pendingChoices ? { pendingChoices } : {}),
     ...(workbenchReview ? { workbenchReview } : {}),
+    ...(workbenchReviewStatus ? { workbenchReviewStatus } : {}),
     ...(goalActivity ? { goalActivity } : {}),
   };
 }
@@ -454,9 +474,13 @@ export function decorateSessionStates(
       bucket = deriveReducedSessionBucket(row);
       // R147: the new review summary (when present, even authoritative empty)
       // is the only light authority; older wires without it keep R140 pendingChoices.
-      pending = row.workbenchReview !== undefined
-        ? workbenchReviewStatusFromSummary(row.workbenchReview, nowMs).actionable
-        : pendingUserChoicesStatusFromSummary(row.pendingChoices, nowMs).pending;
+      // R147-03 r2: an explicit invalid sentinel fails closed — never promote and
+      // never fall back to pendingChoices even if a forged wire also carries one.
+      pending = row.workbenchReviewStatus === "invalid"
+        ? false
+        : row.workbenchReview !== undefined
+          ? workbenchReviewStatusFromSummary(row.workbenchReview, nowMs).actionable
+          : pendingUserChoicesStatusFromSummary(row.pendingChoices, nowMs).pending;
     }
     // R50/R147: any actionable workbench review (awaiting pending or unread
     // assistant answer, orange or blue) reuses the official highest orange

@@ -299,7 +299,8 @@ test("R149 ui-structure: clicking anywhere in the expanded area opens the detail
   assert.ok(drawerText.includes("容器限额：是"), "containerCapped true marked");
   assert.ok(drawerText.includes("容器限额：否"), "uncapped hosts explicitly marked false");
   assert.ok(drawerText.includes("68%"));
-  assert.ok(drawerText.includes("--%") && drawerText.includes("--/8核"), "unready CPU honest in drawer");
+  assert.ok(drawerText.includes("CPU：采样中… · --%"), "unready CPU honest sampling state in drawer (not --/N核)");
+  assert.equal(drawerText.includes("CPU：--/8核"), false, "drawer never shows expanded-row placeholder as used/total");
 
   const intervalButtons = [5, 10, 15, 30].map((sec) => byTestId(renderer, `host-resource-interval-${sec}`));
   for (const [index, button] of intervalButtons.entries()) {
@@ -340,6 +341,31 @@ test("R149 ui-structure: clicking anywhere in the expanded area opens the detail
   assert.ok(byTestId(renderer, "host-resource-drawer"));
   await press(byTestId(renderer, "host-resource-backdrop"));
   assert.equal(byTestId(renderer, "host-resource-drawer"), null);
+  await unmountStructure(renderer);
+  clearPool();
+});
+
+test("R149 ui-structure r2: an open detail drawer is not auto-closed by a transient samples fluctuation and is still open after samples recover", async () => {
+  clearPool();
+  installPool();
+  res.resetHostResourcePreferences();
+  res.writeHostResourcePreferences({ collapsed: false });
+  const renderer = await renderStructure(h(MobileHostResourceBar, barProps()));
+  await flushUi();
+  await press(byTestId(renderer, "host-resource-details"));
+  assert.ok(byTestId(renderer, "host-resource-drawer"), "drawer opened");
+  // Transient fluctuation: no online host samples for one refresh, then samples return.
+  await act(async () => {
+    renderer.update(h(MobileHostResourceBar, barProps({ hosts: [] })));
+  });
+  await flushUi();
+  assert.equal(byTestId(renderer, "host-resource-drawer"), null, "drawer hidden while there is nothing to show");
+  await act(async () => {
+    renderer.update(h(MobileHostResourceBar, barProps()));
+  });
+  await flushUi();
+  assert.ok(byTestId(renderer, "host-resource-summary"), "samples recovered");
+  assert.ok(byTestId(renderer, "host-resource-drawer"), "drawer remains open after transient samples recovery without another click");
   await unmountStructure(renderer);
   clearPool();
 });

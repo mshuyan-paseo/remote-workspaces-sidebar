@@ -148,6 +148,26 @@ test("R149 pool: reads CHO's shared Symbol.for executor registry read-only, newe
   assert.deepEqual(res.readHostResourceExecutors({ [res.HOST_RESOURCES_POOL_KEY]: { nope: true } }), []);
   // Reader never mutates or empties CHO's pool.
   assert.equal(pool.size, 5);
+  // R2 suggestion: corrupt entries (throwing Proxy, throwing getters, null) must never escape as synchronous exceptions.
+  const corruptRoot = {};
+  const corruptPool = new Map();
+  const goodInvoke = async () => snapshot("h9");
+  corruptPool.set(Symbol("good"), { serverId: "h9", invoke: goodInvoke });
+  corruptPool.set(Symbol("proxy"), new Proxy({}, { get() { throw new Error("corrupt proxy trap"); }, getOwnPropertyDescriptor() { throw new Error("proxy descriptor"); } }));
+  const throwingServerId = {};
+  Object.defineProperty(throwingServerId, "serverId", { enumerable: true, get() { throw new Error("broken serverId getter"); } });
+  corruptPool.set(Symbol("throwingServerId"), throwingServerId);
+  const throwingInvoke = {};
+  Object.defineProperty(throwingInvoke, "serverId", { value: "h8", enumerable: true });
+  Object.defineProperty(throwingInvoke, "invoke", { enumerable: true, get() { throw new Error("broken invoke getter"); } });
+  corruptPool.set(Symbol("throwingInvoke"), throwingInvoke);
+  corruptPool.set(Symbol("null"), null);
+  corruptPool.set(Symbol("number"), 42);
+  corruptRoot[res.HOST_RESOURCES_POOL_KEY] = corruptPool;
+  assert.doesNotThrow(() => res.readHostResourceExecutors(corruptRoot), "corrupt pool entries never throw synchronously");
+  const recovered = res.readHostResourceExecutors(corruptRoot);
+  assert.deepEqual(recovered.map((entry) => entry.serverId), ["h9"], "only the intact entry survives corrupt siblings");
+  assert.equal(recovered[0].invoke, goodInvoke);
 });
 
 test("R149 short names: 公/家/本/笼 fleet aliases incl cage, unknown first 1-2 chars and collision escalation, no duplicates", () => {
@@ -244,6 +264,19 @@ test("R149 formatting: honest -- for unready CPU, genuine 0% kept, three-tier se
   assert.ok(!res.formatCpuUsedTotal(nullUsedReady).includes("0.0/16核"));
   assert.equal(res.formatCpuUsedTotal({ ...nullUsedReady, cpuReady: false, cpuPercent: null }), "--/16核", "unready CPU keeps the explicit unknown placeholder");
   assert.equal(res.formatCpuUsedTotal(snapshot("h1", { cpuReady: true, cpuUsedCores: 0 })), "0.0/16核", "a genuine zero used-cores sample stays 0.0");
+  // R149-01 r2: cpuReady !== true always wins over any cpuUsedCores value (7 / 0 / null): expanded row --/N核, drawer 采样中…, never 7.0 or fake 0.0.
+  for (const usedCores of [7, 0, null]) {
+    const unready = snapshot("h1", { cpuCores: 16, cpuReady: false, cpuUsedCores: usedCores, cpuPercent: 42 });
+    assert.equal(res.formatCpuUsedTotal(unready), "--/16核", `cpuReady:false used=${String(usedCores)} expanded row shows --/16核`);
+    assert.equal(res.formatCpuDetailUsage(unready), "采样中…", `cpuReady:false used=${String(usedCores)} drawer shows 采样中…`);
+    for (const forbidden of ["7.0/16核", "0.0/16核", "7.0/", "0.0/"]) {
+      assert.equal(res.formatCpuUsedTotal(unready).includes(forbidden), false, `unready never shows ${forbidden}`);
+      assert.equal(res.formatCpuDetailUsage(unready).includes(forbidden), false, `drawer unready never shows ${forbidden}`);
+    }
+  }
+  assert.equal(res.formatCpuDetailUsage(nullUsedReady), "采样中…", "ready CPU with null used cores drawer fallback");
+  assert.equal(res.formatCpuDetailUsage(snapshot("h1", { cpuReady: true, cpuCores: 16, cpuUsedCores: 7 })), "7.0/16核");
+  assert.equal(res.formatCpuDetailUsage(snapshot("h1", { cpuReady: true, cpuCores: 16, cpuUsedCores: 0 })), "0.0/16核", "genuine zero on a ready CPU still shows exact 0.0");
 });
 
 test("R149 display boundary: only native mobile / compact / narrow viewport renders in RWS; PC wide desktop never renders", () => {

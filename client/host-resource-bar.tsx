@@ -36,6 +36,7 @@ import {
   type HostResourceSample,
   type HostResourceThemeColors,
   formatCpuMemPair,
+  formatCpuDetailUsage,
   formatCpuUsedTotal,
   formatMemUsedTotal,
   hostResourceColor,
@@ -182,7 +183,7 @@ function ResourceDrawerHost({ sample, theme }: { sample: HostResourceSample; the
         </Text>
       </View>
       <Text style={{ fontSize: 11, lineHeight: 16, color: colors.foreground }}>
-        {`CPU：${formatCpuUsedTotal(snapshot)} · ${percentText(cpuPercent)}`}
+        {`CPU：${formatCpuDetailUsage(snapshot)} · ${percentText(cpuPercent)}`}
       </Text>
       <Text style={{ fontSize: 11, lineHeight: 16, color: colors.foreground }}>
         {`内存：${formatMemUsedTotal(snapshot)} · ${percentText(memPercent)}`}
@@ -411,8 +412,11 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
 
   const samples = monitorState.samples;
   useEffect(() => {
-    if (!mobile || samples.length === 0) setDrawerOpen(false);
-  }, [mobile, samples.length]);
+    // Only leaving the mobile layout closes the drawer. Transient samples
+    // fluctuations (e.g. a refresh/pool blip) must never discard the user's
+    // explicit open intent; when samples return the same drawer stays open.
+    if (!mobile) setDrawerOpen(false);
+  }, [mobile]);
 
   const shortNames = useMemo(() => shortHostNames(samples.map((sample) => sample.label)), [samples]);
   // R148 reminder 1: budget the one-line summary against the measured row width and each

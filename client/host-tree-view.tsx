@@ -3159,6 +3159,7 @@ export function HostTreeSidebarView({
       updatedAt: row.updatedAt ?? row.lastActivityAt,
       pendingChoices: row.pendingChoices ?? null,
       workbenchReview: row.workbenchReview ?? null,
+      workbenchReviewStatus: row.workbenchReviewStatus,
     });
   }
   useEffect(() => {
@@ -3476,7 +3477,17 @@ export function HostTreeSidebarView({
           )}
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        {/* R154: permanent single-row toolbar. Chips + divider live in a flex:1
+            minWidth:0 horizontal ScrollView; the collapse-all button sits outside
+            it at the far right (flexShrink:0) and can never fall to a second row. */}
+        <View testID="host-tree-toolbar" style={{ flexDirection: "row", alignItems: "center", flexWrap: "nowrap", gap: 4 }}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            testID="host-tree-toolbar-scroll"
+            style={{ flex: 1, minWidth: 0 }}
+            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+          >
           <ToolbarChip
             label="按主机"
             active={prefs.viewMode === "host"}
@@ -3489,7 +3500,7 @@ export function HostTreeSidebarView({
             theme={theme}
             onPress={() => updatePrefs({ type: "viewMode", value: "status" })}
           />
-          <View style={{ width: 1, height: 14, backgroundColor: theme.colors.border }} />
+          <View style={{ width: 1, height: 14, backgroundColor: theme.colors.border, flexShrink: 0 }} />
           <ToolbarChip
             label={
               prefs.sort === "recent"
@@ -3514,7 +3525,9 @@ export function HostTreeSidebarView({
             theme={theme}
             onPress={() => updatePrefs({ type: "runningFirst", value: !prefs.runningFirst })}
           />
+          </ScrollView>
           <Pressable
+            testID="host-tree-collapse-all"
             accessibilityRole="button"
             accessibilityLabel={allCollapsed ? "全部展开" : "全部折叠"}
             onPress={() =>
@@ -3532,8 +3545,8 @@ export function HostTreeSidebarView({
                   })
             }
             style={coarse
-              ? { marginLeft: "auto", minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center", padding: 4 }
-              : { marginLeft: "auto", padding: 4 }}
+              ? { flexShrink: 0, minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center", padding: 4 }
+              : { flexShrink: 0, padding: 4 }}
           >
             <Icon
               name={allCollapsed ? "ChevronsDownUp" : "ChevronsUpDown"}
@@ -3740,7 +3753,10 @@ function ToolbarChip({
       accessibilityLabel={label}
       onPress={onPress}
       style={{
-        paddingHorizontal: 8,
+        // R154: compact horizontal padding keeps all five chips on one row and
+        // fits them inside the 300px fine-pointer sidebar without overlap; coarse
+        // iPhone pointers keep >=44px touch targets at 375/390 without scrolling.
+        paddingHorizontal: coarse ? 6 : 4,
         paddingVertical: 3,
         // R140 R3: coarse pointers get a real >=44x44 chip target; desktop
         // keeps the compact 22px-ish toolbar geometry unchanged.

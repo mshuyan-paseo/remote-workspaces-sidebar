@@ -27,6 +27,25 @@
 
 - 先红后绿：首轮新增 `tests/r147-workbench-qa.test.mjs`（13 条）、`tests/r149-host-resources.test.mjs`（9 条）、`tests/ui-structure/r149-mobile-resource-bar.test.ts`（5 条）、`tests/browser/r149-mobile-resource-bar.test.mjs`（真实 Edge 5 条），在未改生产代码的 `e53a6093` 上先跑红基线（仓外 `artifacts/work-242-rws-r147-r149/logs/red-baseline.log`）。R148 4 条 UI 防坑并入时先追加边界用例：`tests/r149-host-resources.test.mjs` 增至 10 条（短名 CJK 冲突、实测宽预算 4/5+/超宽 `+K`、null used cores 采样中回退）、UI 结构增至 6 条（5 机折叠 + 展开截断属性）、真实 Edge 增至 7 条（390px 5 机折叠含 `零三/零四`、超长中英文名尾部省略 + `cpuReady:true && cpuUsedCores:null` + `aria-expanded/aria-selected`），在实现前落盘红基线 `logs/red-baseline-r148-reminders.log`（单元 7/10、UI 结构 4/6、Edge 0/2），实现后全部转绿；证据日志与真实 Edge 390px 截图（含 `r149-390-5hosts-folded.png`、`r149-390-boundary-expanded.png`、`r149-390-boundary-drawer.png` 等）均在仓外同目录（不入 Git）。
 
+### R147/R149 r2 审查阻断根治（2026-12-26，基于 `dbf0cc142a94a77b8f2f030175c08276567f5e24`，版本号保持 `0.12.10`）
+
+- **R147-01 访问器/getter 零执行**：`client/session-workbench-qa.ts` 全面改为 `Object.getOwnPropertyDescriptor` 先核实自有可枚举数据属性（`"value" in desc && desc.get === undefined && desc.set === undefined && desc.enumerable === true`）后读取快照值；`metadata`、根快照 `status/id/archivedAt/metadata`、`doc`、`review`、`items` 及每个数组索引/嵌套 `topics`、甚至 legacy `session-workbench-qa-answers` 文档与条目均不再执行任何 getter；发现访问器即整档 fail-closed，零副作用、不提升、不编码进 wire、不回落 legacy（含旧错误正例改为负例：带副作用 item getter 被拒且调用次数 0）。
+- **R147-02 严格普通对象/纯数组**：仅接受 `!Proxy && !Array.isArray && prototype ∈ {Object.prototype,null}` 的普通对象与 `!Proxy && Array.isArray && prototype === Array.prototype` 的纯数组；`Reflect.ownKeys` 审核全部自有键（含不可枚举与 Symbol）：对象仅白名单内可枚举数据属性，数组仅标准 `0..length-1` 可枚举数据索引 + `length`；任何非普通原型、class/Array 子类、隐藏/额外属性、Symbol、访问器、稀疏洞或非枚举索引一律拒收。模块初始化捕获 `Object.prototype`/`Array.prototype` 原始自有键与可枚举基线，运行期任一原型新增键（字符串或 Symbol、含不可枚举）或可枚举性被污染时新契约与 legacy 摘要编码全部 fail-closed；legacy choices 仅在根/metadata 经描述符审核为干净 plain 对象且新键 absent 时才允许走 R140 路径。
+- **R147-03 畸形轻量 wire 哨兵**：`client/session-model.ts` 解码时以自有键存在性为准：`workbenchReview` 自有键存在但畸形（含显式 `null`、错误 source/items、非法/越界字段、超上限、未知键）⇒ 行保留 `workbenchReviewStatus:"invalid"` 且不产出可用摘要；`decorateSessionStates` 与 `OfficialAgentStateDirectory`（`LightSessionPendingState.workbenchReviewStatus`，由 `host-tree-view.tsx` 传递）见哨兵一律不提升 `needs_input`、不排 expiry、不回落同一 wire 的 `pendingChoices`；仅当新键完全 absent 时旧 `pendingChoices` 兼容路径才生效。合法摘要不带哨兵，正常提升/排定时器。
+- **R149-01 CPU 未就绪优先级**：`formatCpuUsedTotal` 先判 `cpuReady !== true` → 无论 `cpuUsedCores` 为 `7`、`0` 或 `null` 均返回 `--/N核`，仅 `cpuReady===true` 且有限数值才显示精确 `X.X/N核`（真实 0 仍 `0.0/N核`，ready 但 null 仍 `采样中…`）；新增 `formatCpuDetailUsage` 供详情抽屉使用：未就绪或采样中一律 `采样中…`，绝不显示 `7.0/N核`、伪造 `0.0/N核` 或展开行占位 `--/N核`，CPU 百分比/进度条对未就绪样本保持 `--%`/空。
+- **审查建议闭合**：legacy `qa-answers` 与答案条目 getter 零执行且严格拒收；legacy `workbenchReview` 摘要上限放宽到 512 项并保持 QA v1 ≤40，41+ 条 legacy unread 答案在完整路径、轻量 wire、解码、提升与定时器口径完全一致（41 unread 均 actionable，不截断为 40，纯蓝不排定时器）；CHO 执行器池逐条以自有数据描述符读取并独立 `try/catch`，损坏 Proxy/抛错 getter/null 不抛同步异常、不执行 getter、不影响健康条目；已打开的资源详情抽屉不再因 `samples` 数量瞬时波动自动关闭，恢复采样后保持打开直至用户关闭或离开移动布局。
+
+### R154 手机端侧边栏工具栏永久单行不换行（2026-12-26，用户 iPhone `v0.12.10` 真机回归）
+
+- **根因**：`client/host-tree-view.tsx` 工具栏外层原为 `flexWrap:"wrap"` 且右侧全部折叠/展开按钮与 5 个筛选排序芯片同一普通行流；390px 粗指针下芯片（各 ≥44px 触控）与右侧 44×44 按钮总宽超出栏宽，按钮掉到第二行。
+- **修复**：外层改为 `testID="host-tree-toolbar"`、`flexDirection:"row", alignItems:"center", flexWrap:"nowrap", gap:4` 的严格单行；5 个芯片 + 分隔线放入 `testID="host-tree-toolbar-scroll"` 横向 `ScrollView`（`horizontal`、`showsHorizontalScrollIndicator={false}`、`style:{flex:1,minWidth:0}`、`contentContainerStyle:{flexDirection:"row",alignItems:"center",gap:4}`）；`ToolbarChip` 水平内边距收紧为粗指针 6 / 细指针 4，粗指针继续 `minWidth:44,minHeight:44`；右侧全部折叠/展开按钮 `testID="host-tree-collapse-all"` 位于 ScrollView 之外最右、`flexShrink:0`，粗指针保持 `minWidth:44,minHeight:44`、细指针紧凑 padding4。375/390 粗指针 5 芯片 + 右侧按钮无需横向滚动即可同屏单行完整显示；320 及更窄可横向平滑滚动，240/280/320 细指针桌面窄栏保持单行（300px 默认桌面宽度亦全可见无重叠、需要时可横滚）；页面/frame 零横向溢出、零重叠。
+- **测试宿主同步**：`tests/browser/host.jsx` 的 `ScrollView` 按 RN 语义支持 `horizontal`（真实 `overflow-x:auto; overflow-y:hidden; flexDirection:row`、内容行布局、`data-horizontal`/指示器属性），垂直既有行为不变。
+
+### r2 验证（2026-12-26）
+
+- 先红后绿：在未改生产的 `dbf0cc142a94a77b8f2f030175c08276567f5e24` 上落盘 `logs/r2-red-baseline.log`：新增 `tests/r147-r2-blockers.test.mjs` 4 条全红（R147-01 getter 被执行/提升、R147-02 class-instance 等被接受、R147-03 无 invalid 哨兵并回落、legacy 41 项被丢弃）；`tests/r149-host-resources.test.mjs` 8/10（R149-01 未就绪 used=7 仍显示核数、损坏池条目同步抛错）；R149 UI 结构 6/7（抽屉被瞬时波动关闭）；真实 Edge R149-01 边界 0/1、R154 新文件 0/2（缺单行工具栏结构）。
+- 修复后全套门禁与真实 Edge 证据在仓外 `artifacts/work-242-rws-r147-r149/logs/`（最终日志 `r2-final-*.log`、证据目录 `evidence-edge-r2-final/`，不入 Git）。
+
 ## v0.12.10（2026-12-26）
 
 > 242-RWS-r140 系列未发版变更，基于 `v0.12.9`；仅功能分支 `feat/r140-242-audit-fixes`，版本号保持 `0.12.9`。

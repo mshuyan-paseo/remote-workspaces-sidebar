@@ -709,17 +709,19 @@ export const Pressable = forwardRef(function Pressable({ children, style, onPres
   );
 });
 
-export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout }, ref) {
+export const ScrollView = forwardRef(function ScrollView({ children, style, contentContainerStyle, testID, onLayout, horizontal, showsHorizontalScrollIndicator }, ref) {
   const nodeRef = useRef(null);
+  // R154: RN ScrollView `horizontal` maps to a real horizontally scrollable row
+  // in the test host (the sidebar toolbar uses it for its filter chips).
   useImperativeHandle(ref, () => ({
     scrollTo({ y }) { if (nodeRef.current) nodeRef.current.scrollTop = y ?? 0; },
     scrollToEnd() { if (nodeRef.current) nodeRef.current.scrollTop = nodeRef.current.scrollHeight; },
   }), []);
   useOnLayout(nodeRef, onLayout);
   return (
-    <div ref={nodeRef} data-scrollview="true" data-testid={testID}
-      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexGrow: 1, flexShrink: 1, overflowY: 'auto', pointerEvents: 'auto', ...rnStyle(style) }}>
-      <div data-scrollview-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>
+    <div ref={nodeRef} data-scrollview="true" data-testid={testID} data-horizontal={horizontal ? 'true' : undefined} data-shows-horizontal-scroll-indicator={horizontal ? String(showsHorizontalScrollIndicator !== false) : undefined}
+      style={{ boxSizing: 'border-box', display: 'flex', flexDirection: horizontal ? 'row' : 'column', flexGrow: 1, flexShrink: 1, overflowX: horizontal ? 'auto' : undefined, overflowY: horizontal ? 'hidden' : 'auto', pointerEvents: 'auto', ...rnStyle(style) }}>
+      <div data-scrollview-content="true" style={{ boxSizing: 'border-box', display: 'flex', flexDirection: horizontal ? 'row' : 'column', flexShrink: 0, ...rnStyle(contentContainerStyle) }}>
         {children}
       </div>
     </div>

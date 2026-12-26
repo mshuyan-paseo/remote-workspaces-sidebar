@@ -251,16 +251,29 @@ export function readHostResourceExecutors(
   const seen = new Set<string>();
   const result: HostResourceExecutor[] = [];
   for (let index = pairs.length - 1; index >= 0; index -= 1) {
-    const pair = pairs[index];
-    if (!Array.isArray(pair) || pair.length < 2) continue;
-    const entry = pair[1] as { serverId?: unknown; invoke?: unknown } | null | undefined;
-    if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.serverId !== "string") continue;
-    const serverId = entry.serverId.trim();
-    if (!serverId || seen.has(serverId)) continue;
-    if (typeof entry.invoke !== "function") continue;
-    seen.add(serverId);
-    result.push(Object.freeze({ serverId, invoke: entry.invoke as () => unknown }));
+    // R2 suggestion: a corrupt pool registration (Proxy, throwing accessor,
+    // null, primitive) must never escape as a synchronous exception or run a
+    // getter. Read both fields via own data descriptors inside a per-entry guard.
+    try {
+      const pair = pairs[index];
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const entry = pair[1] as unknown;
+      if (!entry || typeof entry !== "object" || isProxyValue(entry)) continue;
+      const serverDescriptor = Object.getOwnPropertyDescriptor(entry, "serverId");
+      const invokeDescriptor = Object.getOwnPropertyDescriptor(entry, "invoke");
+      if (!serverDescriptor || !invokeDescriptor) continue;
+      if (!("value" in serverDescriptor) || !("value" in invokeDescriptor)) continue;
+      if (serverDescriptor.get !== undefined || serverDescriptor.set !== undefined) continue;
+      if (invokeDescriptor.get !== undefined || invokeDescriptor.set !== undefined) continue;
+      if (typeof serverDescriptor.value !== "string") continue;
+      const serverId = serverDescriptor.value.trim();
+      if (!serverId || seen.has(serverId)) continue;
+      if (typeof invokeDescriptor.value !== "function") continue;
+      seen.add(serverId);
+      result.push(Object.freeze({ serverId, invoke: invokeDescriptor.value as () => unknown }));
+    } catch {
+      // Damaged registration entries are ignored independently of healthy siblings.
+    }
   }
   return Object.freeze(result);
 }
@@ -349,15 +362,25 @@ export function formatMemoryTotalG(totalMemMB: number): string {
 export function formatCpuUsedTotal(
   snapshot: Pick<HostResourceSnapshot, "cpuCores" | "cpuUsedCores" | "cpuReady">,
 ): string {
-  // R148 reminder 3: even when cpuReady===true, null cpuUsedCores must never
-  // be coerced into `0.0/16核`. Fall back to an explicit sampling label (the
-  // CPU percent row still shows the real ready percentage when available).
+  // R149-01 r2: cpuReady!==true always wins — whatever raw cpuUsedCores says
+  // (7, 0 or null) an unready sample is unknown, never `7.0/16核` or a fake
+  // `0.0/16核`. Only a ready sample with a finite used-cores number is exact.
+  // (The drawer uses formatCpuDetailUsage: 采样中… for every unready/sampling case.)
+  if (snapshot.cpuReady !== true) return `--/${formatCoresTotal(snapshot.cpuCores)}核`;
   if (typeof snapshot.cpuUsedCores === "number" && Number.isFinite(snapshot.cpuUsedCores)) {
     const used = Math.max(0, snapshot.cpuUsedCores).toFixed(1);
     return `${used}/${formatCoresTotal(snapshot.cpuCores)}核`;
   }
-  if (snapshot.cpuReady === true) return "采样中…";
-  return `--/${formatCoresTotal(snapshot.cpuCores)}核`;
+  return "采样中…";
+}
+
+/** Drawer/detail CPU value: exact used/total only for ready finite samples, otherwise 采样中…. */
+export function formatCpuDetailUsage(
+  snapshot: Pick<HostResourceSnapshot, "cpuCores" | "cpuUsedCores" | "cpuReady">,
+): string {
+  if (snapshot.cpuReady !== true) return "采样中…";
+  if (typeof snapshot.cpuUsedCores !== "number" || !Number.isFinite(snapshot.cpuUsedCores)) return "采样中…";
+  return `${Math.max(0, snapshot.cpuUsedCores).toFixed(1)}/${formatCoresTotal(snapshot.cpuCores)}核`;
 }
 
 export function formatMemUsedTotal(snapshot: Pick<HostResourceSnapshot, "usedMemMB" | "totalMemMB">): string {

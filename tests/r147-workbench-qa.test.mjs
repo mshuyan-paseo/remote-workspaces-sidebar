@@ -410,11 +410,14 @@ test("R147 QA v1: review strict schema — all six fields, items <= 40, unique q
     },
   });
   assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata: withQa(selfDeletingDoc) }), NOW), false, "required field deleted by its own getter before presence check rejects");
+  let statefulGetterCalls = 0;
   const statefulItem = { topicId: "qa-1", awaitingExpiresAt: null };
-  Object.defineProperty(statefulItem, "unreadAssistant", { enumerable: true, get() { statefulItem.topicId = "bad"; return true; } });
+  Object.defineProperty(statefulItem, "unreadAssistant", { enumerable: true, get() { statefulGetterCalls += 1; statefulItem.topicId = "bad"; return true; } });
   const statefulReview = qaReview({ items: [statefulItem] });
-  // The getter mutated the same item mid-parse; the already-read topicId was qa-1 so this remains structurally valid.
-  assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata: withQa(qaDoc({ review: statefulReview })) }), NOW), true);
+  // R147-01 r2: an item accessor is a negative case — rejected fail-closed and NEVER executed (zero side effects).
+  assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata: withQa(qaDoc({ review: statefulReview })) }), NOW), false, "side-effecting item getter rejected");
+  assert.equal(statefulGetterCalls, 0, "item getter never executed");
+  assert.equal(statefulItem.topicId, "qa-1", "no getter side effect mutated the item");
 });
 
 test("R147 QA v1: every JS Proxy position fails closed with zero traps and never falls back to legacy", () => {
@@ -621,7 +624,7 @@ test("R147 decode: workbenchReview summaries are strictly validated at the bound
     ["items not array", { source: "qa-v1", items: {} }],
     ["unknown summary key", { source: "qa-v1", items: [], extra: 1 }],
     ["qa-v1 41 items", { source: "qa-v1", items: Array.from({ length: 41 }, () => ({ unreadAssistant: true, awaitingExpiresAt: null })) }],
-    ["legacy 41 items", { source: "legacy", items: Array.from({ length: 41 }, (_, i) => ({ unreadAssistant: false, awaitingExpiresAt: NOW + i })) }],
+    ["legacy above bound (513 items)", { source: "legacy", items: Array.from({ length: 513 }, (_, i) => ({ unreadAssistant: false, awaitingExpiresAt: NOW + i })) }],
     ["item null", { source: "qa-v1", items: [null] }],
     ["item missing unread", { source: "qa-v1", items: [{ awaitingExpiresAt: null }] }],
     ["item unread non-boolean", { source: "qa-v1", items: [{ unreadAssistant: 1, awaitingExpiresAt: null }] }],
@@ -636,10 +639,13 @@ test("R147 decode: workbenchReview summaries are strictly validated at the bound
     assert.ok(row, `${name}: row itself stays usable`);
     assert.equal(row.id, "a1");
     assert.equal(row.workbenchReview, undefined, `${name}: malformed summary ignored fail-closed`);
+    assert.equal(row.workbenchReviewStatus, "invalid", `${name}: explicit invalid sentinel retained`);
   }
-  // Legacy source accepts >40? No: same strict bound as qa-v1 (contract summary is bounded).
+  // R147 r2: legacy 41+ unread summaries stay valid and identical to the complete path; QA v1 stays capped at 40.
   const legacy41 = { source: "legacy", items: Array.from({ length: 41 }, (_, i) => ({ unreadAssistant: i === 0, awaitingExpiresAt: null })) };
-  assert.equal(qa.parseWorkbenchReviewSummary(legacy41), null);
+  assert.ok(qa.parseWorkbenchReviewSummary(legacy41), "legacy 41-item summary accepted");
+  assert.deepEqual({ ...qa.workbenchReviewStatusFromSummary(legacy41, NOW) }, { actionable: true, pendingCount: 0, unreadCount: 1, actionableCount: 1, earliestExpiresAt: null });
+  assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([sessionModel.decodeSessionSnapshot(JSON.stringify({ ...base, workbenchReview: legacy41 }))], null, null, NOW)[0]), "needs_input");
   const parses = qa.parseWorkbenchReviewSummary({ source: "qa-v1", items: [{ unreadAssistant: false, awaitingExpiresAt: 7 }] });
   assert.deepEqual(parses, { source: "qa-v1", items: [{ unreadAssistant: false, awaitingExpiresAt: 7 }] });
 });

@@ -350,6 +350,11 @@ export interface LightSessionPendingState {
    * expiry timer and legacy `pendingChoices` is ignored for this row.
    */
   readonly workbenchReview?: WorkbenchReviewSummary | null;
+  /**
+   * R147-03 r2: the light wire declared its own workbenchReview key but it was
+   * malformed. Fail closed: no expiry timer and never fall back to pendingChoices.
+   */
+  readonly workbenchReviewStatus?: "invalid";
 }
 
 /**
@@ -358,6 +363,7 @@ export interface LightSessionPendingState {
  * without it keep the R140 pendingChoices summary path for backward tolerance.
  */
 function earliestLightReviewExpiresAt(light: LightSessionPendingState | undefined, at: number): number | null {
+  if (light?.workbenchReviewStatus === "invalid") return null;
   if (light && light.workbenchReview !== undefined && light.workbenchReview !== null) {
     return earliestWorkbenchReviewExpiresFromSummary(light.workbenchReview, at);
   }
