@@ -241,10 +241,21 @@ const SNAPSHOT_KEYS: ReadonlySet<string> = new Set([
 ]);
 const CAPACITY_STATES: ReadonlySet<string> = new Set(["open", "cruise", "full", "paused", "controller", "unknown"]);
 
+/**
+ * R153 r2 X-01: Zod 4.6.7 string length constraints count Unicode code points
+ * (and CHO slices with `Array.from(...)`), while JS `.length` counts UTF-16
+ * code units. One astral character contributes 1 code point but 2 code units,
+ * so every bounded schema string in this module must use this single helper.
+ */
+function unicodeCodePointLength(value: string): number {
+  return Array.from(value).length;
+}
+
 function boundedTrimmedString(value: unknown, min: number, max: number): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  return trimmed.length >= min && trimmed.length <= max ? trimmed : null;
+  const codePoints = unicodeCodePointLength(trimmed);
+  return codePoints >= min && codePoints <= max ? trimmed : null;
 }
 
 /**
@@ -344,7 +355,9 @@ function hasOnlyKeys(input: Record<string, unknown>, allowed: ReadonlySet<string
 }
 
 function rawBoundedString(value: unknown, min: number, max: number): string | null {
-  return typeof value === "string" && value.length >= min && value.length <= max ? value : null;
+  if (typeof value !== "string") return null;
+  const codePoints = unicodeCodePointLength(value);
+  return codePoints >= min && codePoints <= max ? value : null;
 }
 
 function nullableFiniteMin(value: unknown, min: number): value is number | null {
@@ -435,9 +448,9 @@ export function parseOrchestratorView(raw: unknown): OrchestratorView | null {
     if (!isPlainRecord(raw) || !hasOnlyKeys(raw, ORCHESTRATOR_VIEW_KEYS)) return null;
     if (raw.version !== ORCHESTRATOR_VIEW_VERSION) return null;
     if (raw.role !== "controller" && raw.role !== "worker") return null;
-    if (typeof raw.generatedAt !== "string" || raw.generatedAt.length < 1) return null;
+    if (typeof raw.generatedAt !== "string" || unicodeCodePointLength(raw.generatedAt) < 1) return null;
     if (typeof raw.doorbellPaused !== "boolean") return null;
-    if (typeof raw.summaryLine !== "string" || raw.summaryLine.length < 1) return null;
+    if (typeof raw.summaryLine !== "string" || unicodeCodePointLength(raw.summaryLine) < 1) return null;
     if (!Array.isArray(raw.hosts) || isProxyValue(raw.hosts)) return null;
     if (!Array.isArray(raw.doorbells) || isProxyValue(raw.doorbells)) return null;
     const hosts: OrchestratorHostView[] = [];
