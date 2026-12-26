@@ -281,7 +281,7 @@ test("R50 model: every official bucket is promoted to needs_input while pending 
     ["attention finished unread", { status: "idle", requiresAttention: true, attentionReason: "finished" }, "attention", "有新结果"],
     ["done idle", { status: "idle" }, "done", "空闲"],
     ["failed error", { status: "error", requiresAttention: true, attentionReason: "error" }, "failed", "出错"],
-    ["already needs_input approval", { status: "running", pendingPermissions: [{ id: "p1" }] }, "needs_input", "需处理"],
+    ["already needs_input approval", { status: "running", pendingPermissions: [{ id: "p1" }] }, "needs_input", "待查看"],
   ];
   for (const [name, officialPatch, baseBucket, baseLabel] of cases) {
     const complete = completeAgent("agent-x", { ...officialPatch, metadata: metadataWith(doc()) });
@@ -302,7 +302,7 @@ test("R50 model: every official bucket is promoted to needs_input while pending 
 
     const [promoted] = sessionModel.decorateSessionStates([row], states, undefined, NOW);
     assert.equal(sessionModel.sessionStateBucket(promoted), "needs_input", `${name}: pending choices promotes to official needs_input`);
-    assert.equal(sessionModel.sessionStatusLabel(promoted), "需处理", `${name}: accessible label uses official needs_input wording`);
+  assert.equal(sessionModel.sessionStatusLabel(promoted), "待查看", `${name}: accessible label uses official needs_input wording`);
     assert.equal(sessionModel.sessionIsListed(promoted), true, `${name}: promoted rows are listed (native done included)`);
     const summary = sessionModel.summarizeSessions([promoted]);
     assert.equal(summary.total, 1);
@@ -457,7 +457,7 @@ test("R50 workspace indicator: needs_input lead upgrades the effective indicator
   assert.deepEqual(partitioned.pinnedRefs, []);
   assert.deepEqual(partitioned.statusGroups.map((group) => [group.key, group.items.map((item) => item.id)]), [["needs_input", ["pending-done"]], ["running", ["control-running"]]]);
   const statusSections = treeModel.assembleStatusSections({ statusGroups: partitioned.statusGroups, workspaceSessionSummaries: summaries });
-  assert.deepEqual(statusSections.map((section) => [section.indicator, section.label, section.workspaceRefs.map((ref) => ref.id)]), [["needs_input", "等待输入", ["pending-done"]], ["running", "运行中", ["control-running"]]]);
+  assert.deepEqual(statusSections.map((section) => [section.indicator, section.label, section.workspaceRefs.map((ref) => ref.id)]), [["needs_input", "待查看", ["pending-done"]], ["running", "运行中", ["control-running"]]]);
   assert.equal(statusSections[0].sessionSummary.leadKind, "needs_input");
   const hostTree = treeModel.assembleHostTree({
     hosts: [{ serverId: "h1", label: "主机一", status: "online" }],
@@ -692,7 +692,8 @@ test("RWS-01 model: encodeSessionGroup carries only a read-only pending summary 
   }
   // Malformed summary in a decoded wire is ignored (fail-closed), never crashes or promotes.
   for (const bogus of [{}, { expiresAt: "soon" }, { expiresAt: [1, "x"] }, { expiresAt: [Number.NaN] }, "garbage", [NOW + 1]]) {
-    const forged = sessionModel.decodeSessionSnapshot(JSON.stringify({ ...wire, pendingChoices: bogus }));
+    // R147: strip the valid legacy workbenchReview projection so this case exercises only the malformed R140 pendingChoices summary.
+    const forged = sessionModel.decodeSessionSnapshot(JSON.stringify({ ...wire, pendingChoices: bogus, workbenchReview: null }));
     assert.equal(forged.pendingChoices, undefined, `malformed pendingChoices ${JSON.stringify(bogus)} is ignored`);
     assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([forged], null, new Set(), NOW)[0]), "running", "forged summary never invents orange");
   }

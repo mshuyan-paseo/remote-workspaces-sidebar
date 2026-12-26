@@ -970,7 +970,7 @@ test('R47: 390 宽度标题不被挤没、点击区不小于现有行、展开�
   await page.close();
 });
 
-test('R47: 显示更多只用于完成未读超过5个；需处理/出错/运行中始终可见，空闲永不列也不占名额', { timeout: 90000 }, async () => {
+test('R47: 显示更多只用于完成未读超过5个；待查看/出错/运行中始终可见，空闲永不列也不占名额', { timeout: 90000 }, async () => {
   const { page, errors } = await openPage();
   const now = Date.now();
   const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
@@ -980,7 +980,7 @@ test('R47: 显示更多只用于完成未读超过5个；需处理/出错/运行
   for (let i = 1; i <= 8; i += 1) {
     agents.push(makeAgent(ws, `idle-${i}`, { title: `空闲会话 ${i}`, status: 'idle', lastActivityAt: iso(i) }));
   }
-  agents.push(makeAgent(ws, 'old-attention', { title: '旧需处理', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: iso(500) }));
+  agents.push(makeAgent(ws, 'old-attention', { title: '旧待查看', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: iso(500) }));
   agents.push(makeAgent(ws, 'old-running', { title: '旧运行中', status: 'running', lastActivityAt: iso(400) }));
   agents.push(makeAgent(ws, 'old-error', { title: '旧出错', status: 'error', requiresAttention: true, attentionReason: 'error', lastActivityAt: iso(180) }));
   for (let i = 1; i <= 8; i += 1) {
@@ -991,7 +991,7 @@ test('R47: 显示更多只用于完成未读超过5个；需处理/出错/运行
   await page.getByRole('button', { name: '展开会话 多会话工作区', exact: true }).click();
   await sessionRow(page, '旧运行中').waitFor({ state: 'visible' });
   const visibleFirst = await sessionTitlesInOrder(page);
-  assert.deepEqual(visibleFirst, ['旧需处理', '旧出错', '旧运行中', '待查看结果 1', '待查看结果 2', '待查看结果 3', '待查看结果 4', '待查看结果 5'], 'three active rows are exempt; only first five official attention roots fit default slots');
+  assert.deepEqual(visibleFirst, ['旧待查看', '旧出错', '旧运行中', '待查看结果 1', '待查看结果 2', '待查看结果 3', '待查看结果 4', '待查看结果 5'], 'three active rows are exempt; only first five official attention roots fit default slots');
   for (let i = 1; i <= 8; i += 1) {
     assert.equal(await page.getByText(`空闲会话 ${i}`, { exact: true }).count(), 0, `official done 空闲会话 ${i} is never rendered or counted behind 显示更多`);
   }
@@ -1803,7 +1803,7 @@ test('R47: closed finished 未读以低调有新结果标记计入上限，close
       label: row.getAttribute('aria-label') ?? '',
     }));
     const waiting = await inspect('等待授权');
-    assert.ok(waiting.icons.includes('AlertCircle') && waiting.label.includes('，需处理，') && waiting.dots.length === 0, `${viewportLabel}: closed permission uses warning needs-attention`);
+    assert.ok(waiting.icons.includes('AlertCircle') && waiting.label.includes('，待查看，') && waiting.dots.length === 0, `${viewportLabel}: closed permission uses warning needs-attention`);
     const errored = await inspect('上次失败');
     assert.ok(errored.icons.includes('X') && errored.label.includes('，出错，') && errored.dots.length === 0, `${viewportLabel}: closed error uses the error glyph`);
     const active = await inspect('正在执行的会话');
@@ -2357,9 +2357,9 @@ test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', 
   const pinned = makeWorkspace(p1, 'w-pinned', 'running', { title: '置顶工作区', pinnedAt: nowIso, lastPromptAt: nowIso });
   const waiting = makeWorkspace(p1, 'w-waiting', 'waiting', { title: '状态工作区', lastActivityAt: nowIso });
   const pRun = makeAgent(pinned, 'p-run', { title: '置顶运行', status: 'running', lastActivityAt: nowIso });
-  const pAttention = makeAgent(pinned, 'p-attention', { title: '置顶需处理', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: nowIso });
+  const pAttention = makeAgent(pinned, 'p-attention', { title: '置顶待查看', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: nowIso });
   const pClosed = makeAgent(pinned, 'p-closed', { title: '置顶休眠', status: 'closed', lastActivityAt: nowIso });
-  const sAttention = makeAgent(waiting, 's-attention', { title: '状态需处理', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: nowIso });
+  const sAttention = makeAgent(waiting, 's-attention', { title: '状态待查看', status: 'idle', requiresAttention: true, attentionReason: 'permission', lastActivityAt: nowIso });
   const sClosed = makeAgent(waiting, 's-closed', { title: '状态空闲', status: 'closed', lastActivityAt: nowIso });
   await seedAndMount(page, {
     data: { hosts: [{ serverId: 'h1', label: '主机一', status: 'online' }], projects: [p1], workspaces: [pinned, waiting], agents: [pRun, pAttention, pClosed, sAttention, sClosed] },
@@ -2380,7 +2380,7 @@ test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', 
   await page.getByRole('button', { name: '展开会话 置顶工作区', exact: true }).first().click();
   await sessionRow(page, '置顶运行').first().waitFor({ state: 'visible' });
   assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 2, 'both copies reveal the same sessions');
-  assert.equal(await page.getByRole('button', { name: /^打开会话 置顶需处理，/ }).count(), 2);
+  assert.equal(await page.getByRole('button', { name: /^打开会话 置顶待查看，/ }).count(), 2);
   assert.equal(await page.getByRole('button', { name: /^打开会话 置顶休眠，/ }).count(), 0, 'official done 置顶休眠 is omitted from both expanded copies (still in denominator 3)');
   assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [pinned.ref.key]);
 
@@ -2414,7 +2414,7 @@ test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', 
         spinner: row.querySelectorAll('[data-activity-indicator="true"]').length,
       };
     };
-    return { run: pick('置顶运行'), attention: pick('置顶需处理') };
+    return { run: pick('置顶运行'), attention: pick('置顶待查看') };
   });
   assert.equal(hostIcons.run.spinner, 1);
   assert.ok(hostIcons.attention.icons.includes('AlertCircle'));
@@ -2423,28 +2423,28 @@ test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', 
   // --- status view ---
   await page.getByRole('button', { name: '按状态', exact: true }).click();
   // R50: the waiting workspace's top-level official needs_input (permission)
-  // session now upgrades the workspace to the orange 等待输入 group; the old
+  // session now upgrades the workspace to the orange 待查看 group; the old
   // native 等待中 group no longer holds it.
-  await page.getByRole('button', { name: /^切换状态 等待输入，/ }).first().waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^切换状态 待查看，/ }).first().waitFor({ state: 'visible' });
   // Pinned workspace remains in the pinned section and stays expanded through the shared preference key.
   assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 1, 'pinned stays expanded in the pinned section of status view');
   assert.ok(await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).isVisible(), 'status group exposes the same arrow');
   assert.equal((await workspaceRowCount(page, '状态工作区'))?.text, '1/2', 'R160: the status-group workspace carries the same active/total count');
   await page.getByRole('button', { name: '展开会话 状态工作区', exact: true }).click();
-  await sessionRow(page, '状态需处理').waitFor({ state: 'visible' });
+  await sessionRow(page, '状态待查看').waitFor({ state: 'visible' });
   assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [pinned.ref.key, waiting.ref.key]);
   const statusIcons = await page.evaluate(() => {
     const pick = (title) => {
       const row = [...document.querySelectorAll('[role="button"]')].find((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开会话 ${title}，`));
       return [...row.querySelectorAll('[data-icon]')].map((node) => node.getAttribute('data-icon'));
     };
-    return { attention: pick('状态需处理') };
+    return { attention: pick('状态待查看') };
   });
   assert.ok(statusIcons.attention.includes('AlertCircle'));
-  assert.equal(await page.getByRole('button', { name: '会话操作 状态需处理', exact: true }).count(), 1, 'status view exposes the same session menu trigger');
+  assert.equal(await page.getByRole('button', { name: '会话操作 状态待查看', exact: true }).count(), 1, 'status view exposes the same session menu trigger');
   assert.equal(await page.getByRole('button', { name: '会话操作 置顶运行', exact: true }).count(), 1, 'pinned section exposes the same session menu trigger');
   assert.equal(await sessionRow(page, '状态空闲').count(), 0, 'official done 状态空闲 is omitted in status view (still counted in 1/2)');
-  await page.getByRole('button', { name: '会话操作 状态需处理', exact: true }).click();
+  await page.getByRole('button', { name: '会话操作 状态待查看', exact: true }).click();
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).waitFor({ state: 'visible' });
   assert.ok(await page.getByRole('menuitem', { name: '打开', exact: true }).isVisible());
   assert.ok(await page.getByRole('menuitem', { name: '复制会话 ID', exact: true }).isVisible());
@@ -2456,7 +2456,7 @@ test('R47: 按主机、按状态、置顶区三处会话行为与令牌一致', 
   await page.getByRole('button', { name: /^切换项目 演示项目/ }).waitFor({ state: 'visible' });
   await sessionRow(page, '置顶运行').first().waitFor({ state: 'visible' });
   assert.equal(await page.getByRole('button', { name: /^打开会话 置顶运行，/ }).count(), 2, 'pinned workspace is still expanded in both host-view copies');
-  await sessionRow(page, '状态需处理').waitFor({ state: 'visible' });
+  await sessionRow(page, '状态待查看').waitFor({ state: 'visible' });
   assert.equal(await page.getByRole('button', { name: /^打开会话 状态空闲，/ }).count(), 0);
   assert.deepEqual(await page.evaluate(() => window.fixture.settings.values.expandedWorkspaceSessions), [pinned.ref.key, waiting.ref.key]);
   assert.deepEqual(errors, []);
@@ -3039,7 +3039,7 @@ test('R47: R160追加三/四 官方完整会话驱动状态与计数——置顶
 
   // --- status view: non-pinned workspaces grouped under native status; every header sums its member session rows ---
   await light.page.getByRole('button', { name: '按状态', exact: true }).click();
-  await expectHeader(light.page, '切换状态 等待输入', 'status-count', { text: '1/3', color: LIGHT.warning, aria: '切换状态 等待输入，1 个活跃，共 3 个会话' });
+  await expectHeader(light.page, '切换状态 待查看', 'status-count', { text: '1/3', color: LIGHT.warning, aria: '切换状态 待查看，1 个活跃，共 3 个会话' });
   await expectHeader(light.page, '切换状态 等待中', 'status-count', { text: '1/3', color: LIGHT.waiting, aria: '切换状态 等待中，1 个活跃，共 3 个会话' });
   await expectHeader(light.page, '切换状态 运行中', 'status-count', { text: '1/1', color: LIGHT.running, aria: '切换状态 运行中，1 个活跃，共 1 个会话' });
   await expectHeader(light.page, '切换状态 失败', 'status-count', { text: '1/10', color: LIGHT.danger, aria: '切换状态 失败，1 个活跃，共 10 个会话' });
@@ -3048,7 +3048,7 @@ test('R47: R160追加三/四 官方完整会话驱动状态与计数——置顶
   assert.deepEqual(statusRows.map((row) => [row.title, row.text]), [
     ['周报整理', '1/2'], ['文档站', '1/3'], ['笔记本维护', '1/1'], ['自动巡检', '1/10'], ['家庭实验室', '1/3'],
   ]);
-  for (const [prefix, title] of [['切换状态 等待输入', '文档站'], ['切换状态 等待中', '家庭实验室'], ['切换状态 运行中', '笔记本维护'], ['切换状态 失败', '自动巡检']]) {
+  for (const [prefix, title] of [['切换状态 待查看', '文档站'], ['切换状态 等待中', '家庭实验室'], ['切换状态 运行中', '笔记本维护'], ['切换状态 失败', '自动巡检']]) {
     const header = await headerCount(light.page, prefix, 'status-count');
     const row = statusRows.find((candidate) => candidate.title === title);
     assert.equal(header?.text, row?.text, `${prefix} equals child workspace row ${title}`);
@@ -3136,7 +3136,7 @@ test('R47: R160 工作区活跃数计数口径——全空闲灰总数、未读�
   const project = makeProject('p-count', '计数项目');
   const quiet = makeWorkspace(project, 'w-quiet', 'done', { title: '全空闲工作区' });
   const unread = makeWorkspace(project, 'w-unread', 'done', { title: '未读不计工作区' });
-  const needs = makeWorkspace(project, 'w-needs', 'needs_input', { title: '需处理最紧急工作区' });
+  const needs = makeWorkspace(project, 'w-needs', 'needs_input', { title: '待查看最紧急工作区' });
   const error = makeWorkspace(project, 'w-error', 'failed', { title: '出错最紧急工作区' });
   const running = makeWorkspace(project, 'w-running', 'running', { title: '运行最紧急工作区' });
   const waiting = makeWorkspace(project, 'w-waiting', 'waiting', { title: '等待最紧急工作区' });
@@ -3203,7 +3203,7 @@ test('R47: R160 工作区活跃数计数口径——全空闲灰总数、未读�
 
   await expectCount('全空闲工作区', '3', null);
   await expectCount('未读不计工作区', '2', null);
-  await expectCount('需处理最紧急工作区', '2/3', WARNING);
+  await expectCount('待查看最紧急工作区', '2/3', WARNING);
   await expectCount('出错最紧急工作区', '3/5', DANGER); // official active: unread failed + running + waiting; plain initializing is done, attention not active
   await expectCount('运行最紧急工作区', '2/5', RUNNING_BLUE); // running + waiting; plain initializing and read/finished rows are non-active
   await expectCount('等待最紧急工作区', '1/3', WAITING_CYAN); // waiting only; plain initializing + idle are official done
@@ -4619,7 +4619,7 @@ test('R70 palette: 语义色保留——官方状态图标与计数分子（运�
     const now = Date.now();
     const iso = (minutesAgo) => new Date(now - minutesAgo * 60_000).toISOString();
     const project = makeProject('p-r70-semantics', '语义项目');
-    const needsWs = makeWorkspace(project, 'w-r70-needs', 'needs_input', { title: '需处理工作区', lastPromptAt: iso(4) });
+    const needsWs = makeWorkspace(project, 'w-r70-needs', 'needs_input', { title: '待查看工作区', lastPromptAt: iso(4) });
     const errorWs = makeWorkspace(project, 'w-r70-error', 'failed', { title: '出错工作区', lastPromptAt: iso(3) });
     const runWs = makeWorkspace(project, 'w-r70-run', 'running', { title: '运行工作区', lastPromptAt: iso(1) });
     const agents = [
@@ -4638,7 +4638,7 @@ test('R70 palette: 语义色保留——官方状态图标与计数分子（运�
     await sessionRow(page, '有新结果会话').waitFor({ state: 'visible' });
 
     // Official workspace glyphs and count numerators keep their semantic hues.
-    assert.equal((await workspaceRowCount(page, '需处理工作区'))?.spans[0].color, palette.warning, `${tag}: needs-input count numerator stays warning orange`);
+    assert.equal((await workspaceRowCount(page, '待查看工作区'))?.spans[0].color, palette.warning, `${tag}: needs-input count numerator stays warning orange`);
     assert.equal((await workspaceRowCount(page, '出错工作区'))?.spans[0].color, palette.danger, `${tag}: failed count numerator stays danger red`);
     assert.equal((await workspaceRowCount(page, '运行工作区'))?.spans[0].color, palette.running, `${tag}: running count numerator stays running blue`);
     const workspaceGlyphs = await page.evaluate(() => {
@@ -4654,7 +4654,7 @@ test('R70 palette: 语义色保留——官方状态图标与计数分子（运�
           spinnerColor: spinner ? getComputedStyle(spinner).borderTopColor : null,
         };
       };
-      return { needs: read('需处理工作区'), error: read('出错工作区'), running: read('运行工作区') };
+      return { needs: read('待查看工作区'), error: read('出错工作区'), running: read('运行工作区') };
     });
     assert.equal(workspaceGlyphs.needs?.alertColor, palette.warning, `${tag}: official needs-input workspace glyph stays warning orange`);
     assert.equal(workspaceGlyphs.error?.errorBackground, palette.danger, `${tag}: official failed workspace glyph stays danger red`);
@@ -5133,14 +5133,14 @@ test('R50 pending choices: top-level running/waiting/attention/done/failed sessi
     if (entry.width === 1280) await setFrameWidth(page, 1280);
     await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host' }), data });
     // Complete subscription arrives asynchronously; wait for the final promoted workspace aria.
-    await page.getByRole('button', { name: /^打开工作区 运行待确认，等待输入，1 个活跃，共 1 个会话$/ }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: /^打开工作区 运行待确认，待查看，1 个活跃，共 1 个会话$/ }).waitFor({ state: 'visible' });
 
     // Folded workspaces: every pending workspace icon/count is orange even though the host indicator stayed native.
     for (const [workspace, , , patch] of pendingSpecs) {
       const title = workspace.title;
       const visual = await readR50WorkspaceVisual(page, title);
       assert.ok(visual, `${tag} ${title}: workspace row rendered while folded`);
-      assert.equal(visual.aria, `打开工作区 ${title}，等待输入，1 个活跃，共 1 个会话`, `${tag} ${title}: folded workspace announces effective needs_input and active count`);
+      assert.equal(visual.aria, `打开工作区 ${title}，待查看，1 个活跃，共 1 个会话`, `${tag} ${title}: folded workspace announces effective needs_input and active count`);
       assert.equal(visual.glyph, 'AlertCircle', `${tag} ${title}: folded workspace glyph upgrades from native ${workspace.indicator} to warning needs_input`);
       assert.equal(visual.glyphColor, warning, `${tag} ${title}: folded workspace glyph is orange`);
       assert.equal(visual.spinner, false, `${tag} ${title}: native running/done glyph is replaced, not layered`);
@@ -5187,11 +5187,11 @@ test('R50 pending choices: top-level running/waiting/attention/done/failed sessi
     }
     // Native done workspace becomes listed automatically because its only session is effectively needs_input.
     for (const [, , sessionTitle] of pendingSpecs) {
-      await page.getByRole('button', { name: new RegExp(`^打开会话 ${sessionTitle}，需处理，`) }).first().waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: new RegExp(`^打开会话 ${sessionTitle}，待查看，`) }).first().waitFor({ state: 'visible' });
     }
     for (const [workspace, , sessionTitle, patch] of pendingSpecs) {
       const visual = await readSessionVisual(page, sessionTitle);
-      assert.ok(visual.aria.startsWith(`打开会话 ${sessionTitle}，需处理，`), `${tag} ${sessionTitle}: accessible status is official 需处理 (${visual.aria})`);
+      assert.ok(visual.aria.startsWith(`打开会话 ${sessionTitle}，待查看，`), `${tag} ${sessionTitle}: accessible status is official 待查看 (${visual.aria})`);
       assert.ok(visual.icons.includes('AlertCircle'), `${tag} ${sessionTitle}: warning icon rendered`);
       assert.equal(visual.alertColor, warning, `${tag} ${sessionTitle}: session icon is orange from native ${patch.status}${patch.waitingOn ? ` waitingOn=${patch.waitingOn}` : ''}`);
       assert.equal(visual.spinner, 0, `${tag} ${sessionTitle}: promoted row no longer uses spinner`);
@@ -5200,7 +5200,7 @@ test('R50 pending choices: top-level running/waiting/attention/done/failed sessi
       const count = await workspaceRowCount(page, workspace.title);
       assert.equal(count?.text, '1/1', `${tag} ${workspace.title}: expanded pending workspace stays 1 active / 1 total`);
       assert.equal(count?.spans[0].color, warning, `${tag} ${workspace.title}: expanded pending workspace numerator stays orange`);
-      assert.ok(count?.aria.includes('，等待输入，'), `${tag} ${workspace.title}: expanded workspace aria stays effective needs_input`);
+      assert.ok(count?.aria.includes('，待查看，'), `${tag} ${workspace.title}: expanded workspace aria stays effective needs_input`);
     }
     const controlSession = await readSessionVisual(page, '对照运行会话');
     assert.ok(controlSession.aria.startsWith('打开会话 对照运行会话，运行中，'));
@@ -5208,15 +5208,15 @@ test('R50 pending choices: top-level running/waiting/attention/done/failed sessi
     assert.equal(controlSession.alertColor, null);
     assert.equal(controlSession.spinnerColor, palette.running);
     assert.equal(controlSession.icons.includes('AlertCircle'), false);
-    const pinnedSessionCount = await page.locator('[role="button"][aria-label^="打开会话 置顶待确认会话，需处理，"]').count();
+    const pinnedSessionCount = await page.locator('[role="button"][aria-label^="打开会话 置顶待确认会话，待查看，"]').count();
     assert.equal(pinnedSessionCount, 2, `${tag}: pinned promoted session renders orange in both pinned and project copies`);
     await shot(page, `r50-${tag}-expanded-sessions.png`);
 
     // Status view: grouping and header glyph/count use the effective indicator.
     await page.getByRole('button', { name: '按状态', exact: true }).click();
-    await page.getByRole('button', { name: /^切换状态 等待输入，/ }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: /^切换状态 待查看，/ }).waitFor({ state: 'visible' });
     const sections = await readR50StatusSections(page);
-    assert.deepEqual(sections.map((section) => section.label), ['等待输入', '运行中'], `${tag}: pending workspaces move from running/waiting/attention/failed/done groups into the needs_input group; only native running control stays in 运行中`);
+    assert.deepEqual(sections.map((section) => section.label), ['待查看', '运行中'], `${tag}: pending workspaces move from running/waiting/attention/failed/done groups into the needs_input group; only native running control stays in 运行中`);
     assert.deepEqual(sections[0].titles.slice().sort(), ['完成待确认', '待查看待确认', '等待待确认', '出错待确认', '运行待确认'].sort(), `${tag}: all five non-pinned pending workspaces are grouped under needs_input regardless of native indicator`);
     assert.ok(!sections[0].titles.includes('置顶待确认') && !sections[0].titles.includes('对照运行中'), `${tag}: pinned section is separate and control is not promoted`);
     assert.equal(sections[0].alertColor, warning, `${tag}: needs_input status header glyph is orange`);
@@ -5270,9 +5270,9 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
   await applyTheme(page, 'light');
   await setFrameWidth(page, 1280);
   await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [wsRun.ref.key, wsDone.ref.key, wsControl.ref.key] }), data });
-  await page.getByRole('button', { name: /^打开会话 运行待确认，需处理，/ }).waitFor({ state: 'visible' });
-  await page.getByRole('button', { name: /^打开会话 完成待确认，需处理，/ }).waitFor({ state: 'visible' });
-  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 动态运行工作区，等待输入，')));
+  await page.getByRole('button', { name: /^打开会话 运行待确认，待查看，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 完成待确认，待查看，/ }).waitFor({ state: 'visible' });
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开工作区 动态运行工作区，待查看，')));
   const seedAgents = (agents) => page.evaluate((next) => window.fixture.seed({ agents: next }), agents);
   const agentApiCalls = () => page.evaluate(() => window.fixture.agentApi.calls.length);
   const apiCallsAtStart = await agentApiCalls();
@@ -5292,7 +5292,7 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
     assert.equal(runWorkspace.glyph, 'AlertCircle', `${stage}: parent workspace is orange only because its top-level running session is pending`);
     assert.equal(runWorkspace.glyphColor, warning);
     const runRow = await readSessionVisual(page, '运行待确认');
-    assert.ok(runRow.aria.startsWith('打开会话 运行待确认，需处理，'));
+    assert.ok(runRow.aria.startsWith('打开会话 运行待确认，待查看，'));
     assert.equal(runRow.alertColor, warning);
     const controlWs = await readR50WorkspaceVisual(page, '宿主对照工作区');
     assert.equal(controlWs.glyph, null, `${stage}: control workspace with running child pending stays native running`);
@@ -5305,7 +5305,7 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
   // B pending native done → submitted with sendFailed:true is NOT awaiting confirmation anymore → native done restored immediately.
   const sentFailedMeta = r50PendingMeta(now + 3_600_000, { submission: { action: 'submit', selectedIds: ['yes'], messageId: 'msg-failed', submittedAt: Date.now(), sendFailed: true } }, 'dyn-b');
   await seedAgents([sessionA(), sessionB(sentFailedMeta), childC, childD, controlE]);
-  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，待查看，')));
   assert.equal(await sessionRow(page, '完成待确认').count(), 0, 'submitted sendFailed:true card no longer counts as pending; native done row hides again in default list');
   let doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
   assert.ok(doneWs.aria.startsWith('打开工作区 动态完成工作区，已完成，0 个活跃，共 1 个会话'), `submission restores native done workspace: ${doneWs.aria}`);
@@ -5319,13 +5319,13 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
 
   // Pending again via live update → orange returns; resolved withdrawal clears to native done immediately.
   await seedAgents([sessionA(), sessionB(r50PendingMeta(now + 3_600_000, {}, 'dyn-b')), childC, childD, controlE]);
-  await page.getByRole('button', { name: /^打开会话 完成待确认，需处理，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 完成待确认，待查看，/ }).waitFor({ state: 'visible' });
   doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
   assert.equal(doneWs.glyph, 'AlertCircle');
   assert.equal(doneWs.glyphColor, warning);
   const withdrawnMeta = r50PendingMeta(now + 3_600_000, { resolved: { at: Date.now(), reason: 'withdrawn' } }, 'dyn-b');
   await seedAgents([sessionA(), sessionB(withdrawnMeta), childC, childD, controlE]);
-  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，待查看，')));
   assert.equal(await sessionRow(page, '完成待确认').count(), 0, 'resolved/withdrawn card clears immediately');
   doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
   assert.ok(doneWs.aria.startsWith('打开工作区 动态完成工作区，已完成，0 个活跃，共 1 个会话'));
@@ -5334,9 +5334,9 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
 
   // Pending again then an update whose only card already has expiresAt <= now clears immediately.
   await seedAgents([sessionA(), sessionB(r50PendingMeta(now + 3_600_000, {}, 'dyn-b')), childC, childD, controlE]);
-  await page.getByRole('button', { name: /^打开会话 完成待确认，需处理，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 完成待确认，待查看，/ }).waitFor({ state: 'visible' });
   await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1, {}, 'dyn-b')), childC, childD, controlE]);
-  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
+  await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，待查看，')));
   doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
   assert.ok(doneWs.aria.startsWith('打开工作区 动态完成工作区，已完成，0 个活跃，共 1 个会话'), 'expiresAt <= now clears immediately on update');
   assert.equal(doneWs.glyph, 'Check');
@@ -5437,7 +5437,7 @@ test('RWS-01 degraded directory: a newer light submission/resolution clears oran
       fullAgents: [completeA],
     },
   });
-  await page.getByRole('button', { name: /^打开会话 降级恢复会话，需处理，/ }).waitFor({ state: 'visible' });
+  await page.getByRole('button', { name: /^打开会话 降级恢复会话，待查看，/ }).waitFor({ state: 'visible' });
   let wsVisual = await readR50WorkspaceVisual(page, '降级恢复工作区');
   assert.equal(wsVisual.glyph, 'AlertCircle');
   assert.equal(wsVisual.glyphColor, warning);
@@ -5455,7 +5455,7 @@ test('RWS-01 degraded directory: a newer light submission/resolution clears oran
   // Only the light projection advances with the real host metadata after submit (sendFailed:true).
   await page.evaluate((agents) => window.fixture.updateLightAgents(agents), [lightSubmitted]);
   await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 降级恢复会话，运行中，')), null, { timeout: 4000 });
-  assert.equal(await page.getByRole('button', { name: /^打开会话 降级恢复会话，需处理，/ }).count(), 0, 'stale complete pending metadata must never re-promote an already submitted light row');
+  assert.equal(await page.getByRole('button', { name: /^打开会话 降级恢复会话，待查看，/ }).count(), 0, 'stale complete pending metadata must never re-promote an already submitted light row');
   const restored = await readSessionVisual(page, '降级恢复会话');
   assert.ok(restored.aria.startsWith('打开会话 降级恢复会话，运行中，'), `restored native running aria: ${restored.aria}`);
   assert.equal(restored.alertColor, null, 'orange warning glyph is gone after the light submission');
@@ -5514,13 +5514,13 @@ test('RWS-01 degraded directory: a new pending card that exists only in the ligh
 
   // The light projection learns about a brand-new pending top-level session while complete is degraded.
   await page.evaluate((agents) => window.fixture.updateLightAgents(agents), [newPending]);
-  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 降级新建待确认，需处理，')), null, { timeout: 4000 });
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 降级新建待确认，待查看，')), null, { timeout: 4000 });
   let pendingRow = await readSessionVisual(page, '降级新建待确认');
-  assert.ok(pendingRow.aria.startsWith('打开会话 降级新建待确认，需处理，'), `light-only pending card is orange needs_input: ${pendingRow.aria}`);
+  assert.ok(pendingRow.aria.startsWith('打开会话 降级新建待确认，待查看，'), `light-only pending card is orange needs_input: ${pendingRow.aria}`);
   assert.equal(pendingRow.alertColor, warning, 'light-only pending card uses the official orange warning glyph');
   assert.equal(pendingRow.icons.includes('AlertCircle'), true);
   let wsVisual = await readR50WorkspaceVisual(page, '降级新增工作区');
-  assert.ok(wsVisual.aria.startsWith('打开工作区 降级新增工作区，等待输入，1 个活跃，共 1 个会话'), `workspace rolls up light-only pending: ${wsVisual.aria}`);
+  assert.ok(wsVisual.aria.startsWith('打开工作区 降级新增工作区，待查看，1 个活跃，共 1 个会话'), `workspace rolls up light-only pending: ${wsVisual.aria}`);
   assert.equal(wsVisual.glyph, 'AlertCircle');
   assert.equal(wsVisual.glyphColor, warning);
 

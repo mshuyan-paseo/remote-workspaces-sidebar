@@ -20,7 +20,6 @@ import {
   agentStateKey,
   deriveOfficialAgentBucket,
   deriveReducedSessionBucket,
-  hasPendingUserChoices,
   isCompleteSnapshotAuthoritative,
   pendingUserChoicesStatusFromSummary,
   summarizePendingUserChoices,
@@ -28,6 +27,14 @@ import {
   type OfficialAgentStateBucket,
   type PendingUserChoicesSummary,
 } from "./official-agent-state.ts";
+import {
+  hasOwnWorkbenchQaMetadataKey,
+  hasWorkbenchReview,
+  parseWorkbenchReviewSummary,
+  summarizeWorkbenchReview,
+  workbenchReviewStatusFromSummary,
+  type WorkbenchReviewSummary,
+} from "./session-workbench-qa.ts";
 import {
   evaluateGoalActivity,
   extractGoalActivity,
@@ -54,6 +61,24 @@ export {
   type ActiveUnstalledGoal,
   type GoalActivityFacts,
 } from "./session-workbench-goal.ts";
+export {
+  EMPTY_WORKBENCH_REVIEW_STATUS,
+  MAX_WORKBENCH_REVIEW_ITEMS,
+  SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY,
+  SESSION_WORKBENCH_QA_METADATA_KEY,
+  earliestWorkbenchReviewExpiresAt,
+  earliestWorkbenchReviewExpiresFromSummary,
+  evaluateWorkbenchReviewItems,
+  hasWorkbenchReview,
+  parseWorkbenchReviewSummary,
+  summarizeWorkbenchReview,
+  workbenchReviewStatus,
+  workbenchReviewStatusFromSummary,
+  type WorkbenchReviewItem,
+  type WorkbenchReviewSource,
+  type WorkbenchReviewStatus,
+  type WorkbenchReviewSummary,
+} from "./session-workbench-qa.ts";
 
 export const UNTITLED_SESSION_LABEL = "未命名会话";
 /** R160 addendum 2: "显示更多" exists only for completed-unread rows beyond five. */
@@ -98,6 +123,14 @@ export interface SessionRowSnapshot {
    */
   readonly pendingChoices?: PendingUserChoicesSummary | null;
   /**
+   * R147: compact display-only Workbench review summary projected from the
+   * light snapshot. Contains only `source` plus `{unreadAssistant,
+   * awaitingExpiresAt}` items — never topicId/title/body/card payload. A
+   * present `{source:"qa-v1", items:[]}` is the authoritative no-todo.
+   * Malformed wire summaries are ignored fail-closed while the row stays usable.
+   */
+  readonly workbenchReview?: WorkbenchReviewSummary;
+  /**
    * R140 R5: compact display-only facts from the light snapshot's
    * `metadata["session-workbench-goal"]` (never raw goal text). Absent when no
    * potentially active goal exists; re-evaluated at `nowMs` on every decorate.
@@ -136,6 +169,7 @@ interface EncodedSessionWire {
   readonly requiresAttention: boolean;
   readonly attentionReason: string | null;
   readonly pendingChoices?: PendingUserChoicesSummary | null;
+  readonly workbenchReview?: WorkbenchReviewSummary;
   readonly goalActivity?: GoalActivityFacts | null;
 }
 
@@ -200,7 +234,11 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
   if (title === undefined) {
     // RWS-01: real 0.22.4 light snapshots carry plugin metadata; project only
     // the read-only pending-choice summary (no raw metadata/card payload).
-    const pendingChoices = summarizePendingUserChoices(agent);
+    // R147: a present `session-workbench-qa` own key (even explicit null or a
+    // corrupt document) suppresses the legacy choices summary completely.
+    const qaOwnKeyPresent = hasOwnWorkbenchQaMetadataKey(agent);
+    const pendingChoices = qaOwnKeyPresent ? null : summarizePendingUserChoices(agent);
+    const workbenchReview = summarizeWorkbenchReview(agent);
     // R140 R5: only compact goal activity facts cross the wire; raw goal text
     // and unrelated metadata never do.
     const goalActivity = extractGoalActivity(agent.metadata);
@@ -240,6 +278,7 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
       requiresAttention: Boolean(agent.requiresAttention),
       attentionReason: agent.attentionReason ?? null,
       ...(pendingChoices ? { pendingChoices } : {}),
+      ...(workbenchReview ? { workbenchReview } : {}),
       ...(goalActivity ? { goalActivity } : {}),
     };
     title = JSON.stringify(wire);
@@ -292,6 +331,13 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     }
     // Malformed summaries fail closed to "no pending summary"; the row itself stays usable.
   }
+  let workbenchReview: WorkbenchReviewSummary | undefined;
+  if (parsed.workbenchReview !== undefined && parsed.workbenchReview !== null) {
+    const parsedReview = parseWorkbenchReviewSummary(parsed.workbenchReview);
+    if (parsedReview) workbenchReview = parsedReview;
+    // R147: a malformed/forged review summary is ignored fail-closed; the row
+    // itself keeps its official bucket and stays fully usable.
+  }
   let goalActivity: GoalActivityFacts | undefined;
   if (parsed.goalActivity !== undefined && parsed.goalActivity !== null) {
     const parsedGoal = parseGoalActivityFacts(parsed.goalActivity);
@@ -321,6 +367,7 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     requiresAttention: parsed.requiresAttention,
     attentionReason: parsed.attentionReason as SessionAttentionReason | null,
     ...(pendingChoices ? { pendingChoices } : {}),
+    ...(workbenchReview ? { workbenchReview } : {}),
     ...(goalActivity ? { goalActivity } : {}),
   };
 }
@@ -400,17 +447,25 @@ export function decorateSessionStates(
     let pending: boolean;
     if (useComplete) {
       bucket = deriveOfficialAgentBucket(complete!);
-      pending = hasPendingUserChoices(complete, nowMs);
+      // R147: one unified review predicate (QA v1 authoritative when its own
+      // key is present, otherwise strict legacy choices + R122 unread answers).
+      pending = hasWorkbenchReview(complete!, nowMs);
     } else {
       bucket = deriveReducedSessionBucket(row);
-      pending = pendingUserChoicesStatusFromSummary(row.pendingChoices, nowMs).pending;
+      // R147: the new review summary (when present, even authoritative empty)
+      // is the only light authority; older wires without it keep R140 pendingChoices.
+      pending = row.workbenchReview !== undefined
+        ? workbenchReviewStatusFromSummary(row.workbenchReview, nowMs).actionable
+        : pendingUserChoicesStatusFromSummary(row.pendingChoices, nowMs).pending;
     }
-    // R50: pending user choices reuse the official highest orange bucket
-    // `needs_input`; no seventh state is invented. The metadata source is the
-    // same authority-selected one as the base bucket (complete while live/not
-    // older, otherwise the light wire's read-only summary); archived/closed
-    // snapshots never promote and expiry is evaluated at read time so a timer
-    // notification alone restores the base official bucket computed above.
+    // R50/R147: any actionable workbench review (awaiting pending or unread
+    // assistant answer, orange or blue) reuses the official highest orange
+    // bucket `needs_input`; no seventh state is invented. The metadata source
+    // is the same authority-selected one as the base bucket (complete while
+    // live/not older, otherwise the light wire's read-only summary);
+    // archived/closed snapshots never promote and expiry is evaluated at read
+    // time so a timer notification alone restores the base official bucket
+    // computed above (unless unreadAssistant keeps the row actionable).
     if (pending) bucket = "needs_input";
     // R140 R5: display-only overlay aligned with paseo-island-reporter's
     // readActiveUnstalledGoal. Only official attention (idle+finished unread)
@@ -436,7 +491,7 @@ export function decorateSessionStates(
 }
 
 const SESSION_STATUS_LABELS: Record<SessionStatusKind, string> = {
-  needs_input: "需处理",
+  needs_input: "待查看",
   failed: "出错",
   running: "运行中",
   waiting: "等待中",

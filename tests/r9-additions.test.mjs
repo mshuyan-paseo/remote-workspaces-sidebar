@@ -111,7 +111,7 @@ test("session-listing: addendum 4 lists only non-done official buckets; official
     Object.fromEntries(raw.map((row) => [row.id, sessionStatusLabel(row)])),
     {
       "idle-plain": "空闲", "closed-plain": "空闲", initializing: "空闲", "read-error": "空闲",
-      "unread-error": "出错", permission: "需处理", "unread-finished": "有新结果",
+      "unread-error": "出错", permission: "待查看", "unread-finished": "有新结果",
       running: "运行中", "waiting-bg": "等待中", "waiting-on": "空闲",
     },
     "reduced public fields alone follow the official function (unknown waitingOn falls back to reduced attention/done)",
@@ -123,7 +123,7 @@ test("session-listing: addendum 4 lists only non-done official buckets; official
   assert.equal(view.visibleRows.length, 10, "visibleRows keeps every visible session including hidden done rows");
   assert.deepEqual(ids(view.listedTree.roots), ["permission", "unread-error", "running", "waiting-bg", "waiting-on", "unread-finished"]);
   for (const hidden of [idle, closed, init, readError]) assert.ok(!ids(view.listedTree.roots).includes(hidden.id));
-  assert.deepEqual(view.listedTree.roots.map((node) => sessionStatusLabel(node.row)), ["需处理", "出错", "运行中", "等待中", "等待中", "有新结果"]);
+  assert.deepEqual(view.listedTree.roots.map((node) => sessionStatusLabel(node.row)), ["待查看", "出错", "运行中", "等待中", "等待中", "有新结果"]);
   assert.deepEqual(view.summaryAll, { total: 10, running: 1, active: 5, leadKind: "needs_input", idle: 4 });
   assert.equal(view.unlistedIdle, 4);
   assert.equal(view.unlistedIdleInOwnSearch, 4);

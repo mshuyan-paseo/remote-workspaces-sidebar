@@ -595,11 +595,11 @@ export const STATUS_GROUP_ORDER: readonly WorkspaceIndicator[] = [
 ];
 
 export const STATUS_GROUP_LABELS: Record<WorkspaceIndicator, string> = {
-  needs_input: "等待输入",
+  needs_input: "待查看",
   running: "运行中",
   failed: "失败",
   waiting: "等待中",
-  attention: "待查看",
+  attention: "有新结果",
   done: "已完成",
 };
 

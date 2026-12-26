@@ -123,6 +123,7 @@ import {
   workspaceProjectRef,
 } from "./tree-model.ts";
 import { idleTogglePresentation } from "./idle-toggle-presentation.ts";
+import { MobileHostResourceBar } from "./host-resource-bar.tsx";
 
 /** Minimal focus contract shared by RN-web Pressable refs and the browser host double. */
 interface FocusableHandle {
@@ -3157,6 +3158,7 @@ export function HostTreeSidebarView({
     lightPendingStates.set(agentStateKey(row.hostId, row.id), {
       updatedAt: row.updatedAt ?? row.lastActivityAt,
       pendingChoices: row.pendingChoices ?? null,
+      workbenchReview: row.workbenchReview ?? null,
     });
   }
   useEffect(() => {
@@ -3418,6 +3420,10 @@ export function HostTreeSidebarView({
     return (
       <TextScaleContext.Provider value={textScale}>
       <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {/* R149: mobile-only integrated multi-host resource bar at the very top,
+          directly below the official quota bar and above the search box. Wide
+          PC desktop renders nothing here (CHO owns the desktop footer). */}
+      <MobileHostResourceBar hosts={hosts} theme={theme} layout={layout} />
       <View
         style={{
           paddingHorizontal: 10,

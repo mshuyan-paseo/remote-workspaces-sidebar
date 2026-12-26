@@ -2,6 +2,30 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased
+
+> 242-RWS-r147-r149（同批 `rws-v0.13.0`）未发版变更，基于 `v0.12.10` `e53a6093cb213fe7f936cc9f7af7714083cc6c81`；仅功能分支 `feat/r147-r149-qa-and-mobile-bar`，版本号保持 `0.12.10`。
+
+### R147 会话状态统一「待查看」与 Workbench QA v1 权威契约（2026-12-26，版本号保持 `0.12.10`）
+
+- **统一权威契约**：新增零静态依赖纯模块 `client/session-workbench-qa.ts`，严格解析 `agent.metadata["session-workbench-qa"]` v1 顶层 `version/agentId/revision/nextSeq/archivedAt/updatedAt/review/topics`；`agentId` 必须严格等于所在 agent `id`，`archivedAt` 非 null 不提升，`review.items <= 40`、`topicId` 唯一且匹配 `qa-[1-9]\d{0,8}`、未知键/原型污染/访问器/任意位置 JS Proxy 全部 fail-closed 且零 trap。
+- **实时重算**：`pending = awaitingExpiresAt !== null && awaitingExpiresAt > now`；否则 `unreadAssistant === true` 计未读；`actionable = pendingCount + unreadCount > 0`；`earliestExpiresAt` 取所有仍有效 `awaitingExpiresAt > now` 的最小值。纯蓝未读永不排到期；到期后仍 `unreadAssistant=true` 保持橙待查看，无未读恢复原官方桶。
+- **优先级硬不变量**：`metadata["session-workbench-qa"]` 自有键存在（含显式 `null`/`undefined`）即只信新契约，合法空为权威无待办；损坏/错属/Proxy 一律 fail-closed 且绝不回落 legacy。仅当新键完全 absent 时回退 R140 严格 `session-workbench-choices` + R122 旧 `session-workbench-qa-answers`（仅 `read:false`）。
+- **完整/轻量权威与到期**：`client/official-agent-state.ts#hasWorkbenchReview` 驱动完整快照；`OfficialAgentStateDirectory` 单一 expiry timer 同时追踪完整与轻量 review 的最早有效 awaiting；`client/session-model.ts` 轻量 wire 新增可选 `workbenchReview: {source:"qa-v1"|"legacy", items:[{unreadAssistant, awaitingExpiresAt}]}`（绝不带 topicId/title/正文/card payload；新键 present 即使空 items 也带 `source:"qa-v1"`），`decodeSessionSnapshot` 严格边界校验、畸形摘要 fail-closed 忽略但行可用；`decorateSessionStates` 沿用 `isCompleteSnapshotAuthoritative`，任意橙/蓝 actionable 提升至官方 `needs_input`（保持原橙色 `theme.colors.statusWarning`、badge/tint/计数/排序，不新增第七桶）。
+- **文案统一**：`session-model.ts#SESSION_STATUS_LABELS.needs_input` 与 `tree-model.ts#STATUS_GROUP_LABELS.needs_input` 统一为「待查看」；`STATUS_GROUP_LABELS.attention` 改为「有新结果」，绿色 `statusSuccess` 与语义/计数不变；清理旧「需处理」「等待输入」「待确认」可见状态文案并更新受影响测试。
+
+### R149 手机端顶部无缝融合多机资源条（2026-12-26，版本号保持 `0.12.10`）
+
+- **显示边界**：仅在原生移动端 / compact / 窄视口（≤640px）由 `client/host-tree-view.tsx` 的 `HostTreeSidebarView` 最顶部、搜索框上方直接渲染 `client/host-resource-bar.tsx`，与官方额度条同 `theme.colors.surface0`、无卡框无标题无「▾」；PC 宽屏桌面 1280/1920 不渲染也不轮询（由 CHO 底栏负责，零重复）。
+- **精确数据契约**：新增 `client/host-resource-monitor.ts`；读取 CHO 在 `Symbol.for("paseo.plugin.cross-host-orchestrator.host-resources-pool.v1")` 注册的各在线主机只读执行器（各执行器调用公开 RPC `cross-host-orchestrator.get-host-resources` input `{}`），本地按 strict output 逐字段校验（含 `serverId` 归属与 `capacityState` 枚举）；未装 CHO / RPC 报错 / 畸形输出 / 超时（默认 4s）单机优雅降级，全部不可用则静默隐藏不占空间、不弹错误。
+- **默认收起单行摘要**：`●公 44/68 ●家 18/51 ●本 72/88 ●笼 --/51` 四机单行；`公司-pc→公`、`家-pc→家`、`公司-笔记本→本`、`cage/公司-pc-cage→笼`，未知主机取前 1-2 字且冲突升级保持唯一；彩色状态圆点按当前 CPU/内存峰值着色（绿/橙/红取宿主 `statusSuccess/statusWarning/statusError`，Paseo 主题无 `statusError` 时取 `statusDanger`）；`cpuReady===false` 显示 `--/内存%` 绝不伪造 `0%`。
+- **零误触交互**：点击顶部摘要行展开/收起实时明细（内存态记忆偏好）；展开区无单独「详情」按钮行，整块为同一可按区域，点击任意位置弹出底部详情抽屉/弹层（显示各机完整核数/内存已用与总量 `7.0/16核 · 17.5/32G`、`容器限额：是/否`、5s/10s/15s/30s 刷新周期切换、手动刷新与关闭）；移动端所有触控目标 ≥44px，390px 下零横向溢出零裁切。
+- **轮询生命周期**：默认前台 10s，可切换 5s/10s/15s/30s 并记忆；仅组件挂载、移动端生效且页面可见时轮询，组件卸载/页面隐藏立即清定时器并取消代际，迟到响应/超时后迟到结果永不发布；偏好严格内存态，零磁盘/日志写入。
+
+### 验证（2026-12-26）
+
+- 先红后绿：新增 `tests/r147-workbench-qa.test.mjs`（13 条）、`tests/r149-host-resources.test.mjs`（9 条）、`tests/ui-structure/r149-mobile-resource-bar.test.ts`（5 条）、`tests/browser/r149-mobile-resource-bar.test.mjs`（真实 Edge 5 条），在未改生产代码的 `e53a6093` 上先跑红基线（仓外 `artifacts/work-242-rws-r147-r149/logs/red-baseline.log`），实现后全绿；证据日志与真实 Edge 390px 截图均在仓外同目录（不入 Git）。
+
 ## v0.12.10（2026-12-26）
 
 > 242-RWS-r140 系列未发版变更，基于 `v0.12.9`；仅功能分支 `feat/r140-242-audit-fixes`，版本号保持 `0.12.9`。

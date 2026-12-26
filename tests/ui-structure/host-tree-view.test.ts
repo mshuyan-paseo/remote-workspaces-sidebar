@@ -1092,11 +1092,11 @@ test("ui-structure: R50 pending choices on top-level running and done sessions p
   const warning = lightTheme.colors.statusWarning;
   const pressables = () => renderer.root.findAll((node) => String(node.type) === "Pressable" && typeof node.props.accessibilityLabel === "string");
 
-  // Both top-level sessions (native running and native done) are listed as official 需处理.
+  // Both top-level sessions (native running and native done) are listed as official 待查看 (needs_input).
   const sessionRows = pressables().filter((node) => node.props.accessibilityLabel.startsWith("打开会话 "));
   assert.deepEqual(sessionRows.map((node) => node.props.accessibilityLabel), [
-    "打开会话 运行中待确认，需处理，刚刚",
-    "打开会话 完成后待确认，需处理，刚刚",
+    "打开会话 运行中待确认，待查看，刚刚",
+    "打开会话 完成后待确认，待查看，刚刚",
   ]);
   for (const row of sessionRows) {
     const alerts = row.findAll((node) => String(node.type) === "Icon" && node.props.name === "AlertCircle");
@@ -1111,7 +1111,7 @@ test("ui-structure: R50 pending choices on top-level running and done sessions p
     const buttons = pressables().filter((node) => node.props.accessibilityLabel.startsWith(`打开工作区 ${title}，`));
     assert.equal(buttons.length, 1);
     const button = buttons[0]!;
-    assert.ok(button.props.accessibilityLabel.includes("，等待输入，1 个活跃，共 1 个会话"), `workspace aria reflects effective needs_input: ${button.props.accessibilityLabel}`);
+    assert.ok(button.props.accessibilityLabel.includes("，待查看，1 个活跃，共 1 个会话"), `workspace aria reflects effective needs_input: ${button.props.accessibilityLabel}`);
     const alerts = button.findAll((node) => String(node.type) === "Icon" && node.props.name === "AlertCircle");
     assert.equal(alerts.length, 1, `${title}: workspace glyph upgrades to warning even though host indicator is ${title === "运行待确认" ? "running" : "done"}`);
     assert.equal(alerts[0]!.props.color, warning);

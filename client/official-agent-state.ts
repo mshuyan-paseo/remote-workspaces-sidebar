@@ -17,6 +17,35 @@ import {
   type WorkspaceStateBucket,
 } from "@getpaseo/protocol/agent-state-bucket";
 import { readPendingChoiceExpiries } from "./session-workbench-choices.ts";
+import {
+  earliestWorkbenchReviewExpiresAt,
+  earliestWorkbenchReviewExpiresFromSummary,
+  hasWorkbenchReview,
+  summarizeWorkbenchReview,
+  workbenchReviewStatus,
+  workbenchReviewStatusFromSummary,
+  type WorkbenchReviewStatus,
+  type WorkbenchReviewSummary,
+} from "./session-workbench-qa.ts";
+
+export {
+  EMPTY_WORKBENCH_REVIEW_STATUS,
+  MAX_WORKBENCH_REVIEW_ITEMS,
+  SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY,
+  SESSION_WORKBENCH_QA_METADATA_KEY,
+  earliestWorkbenchReviewExpiresAt,
+  earliestWorkbenchReviewExpiresFromSummary,
+  evaluateWorkbenchReviewItems,
+  hasWorkbenchReview,
+  parseWorkbenchReviewSummary,
+  summarizeWorkbenchReview,
+  workbenchReviewStatus,
+  workbenchReviewStatusFromSummary,
+  type WorkbenchReviewItem,
+  type WorkbenchReviewSource,
+  type WorkbenchReviewStatus,
+  type WorkbenchReviewSummary,
+} from "./session-workbench-qa.ts";
 
 export type OfficialAgentStateBucket = WorkspaceStateBucket;
 
@@ -315,6 +344,24 @@ export interface LightSessionPendingState {
   readonly updatedAt?: string | null;
   /** Compact summary decoded from the light wire; null/undefined means no pending card. */
   readonly pendingChoices?: PendingUserChoicesSummary | null;
+  /**
+   * R147: authoritative compact review summary decoded from the light wire.
+   * When present (even `{source:"qa-v1", items:[]}`) it governs the single
+   * expiry timer and legacy `pendingChoices` is ignored for this row.
+   */
+  readonly workbenchReview?: WorkbenchReviewSummary | null;
+}
+
+/**
+ * R147: earliest still-valid expiry from the authority-selected light summary.
+ * The new workbenchReview summary (when present) is the only source; older wires
+ * without it keep the R140 pendingChoices summary path for backward tolerance.
+ */
+function earliestLightReviewExpiresAt(light: LightSessionPendingState | undefined, at: number): number | null {
+  if (light && light.workbenchReview !== undefined && light.workbenchReview !== null) {
+    return earliestWorkbenchReviewExpiresFromSummary(light.workbenchReview, at);
+  }
+  return earliestPendingUserChoicesExpiresFromSummary(light?.pendingChoices, at);
 }
 
 export interface OfficialAgentStateDirectoryOptions {
@@ -560,17 +607,20 @@ export class OfficialAgentStateDirectory {
       const useComplete = Boolean(complete) && (
         !light || isCompleteSnapshotAuthoritative(complete!.updatedAt, light.updatedAt, connectionLive)
       );
+      // R147: the single timer takes the earliest still-valid awaiting expiry
+      // from the authoritative review source (QA v1 or legacy). Pure blue
+      // unread items have no expiry and never arm a timer.
       const expiresAt = useComplete
-        ? earliestPendingUserChoicesExpiresAt(complete, now)
-        : earliestPendingUserChoicesExpiresFromSummary(light?.pendingChoices, now);
+        ? earliestWorkbenchReviewExpiresAt(complete, now)
+        : earliestLightReviewExpiresAt(light, now);
       if (expiresAt !== null && (earliest === null || expiresAt < earliest)) earliest = expiresAt;
       if (!staleEvalClock) {
         // Same authority source, evaluated at the last refreshed clock: the earliest open expiry
         // that was pending at (or arrived after) that refresh. If it has now elapsed, a subscriber
         // still holding the old clock would render it as pending.
         const firstAfterRefresh = useComplete
-          ? pendingUserChoicesStatus(complete, refreshedAt).earliestExpiresAt
-          : pendingUserChoicesStatusFromSummary(light?.pendingChoices, refreshedAt).earliestExpiresAt;
+          ? earliestWorkbenchReviewExpiresAt(complete, refreshedAt)
+          : earliestLightReviewExpiresAt(light, refreshedAt);
         if (firstAfterRefresh !== null && firstAfterRefresh <= now) staleEvalClock = true;
       }
     }

@@ -151,7 +151,7 @@ test("session-model: reduced official buckets and the six official labels replac
     makeRow("permission-over-error", { status: "error", requiresAttention: true, attentionReason: "permission" }),
   ]) {
     assert.equal(sessionStateBucket(row), "needs_input", row.id);
-    assert.equal(sessionStatusLabel(row), "需处理");
+  assert.equal(sessionStatusLabel(row), "待查看");
   }
   // failed: only an unread error (requiresAttention=true && reason=error); a read error is official done.
   for (const row of [
@@ -328,7 +328,7 @@ test("session-model: twenty closed finished-unread results stay inside the five-
   const actionableTree = actionableView.listedTree;
   const visible = allocateVisibleRoots(actionableTree, false);
   assert.deepEqual(ids(visible.roots).slice(0, 2), ["closedPermission", "closedUnreadError"]);
-  assert.equal(sessionStatusLabel(actionableTree.roots[0].row), "需处理");
+  assert.equal(sessionStatusLabel(actionableTree.roots[0].row), "待查看");
   assert.equal(sessionStatusLabel(actionableTree.roots[1].row), "出错");
   assert.equal(visible.roots.length, 7);
   assert.equal(visible.hiddenCount, 15);

@@ -423,7 +423,7 @@ test("builds cross-host top pinned refs and non-pinned status sections in fixed 
       ids: s.workspaceRefs.map((r) => r.id),
     })),
     [
-      { indicator: "needs_input", groupKey: "status:needs_input", label: "等待输入", ids: ["unpin-needs"] },
+  { indicator: "needs_input", groupKey: "status:needs_input", label: "待查看", ids: ["unpin-needs"] },
       { indicator: "failed", groupKey: "status:failed", label: "失败", ids: ["unpin-failed"] },
       { indicator: "done", groupKey: "status:done", label: "已完成", ids: ["unpin-done"] },
     ],
@@ -732,7 +732,7 @@ test("resolveWorkspaceStatusDisplay keeps only host custom labels and drops defa
     { badgeLabel: null, metaStatusLabel: null },
   );
   assert.deepEqual(
-    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "等待输入" }),
+    resolveWorkspaceStatusDisplay({ indicator: "needs_input", indicatorLabel: "待查看" }),
     { badgeLabel: null, metaStatusLabel: null },
     "a host label identical to the default name is not a custom label",
   );
