@@ -433,7 +433,9 @@ test("R101 silent reconnect: every cursor page is re-fetched for the new generat
   assert.deepEqual(pendingPages[0].response.entries.map((entry) => entry.agent.id), ["new-3", "new-4"]);
   assert.deepEqual([...directory.states.entries()], [...oldSnapshot.entries()], "while the new baseline is still paginating the old host state stays untouched (no flash of empty)");
   assert.equal(h.notifications, 0, "no partial/empty state is published before the new generation commits");
-  assert.equal(directory.isHostLive("h1"), true);
+  assert.equal(directory.isHostLive("h1"), false, "R140 R2: a new silent-reconnect generation is not authoritative until every page commits");
+  assert.equal(directory.hasSubscription("h1"), true, "R140 R2: the subscription is still held and staged pages stay atomic");
+  assert.equal(directory.liveHostIds.has("h1"), false, "R140 R2: liveHostIds exposes committed authoritative hosts only");
   assert.equal(host.records.length, 1);
 
   pendingPages[0].resolve(pendingPages[0].response);
@@ -862,7 +864,9 @@ test("R101 first load without any complete baseline: pages stay incremental and 
   await clock.runNext();
   await flush();
   assert.equal(host.records.length, 2);
-  assert.equal(directory.isHostLive("h1"), true, "the first-load retry is live while showing pages incrementally");
+  assert.equal(directory.isHostLive("h1"), false, "R140 R2: the first-load retry incrementally displays pages but is not authoritative before every page commits");
+  assert.equal(directory.hasSubscription("h1"), true, "R140 R2: the retry subscription is held while later pages arrive");
+  assert.equal(directory.liveHostIds.has("h1"), false);
   assert.deepEqual(stateIds(directory), ["a1", "a2"], "the retry first page is applied immediately; no atomic staging is required before any complete baseline exists");
   assert.equal(pendingPages.length, 1);
   assert.ok(pendingPages[0].response.entries.length === 2);

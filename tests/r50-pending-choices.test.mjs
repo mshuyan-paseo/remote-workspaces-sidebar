@@ -39,10 +39,10 @@ function card(over = {}) {
     ...over,
   };
 }
-function doc(over = {}) {
+function doc(over = {}, agentId = "agent-1") {
   return {
     version: 1,
-    agentId: "agent-1",
+    agentId,
     nextSeq: 2,
     archivedAt: null,
     updatedAt: NOW - 60_000,
@@ -53,8 +53,26 @@ function doc(over = {}) {
 function metadataWith(docValue) {
   return { [KEY]: docValue };
 }
+// R140 R1: session-workbench choices docs are owner-scoped. Older R50
+// authority/timer tests below exercise other fields with the historical
+// default fixture owner "agent-1"; stamp that sentinel to the snapshot's own
+// id so those fixtures remain valid owned docs. Explicit non-default owners
+// are never rewritten (foreign-owner rejection is covered by R140 R1 tests).
+function ownedMetadataFor(id, metadata) {
+  if (typeof id !== "string" || id.length === 0) return metadata;
+  if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) return metadata;
+  if (!Object.prototype.hasOwnProperty.call(metadata, KEY)) return metadata;
+  try {
+    const docValue = metadata[KEY];
+    if (typeof docValue !== "object" || docValue === null || Array.isArray(docValue)) return metadata;
+    if (docValue.agentId !== "agent-1" || id === "agent-1") return metadata;
+    return { ...metadata, [KEY]: { ...docValue, agentId: id } };
+  } catch {
+    return metadata;
+  }
+}
 function completeAgent(id, extra = {}) {
-  return {
+  const agent = {
     id,
     status: "running",
     updatedAt: iso(NOW),
@@ -67,13 +85,15 @@ function completeAgent(id, extra = {}) {
     archivedAt: null,
     background: false,
     title: id,
-    metadata: metadataWith(doc()),
+    metadata: metadataWith(doc({}, id)),
     ...extra,
   };
+  agent.metadata = ownedMetadataFor(id, agent.metadata);
+  return agent;
 }
 /** Real public light snapshot fed through the plugin's own encode/decode projection. */
 function lightAgent(hostId, workspaceId, id, extra = {}) {
-  return {
+  const agent = {
     ref: agentRef(hostId, id),
     hostId,
     workspace: wsRef(hostId, workspaceId),
@@ -99,6 +119,8 @@ function lightAgent(hostId, workspaceId, id, extra = {}) {
     metadata: {},
     ...extra,
   };
+  agent.metadata = ownedMetadataFor(id, agent.metadata);
+  return agent;
 }
 function toRows(agents) {
   return agents.map((agent) => {
@@ -123,7 +145,10 @@ test("R50 contract: metadata key and hasPendingUserChoices defensive document va
   wireDocValidation();
   const pending = official.hasPendingUserChoices;
   assert.equal(pending(completeAgent("ok"), NOW), true, "one unsubmitted, unresolved, unexpired card is pending");
-  assert.equal(pending(completeAgent("ok", { metadata: metadataWith(doc({ archivedAt: undefined })) }), NOW), true, "archivedAt == null accepts null/undefined");
+  // R140 R1: strict workbench v0.7.4 schema — archivedAt is a required
+  // nullable nonnegative integer; only explicit null means "not archived".
+  assert.equal(pending(completeAgent("ok", { metadata: metadataWith(doc({ archivedAt: null })) }), NOW), true, "archivedAt === null is active");
+  assert.equal(pending(completeAgent("ok", { metadata: metadataWith(doc({ archivedAt: undefined })) }), NOW), false, "archivedAt undefined fails the strict schema (fail-closed)");
 
   // Complete snapshot shape and metadata container.
   for (const [name, value] of [
@@ -157,7 +182,7 @@ test("R50 contract: metadata key and hasPendingUserChoices defensive document va
     ["doc boolean", true],
     ["doc array", [doc()]],
   ]) assert.equal(pending(completeAgent("a", { metadata: metadataWith(value) }), NOW), false, `${name} is not a document object`);
-  for (const archivedAt of [0, 1, NOW - 1, NOW, iso(NOW), "archived"]) {
+  for (const archivedAt of [0, 1, NOW - 1, NOW, iso(NOW), "archived", undefined, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.equal(pending(completeAgent("a", { metadata: metadataWith(doc({ archivedAt })) }), NOW), false, `archivedAt=${String(archivedAt)} is archived, never pending`);
   }
 
@@ -177,7 +202,9 @@ test("R50 contract: metadata key and hasPendingUserChoices defensive document va
     ["array card", { a: [card()] }],
     ["array-valued cards mixed with a real pending card", { bad: [card()], good: card() }],
   ]) {
-    assert.equal(pending(completeAgent("a", { metadata: metadataWith(doc({ cards })) }), NOW), name.includes("mixed"), `${name}: damaged entries are skipped defensively`);
+    // R140 R1: ANY malformed card rejects the whole document, including a
+    // valid pending card mixed with a damaged sibling (no loose per-card scan).
+    assert.equal(pending(completeAgent("a", { metadata: metadataWith(doc({ cards })) }), NOW), false, `${name}: any damaged entry rejects the whole document`);
   }
   const throwingCards = { get x() { throw new Error("damaged cards"); } };
   assert.equal(pending(completeAgent("a", { metadata: metadataWith({ archivedAt: null, cards: throwingCards }) }), NOW), false, "a throwing cards getter degrades instead of crashing");
@@ -206,7 +233,7 @@ test("R50 contract: metadata key and hasPendingUserChoices defensive document va
     const value = official.hasPendingUserChoices(completeAgent("a", { metadata: metadataWith(doc({ cards: { c: card(cardOverride) } })) }), NOW);
     assert.equal(value, expected, `${name}: expected ${expected}`);
   }
-  assert.equal(pending(completeAgent("a", { metadata: metadataWith(doc({ cards: { a: card({ submission: {} }), b: card({ resolved: { at: NOW, reason: "withdrawn" } }) } })) }), NOW), false, "all cards submitted/resolved is not pending");
+  assert.equal(pending(completeAgent("a", { metadata: metadataWith(doc({ cards: { a: card({ cardId: "a", submission: { action: "submit", selectedIds: ["yes"], messageId: "m", submittedAt: NOW, sendFailed: false } }), b: card({ cardId: "b", resolved: { at: NOW, reason: "withdrawn" } }) } })) }), NOW), false, "all cards validly submitted/resolved is not pending");
   assert.equal(pending(completeAgent("a", { metadata: metadataWith(doc({ cards: { a: card({ expiresAt: NOW }), b: card() } })) }), NOW), true, "one expired card does not hide another active pending card");
 
   // Session-level guards: archived or closed snapshots never count.
@@ -231,11 +258,14 @@ test("R50 contract: earliestExpiresAt is the smallest expiry among active pendin
     expiredEarlier: card({ cardId: "expired", expiresAt: NOW - 1000 }),
     later: card({ cardId: "later", expiresAt: NOW + 9000 }),
     earliest: card({ cardId: "earliest", expiresAt: NOW + 4000 }),
-    corruptLater: card({ cardId: "corrupt", expiresAt: "soon" }),
   };
   const snap = completeAgent("multi", { metadata: metadataWith(doc({ cards })) });
   assert.deepEqual(status(snap, NOW), { pending: true, count: 2, earliestExpiresAt: NOW + 4000 });
-  assert.equal(earliest(snap, NOW), NOW + 4000, "submitted/resolved/expired/corrupt cards never drive the timer");
+  assert.equal(earliest(snap, NOW), NOW + 4000, "valid submitted/resolved/expired cards never drive the timer");
+  // R140 R1: a corrupt sibling card invalidates the whole document instead
+  // of being skipped while other cards still drive the timer.
+  const corruptMixed = completeAgent("multi", { metadata: metadataWith(doc({ cards: { ...cards, corruptLater: card({ cardId: "corrupt", expiresAt: "soon" }) } })) });
+  assert.equal(earliest(corruptMixed, NOW), null, "malformed mixed document drives no timer");
   const atBoundary = NOW + 4000;
   assert.deepEqual(status(snap, atBoundary), { pending: true, count: 1, earliestExpiresAt: NOW + 9000 }, "the earliest expiry leaves exactly at expiresAt === now");
   assert.deepEqual(status(snap, NOW + 9000), { pending: false, count: 0, earliestExpiresAt: null }, "all expired means no timer");
@@ -283,10 +313,10 @@ test("R50 model: every official bucket is promoted to needs_input while pending 
 
     // Clearing conditions restore exactly the original official bucket.
     const clears = {
-      "submission sendFailed:true": { ...complete, metadata: metadataWith(doc({ cards: { c: card({ submission: { action: "submit", selectedIds: ["yes"], messageId: "m", submittedAt: NOW, sendFailed: true } }) } })) },
-      "resolved withdrawn": { ...complete, metadata: metadataWith(doc({ cards: { c: card({ resolved: { at: NOW, reason: "withdrawn" } }) } })) },
-      "expired at now": { ...complete, metadata: metadataWith(doc({ cards: { c: card({ expiresAt: NOW }) } })) },
-      "doc archived": { ...complete, metadata: metadataWith(doc({ archivedAt: NOW })) },
+      "submission sendFailed:true": { ...complete, metadata: metadataWith(doc({ cards: { c: card({ cardId: "c", submission: { action: "submit", selectedIds: ["yes"], messageId: "m", submittedAt: NOW, sendFailed: true } }) } }, "agent-x")) },
+      "resolved withdrawn": { ...complete, metadata: metadataWith(doc({ cards: { c: card({ cardId: "c", resolved: { at: NOW, reason: "withdrawn" } }) } }, "agent-x")) },
+      "expired at now": { ...complete, metadata: metadataWith(doc({ cards: { c: card({ cardId: "c", expiresAt: NOW }) } }, "agent-x")) },
+      "doc archived": { ...complete, metadata: metadataWith(doc({ archivedAt: NOW }, "agent-x")) },
     };
     for (const [clearName, clearedComplete] of Object.entries(clears)) {
       const [restored] = sessionModel.decorateSessionStates([row], new Map([[official.agentStateKey("h1", "agent-x"), clearedComplete]]), undefined, NOW);
@@ -537,18 +567,18 @@ test("R50 directory: one lightweight expiry timer re-evaluates at earliest pendi
   assert.deepEqual(clock.pendingDelays(), [5000], "one single timer is armed for the earliest active pending expiry");
 
   // A later live upsert introduces an earlier expiry and replaces the same single timer.
-  const bUntil3000 = { ...agentB, updatedAt: iso(NOW + 10), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 3000 }) } })) };
+  const bUntil3000 = { ...agentB, updatedAt: iso(NOW + 10), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 3000 }) } }, "b")) };
   host.pushUpsert(bUntil3000);
   assert.deepEqual(clock.pendingDelays(), [3000], "earliest expiry wins and the previous timer is cleared");
   assert.equal(clock.pendingCount(), 1, "still exactly one pending-choice timer");
 
   // Resolving B re-arms for A only.
-  const bResolved = { ...bUntil3000, updatedAt: iso(NOW + 20), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 3000, resolved: { at: NOW + 20, reason: "answered_in_chat" } }) } })) };
+  const bResolved = { ...bUntil3000, updatedAt: iso(NOW + 20), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 3000, resolved: { at: NOW + 20, reason: "answered_in_chat" } }) } }, "b")) };
   host.pushUpsert(bResolved);
   assert.deepEqual(clock.pendingDelays(), [5000], "resolved card no longer drives the timer");
 
   // Reintroduce B pending with an earlier expiry, then let time pass without any agent_update.
-  const bPendingAgain = { ...agentB, updatedAt: iso(NOW + 30), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 2000 }) } })) };
+  const bPendingAgain = { ...agentB, updatedAt: iso(NOW + 30), metadata: metadataWith(doc({ cards: { b: card({ cardId: "b", expiresAt: NOW + 2000 }) } }, "b")) };
   host.pushUpsert(bPendingAgain);
   assert.deepEqual(clock.pendingDelays(), [2000]);
   assert.equal(official.hasPendingUserChoices(directory.states.get(official.agentStateKey("h1", "b")), NOW + 2000), false, "at the boundary B is expired");

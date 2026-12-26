@@ -2,6 +2,19 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased（242-RWS-r140，基于 `v0.12.9`；仅功能分支 `feat/r140-242-audit-fixes`，未发版）
+
+### 242-A2 全量深审 R1~R7 一次性根治（2026-12-26，版本号保持 `0.12.9`）
+
+- **R1 必修跨插件契约**：`client/official-agent-state.ts` 的 choices 单一读取入口改为与 `session-workbench v0.7.4` `choicesDocSchema/storedChoiceCardSchema` 对齐的严格整档校验，并强制 `doc.agentId === 当前快照agent.id`；完整快照、light `encodeSessionGroup` 摘要、目录单一到期定时器三处同源 fail-closed，任一坏卡、未知字段、缺必填或串属文档整档归零，根治持久幻影橙与幻影定时器。新增 Zod 全字段差分、串属/混合坏卡/合法到期重算回归。
+- **R2 退避重试权威竞态**：`OfficialAgentStateDirectory` 将 `HostConnection` 拆为 `subscriptionOpen`（订阅已持有，可收实时更新）与 `baselineAuthoritative`（本代全部分页成功提交后才权威）；`liveHostIds/isHostLive` 与待确认权威判定只认后者。多页退避重试首页暂存期间，较新的 light 提交/撤回仍胜出，旧完整 pending 不再压回幻影橙；后续页挂起/失败两分支、重试再成功与原有 R101 代际/原子/dispose 语义回归全绿。
+- **R3 粗指针触控热区**：`client/anchor-menu.tsx#AnchorMenuItem` 与 `client/host-tree-view.tsx` 的搜索清空、全部折叠/展开、`ToolbarChip`、项目头新建/操作按钮在 coarse 指针下均为真实 ≥44×44 命中盒；桌面细指针保持原紧凑尺寸。真实 Chromium/Edge 在 390px 宽 `hasTouch` 粗指针下逐控件测 `getBoundingClientRect` ≥44、零横向溢出、零重叠、真实点击可用，1280px 细指针锁定保持紧凑。
+- **R4 文档现时态**：`REQUIREMENTS.md` active `REQ-05` 第 3 条改写为 r6 纯 `Modal` portal 与 `AnchorCompactButton` SM 28/12/12/粗指针 44 的现行契约（r4 行内占位只保留在变更记录）；本文件 v0.12.6 派单 186 条过期“顶部 `## Unreleased`”指针修正为实际 `v0.12.7` 条目。
+- **R5 目标模式显示对齐灵动岛**：新增纯只读 `client/session-workbench-goal.ts`，复用 `paseo-island-reporter` 的 `readActiveUnstalledGoal` 口径；`decorateSessionStates` 仅将官方 `attention`/`done`+idle 的活跃未停 `session-workbench-goal` 叠加为运行中，绝不覆盖 `needs_input/failed/waiting/running`，paused/终态受阻/stalled/超 1h 宽限孤立 retryPlan/超 30s 确认窗口意图均不误标；light wire 仅携带紧凑事实并在渲染时钟重算。
+- **R6 清空标题校验**：重命名输入全选删除清空后正常显示「会话标题不能为空。」，保存禁用且 Enter 零请求；真实浏览器 R67 用例新增断言。
+- **R7 环境声明**：`package.json` 仅新增 `engines.node >=22.15.0`（版本仍 `0.12.9`、依赖与 lock 未动）；`OVERVIEW.md` 与 `RELEASING.md` 明示最低 Node 与推荐/实测 Node 24。
+- **验证**：先红后绿；`tests/r140-audit-fixes.test.mjs` 8 条 + 真实浏览器 R140 R3/R67 R6 2 条。证据在仓外 `artifacts/work-242-rws-r140/`（不入 Git）。
+
 ## v0.12.9（2026-12-25）
 
 ### 派单 240-H / R98 共享脱敏母版同步与契约适配（目标版本 v0.12.9，2026-12-25）
@@ -74,7 +87,7 @@
 
 ## v0.12.6（2026-12-24）
 
-### 派单 186：R73 紧凑微折叠空闲行 + R50 侧边栏统一橙色待确认（基于 `v0.12.5` `a5d246a`；开发阶段在功能分支 `feat/r50-pending-and-r73-idle-row` 以 0.12.5 开发，随后已正式发布 `v0.12.6` `97d0234`；派单 207-B 修复见顶部 `## Unreleased`）
+### 派单 186：R73 紧凑微折叠空闲行 + R50 侧边栏统一橙色待确认（基于 `v0.12.5` `a5d246a`；开发阶段在功能分支 `feat/r50-pending-and-r73-idle-row` 以 0.12.5 开发，随后已正式发布 `v0.12.6` `97d0234`；派单 207-B 修复已随 `v0.12.7` 发布，见本文件 `## v0.12.7` 的派单 207-B 条目）
 
 - **R73（REQ-12）空闲切换入口由文字按钮改为贴合树结构的紧凑微折叠行**：新增纯函数模块 `client/idle-toggle-presentation.ts`，`client/host-tree-view.tsx` 新增 `IdleToggleRow` 取代空闲位的 `QuietTextButton`。可见文案折叠态只写 `N 个空闲`、展开态写 `收起空闲`，旧 `查看全部 (N 个空闲)` 从 DOM 与无障碍名彻底移除；无障碍名保留完整动作与数量 `展开 N 个空闲会话` / `收起 N 个空闲会话`，并输出 `accessibilityState.expanded`。左侧在与会话状态图标列完全相同的顶层 `paddingLeft` 与 `rowGlyphBoxSize(fs)` 图标槽内居中放置淡灰小箭头（折叠 `▸` ChevronRight、展开 `▾` ChevronDown，静止 `theme.colors.foregroundMuted`，绝不使用 accent 绿或亮色），紧跟更小号（设计 `fs(10)`、默认宿主实际 11px）`foregroundMuted` 常规 400 文案，左缘与会话标题列一致；透明底无边框，悬停/按下仅以微弱中性 `surface2` 与 `foreground` 反馈并即时恢复。桌面行高收紧为 24px（旧 28px），粗指针保持 ≥44px 触控热区；活跃+空闲混合工作区与全空闲工作区统一同一组件与几何；1280 与 390（浅/深）真实 Chromium 像素级验证图标槽左缘/中心/实际箭头中心、标题列、引导线贯穿、块后 6px 间距、无横向溢出及真实 ▸/▾ 点击切换。`显示更多`、搜索标题命中例外与 attention 五条分页语义不变。
 - **R50（REQ-13）侧边栏只读官方完整快照的待确认元数据并统一显橙**：`OfficialAgentSnapshot` 补充只读 `metadata`；`client/official-agent-state.ts` 严格按 `session-workbench` 唯一权威契约新增 `SESSION_WORKBENCH_CHOICES_METADATA_KEY = "session-workbench-choices"`、`pendingUserChoicesStatus`、`hasPendingUserChoices(complete, now)`、`earliestPendingUserChoicesExpiresAt`——仅非归档、非 `closed` 会话；metadata 自有该键且文档/`cards` 为记录；`doc.archivedAt == null`；卡片仅当 `submission == null && resolved == null && typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > now` 才待确认；缺失/损坏/数组/错误类型/原型继承/抛异常 getter 全部 fail-closed。`client/session-model.ts#decorateSessionStates` 以同一评估时钟 `nowMs`（`buildSessionIndex` 透传）把待确认顶层会话提升为官方最高优先级 `needs_input` 橙色警告 `AlertCircle` 与「需处理」无障碍，不新造第七态；`summarizeSessions` 的活跃分子、`leadKind`、`running/idle` 自动按有效桶重算，native done 被提升后自动进入默认展开列表。

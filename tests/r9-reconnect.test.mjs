@@ -504,7 +504,8 @@ test("reconnect-red: pagination response never overwrites a same-updatedAt realt
   directory.setOnlineHosts(["h1"]);
   await flush();
   assert.ok(releasePage, "second page response is captured but still pending");
-  assert.equal(directory.isHostLive("h1"), true);
+  assert.equal(directory.isHostLive("h1"), false, "R140 R2: first-load retry is not authoritative until its pending cursor page commits");
+  assert.equal(directory.hasSubscription("h1"), true);
   assert.equal(host.activeRecord !== null, true);
 
   // Realtime update after subscription establishment: same updatedAt as page snapshot but waitingOn differs.

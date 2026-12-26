@@ -2,6 +2,8 @@
 
 日常开发使用 `dev`。GitHub 默认分支始终保持 `main`，Paseo 从该分支的 HEAD 获取更新。
 
+> **Node 工具链（R140 R7）**：本仓库的开发、测试与发布脚本要求 **Node.js `>=22.15.0`**（`package.json` 的 `engines.node`）。`npm test` 中的 `test:ui-structure` 直接使用 Node 原生 type stripping（`--experimental-strip-types`）及 `module.registerHooks` 装载 `.ts` 用例，低于 22.15（例如本机默认 PATH 的 Node 20）会在选项解析阶段直接失败；请勿为此降级或改写仓库脚本。推荐并已实测 **Node 24**（本机 `D:\software\dsh-node24\node.exe`，`v24.24.0`；执行 `npm`/`node` 前把该目录前置到 `PATH`）。Paseo 运行时加载的是已打包插件，不受开发机 Node 20 默认 PATH 直接影响，但复现本文件门禁与发布自检必须使用受支持版本。
+
 发布前后在干净的 `dev` 上运行以下门禁：`npm ci`、`npm test`、`npm run typecheck`、`node --test scripts/release-selftest.mjs`，以及跨端 DOM 静态检查 `git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" client/ index.client.tsx`（必须 0 命中）。
 
 1. 获取远端状态，确认 `dev` 已同步且本机 `main` 等于远端 `main`，然后运行上述门禁。

@@ -9,6 +9,13 @@ export { type AnchorRect, computePopoverPosition } from "./anchor-position.ts";
 
 /** Viewport margin kept in sync with computePopoverPosition's default. */
 const VIEWPORT_MARGIN = 8;
+/** Coarse-pointer (touch) minimum real hit target, identical to host-tree-view. */
+const TOUCH_TARGET_SIZE = 44;
+
+function isCoarsePointer(): boolean {
+  const media = (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
+  return Platform.OS !== "web" || Boolean(media?.call(globalThis, "(pointer: coarse)").matches);
+}
 
 export function AnchorMenu({
   anchor,
@@ -129,6 +136,7 @@ export function AnchorMenuItem({
   onPress: () => void;
 }) {
   const fs = useScaleSize();
+  const coarse = isCoarsePointer();
   return (
     <Pressable
       accessibilityRole="menuitem"
@@ -141,7 +149,9 @@ export function AnchorMenuItem({
           flexDirection: "row",
           alignItems: "center",
           gap: 8,
-          minHeight: 32,
+          // R140 R3: desktop stays compact at 32px; coarse-pointer touch
+          // devices get a real >=44px menu-item hit target.
+          minHeight: coarse ? TOUCH_TARGET_SIZE : 32,
           paddingHorizontal: 8,
           paddingVertical: 5,
           borderRadius: 6,
@@ -201,8 +211,7 @@ export function AnchorCompactButton({
   // desktop: pointer minHeight 28, horizontal padding spacing[3]=12, 1px solid
   // border, sm label 12px/500. Touch keeps the required 44px hit height.
   // Heights are minimums, never fixed: labels may wrap and grow.
-  const media = (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
-  const coarsePointer = Platform.OS !== "web" || Boolean(media?.call(globalThis, "(pointer: coarse)").matches);
+  const coarsePointer = isCoarsePointer();
   const minHeight = coarsePointer ? 44 : 28;
   const paddingHorizontal = 12;
   const fs = useScaleSize();

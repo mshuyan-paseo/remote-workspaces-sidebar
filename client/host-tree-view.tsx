@@ -1595,6 +1595,12 @@ function ProjectSectionFrame({
 function RealProjectSection(props: ProjectSectionProps) {
   const { section, hostOnline, theme, navigation, onOpenProjectMenu } = props;
   const fs = useScaleSize();
+  const coarse = isCoarsePointer();
+  // R140 R3: project header +/… controls stay compact on fine pointers and
+  // become real 44x44 hit targets on coarse-pointer touch devices.
+  const headerActionStyle = coarse
+    ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center" as const, justifyContent: "center" as const, padding: 4, borderRadius: 4 }
+    : { padding: 4, borderRadius: 4 };
   const menuTriggerRef = useRef<View>(null);
   const project = useProject(section.projectRef);
   if (!project) return null;
@@ -1616,7 +1622,7 @@ function RealProjectSection(props: ProjectSectionProps) {
               accessibilityLabel={`在 ${displayName} 新建工作区`}
               onPress={() => navigation.openProject(section.projectRef)}
               hitSlop={6}
-              style={{ padding: 4, borderRadius: 4 }}
+              style={headerActionStyle}
             >
               <Icon name="Plus" size={fs(13)} color={theme.colors.foregroundMuted} />
             </Pressable>
@@ -1631,7 +1637,7 @@ function RealProjectSection(props: ProjectSectionProps) {
                 )
               }
               hitSlop={6}
-              style={{ padding: 4, borderRadius: 4 }}
+              style={headerActionStyle}
             >
               <Icon name="MoreHorizontal" size={fs(13)} color={theme.colors.foregroundMuted} />
             </Pressable>
@@ -2603,7 +2609,10 @@ function SessionPopoverMenu({
           heading="重命名会话"
           draft={action.draft}
           placeholder="输入新的会话标题"
-          error={errorMessage ?? (renameState.error && action.draft.length > 0 ? renameState.error : null)}
+          // R140 R6: a fully cleared draft is an ordinary invalid form value;
+          // show its "会话标题不能为空。" validation error like whitespace-only
+          // drafts instead of hiding it while merely disabling Save.
+          error={errorMessage ?? renameState.error}
           theme={theme}
           busy={busy || outcomeUnknown}
           onChange={(text) => onChangeAction({ ...action, draft: text })}
@@ -2904,6 +2913,7 @@ export function HostTreeSidebarView({
   theme,
   layout,
 }: PluginSidebarViewProps) {
+  const coarse = isCoarsePointer();
   const hosts = useHosts();
   const settings = useSettings(hostTreePreferences);
   const toast = useToast();
@@ -3451,6 +3461,9 @@ export function HostTreeSidebarView({
               accessibilityLabel="清空搜索"
               onPress={() => updateSearchQuery("")}
               hitSlop={6}
+              style={coarse
+                ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center" }
+                : undefined}
             >
               <Icon name="X" size={fs(13)} color={theme.colors.foregroundMuted} />
             </Pressable>
@@ -3512,7 +3525,9 @@ export function HostTreeSidebarView({
                     collapsed: !allCollapsed,
                   })
             }
-            style={{ marginLeft: "auto", padding: 4 }}
+            style={coarse
+              ? { marginLeft: "auto", minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center", padding: 4 }
+              : { marginLeft: "auto", padding: 4 }}
           >
             <Icon
               name={allCollapsed ? "ChevronsDownUp" : "ChevronsUpDown"}
@@ -3712,6 +3727,7 @@ function ToolbarChip({
   onPress: () => void;
 }) {
   const fs = useScaleSize();
+  const coarse = isCoarsePointer();
   return (
     <Pressable
       accessibilityRole="button"
@@ -3720,6 +3736,11 @@ function ToolbarChip({
       style={{
         paddingHorizontal: 8,
         paddingVertical: 3,
+        // R140 R3: coarse pointers get a real >=44x44 chip target; desktop
+        // keeps the compact 22px-ish toolbar geometry unchanged.
+        ...(coarse
+          ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center" as const, justifyContent: "center" as const }
+          : {}),
         borderRadius: 5,
         borderWidth: 1,
         // R70: selection is a calm neutral layer — surface2 fill + soft border

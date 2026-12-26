@@ -10,6 +10,18 @@ Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个�
 
 本仓是组 B 独立仓：`shared/private-text-redaction.ts`（190,312 字节，SHA-256 `28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`）已对齐经 R90 原子晋升的 R98 母版，向量夹具保持 560 条（`dcb110af…`）。R98 按隐私优先允许分号续接的空格路径：`tests/redaction-regression.test.mjs:16`（D144-N）中原样例的 `; custom failure at ` 紧夹在两条空格路径之间，随路径跨度整体遮为 `[路径已隐藏]`；仍保留 `操作失败：failed to launch`、`PGPASSWORD=[redacted]`、`rejected`、`[路径已隐藏]`、零泄露、≤300 限长与幂等断言，并新增独立非邻近诊断正控。`tests/redaction-regression.test.mjs:335`（228-M SDK logger）对象参数模式 `{"probe":"~"}` 断言不变；纯消息模式因 R98 将 `{}` 纳入合法路径字符，`{}` 并入前面的路径归一/隐藏跨度，期望同步为 `[sdk:error] diagnostic probe ${expected}`，全部路径零泄露断言保持。业务源码零改动，版本历史见根目录 `CHANGELOG.md`（本仓唯一版本历史源）。
 
+### 242-A2 全量深审 R1~R7 根治（242-RWS-r140，2026-12-26，功能分支 `feat/r140-242-audit-fixes`）
+
+基于 `v0.12.9` `e59f603` 的仓外隔离克隆一次性根治 242-A2 检出的全部 7 项，版本保持 `0.12.9`、未发版、未改动 `main`/`dev`/tag、未安装或重载线上插件、未改共享脱敏母版/向量/`package-lock.json`/`paseo-plugin.json`：
+
+- **R1 严格待确认契约**（`client/official-agent-state.ts`）：`readPendingChoiceExpiries` 成为完整快照、light `encodeSessionGroup` 摘要与目录单一到期定时器的唯一解析入口；整档按 `session-workbench v0.7.4` 的 choices schema 严格校验（版本/字段/边界/嵌套卡/未知键/`delivery` 一致性）并强制 `doc.agentId === 当前快照 id`，任一坏卡或串属整档 fail-closed 归零，不再逐卡宽松跳过，杜绝持久幻影橙。
+- **R2 权威基线拆分**（`client/official-agent-state.ts`）：`HostConnection` 以 `subscriptionOpen` 表示订阅已持有（`hasSubscription`）、`baselineAuthoritative` 表示本代全部 cursor 页已成功并原子提交（`isHostLive/liveHostIds` 及 R50 权威判定只认它）。退避重试首页暂存期间旧完整基线只作兜底，较新 light 提交/撤回继续胜出；后续页失败丢弃暂存并推进退避，下一轮全量成功才恢复权威。R101 代际隔离、实时优先、dispose 重入与原子重建保持不变。
+- **R3 粗指针热区**（`client/anchor-menu.tsx`、`client/host-tree-view.tsx`）：coarse 指针下 `AnchorMenuItem`、搜索清空、全部折叠/展开、`ToolbarChip` 五个视图/排序胶囊、项目头新建/操作按钮统一为真实 ≥44×44 命中盒；桌面细指针仍保持原紧凑几何。真实 Chromium/Edge 390px 宽粗指针断言逐控件几何 ≥44、零横向溢出/重叠且真实点击可用。
+- **R4 文档实态**：active `REQ-05` 第 3 条已同步为 r6 纯 `Modal` portal 与 `AnchorCompactButton` SM 28/12/12/粗指针 44 的现行验收；r4 行内占位仅保留在需求变更记录。`CHANGELOG.md` v0.12.6 历史条的过期 Unreleased 指针改为指向实际 `v0.12.7` 条目。
+- **R5 目标模式运行中显示**（`client/session-workbench-goal.ts`、`client/session-model.ts`）：新增纯只读目标投影，与 `paseo-island-reporter` 的 `readActiveUnstalledGoal` 口径一致；仅在显示层对官方 `attention` 或 `done` 且会话 idle 的活跃未停 `session-workbench-goal` 叠加 `running`。官方 `needs_input`/`failed`/`waiting`/`running`（含 R50 待确认橙）绝不被覆盖；`paused`、终态受阻、stalled、旧 loop 达到上限、坏意图、超 30s 确认窗口、孤立 retryPlan 超过 1h 宽限均不误标运行。light wire 只携带紧凑 `goalActivity` 事实（不含目标正文等原始文本），在渲染时钟重算，畸形投影 fail-closed。
+- **R6 空标题校验**（`client/host-tree-view.tsx`）：清空重命名输入后不再被 `draft.length>0` 隐藏，正常显示「会话标题不能为空。」，保存禁用且 Enter 不发请求；真实浏览器 R67 回归覆盖。
+- **R7 Node 环境声明**：`package.json` 仅新增 `engines.node: ">=22.15.0"`（`version` 仍 `0.12.9`，依赖/lock 未动）；本文件开发段与 `RELEASING.md` 同步最低版本及推荐/实测 Node 24（`v24.24.0`）。
+
 ## 功能
 
 | 区域 | 能力 |
@@ -110,7 +122,7 @@ node --test scripts/release-selftest.mjs
 git grep -nE "document\.|window\.|localStorage|navigator\.|className=|onClick=" client/ index.client.tsx   # 期望 0 命中
 ```
 
-测试使用 Node 24 原生 type stripping 直接导入 `.ts` 文件，因此被测模块不使用 `enum` 与构造函数参数属性。发布流程见 [RELEASING.md](./RELEASING.md)。
+**Node 工具链（R140 R7）**：`package.json` 已声明 `engines.node >=22.15.0`；本仓 `npm test`（含 `test:ui-structure` 的 `--experimental-strip-types` 与 `module.registerHooks`）要求 Node `>=22.15.0`，推荐并使用实测 **Node 24**（`v24.24.0`，如本机 `D:\software\dsh-node24\node.exe`），不要用默认 PATH 的 Node 20 运行或降级脚本。测试使用 Node 原生 type stripping 直接导入 `.ts` 文件，因此被测模块不使用 `enum` 与构造函数参数属性。Paseo 运行时加载已打包产物，不直接依赖开发机 Node 版本。发布流程见 [RELEASING.md](./RELEASING.md)。
 
 - R9-ui-fix（2026-12-23，v0.12.1，用户手机置顶区截图新报；先于会话重命名单独提交）：有会话 total>0 即画箭头，全空闲展开显示空闲入口（原隐藏提示，v0.12.3已改为可点击查看全部/收起空闲）；展开块箭头列 border 令牌1px引导线+块后6px间距；计数固定列右对齐（34px经字号缩放）使1、3/5、10/25/空槽的…同列。不改图标同列/600/400字重/行高热区；真实Chromium390、1280浅深四组合覆盖。
 

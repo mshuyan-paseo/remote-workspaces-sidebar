@@ -187,15 +187,194 @@ function isChoicesRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// ---------------------------------------------------------------------------
+// R140 R1 — strict session-workbench v0.7.4 choices document contract.
+//
+// The workbench is the writer/authority (`shared/choices.ts` choicesDocSchema
+// + storedChoiceCardSchema and activeChoiceDoc's owner check). The sidebar has
+// no runtime dependency on that plugin (nor on zod), so this is a dependency-
+// free, fail-closed mirror of the stored document schema. ANY malformed field
+// in ANY card rejects the ENTIRE document: no partial card scanning.
+// ---------------------------------------------------------------------------
+const CHOICES_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const CHOICES_ACTION_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const CHOICES_MODES: ReadonlySet<string> = new Set(["multi", "single", "text"]);
+const CHOICES_ACTION_KINDS: ReadonlySet<string> = new Set(["primary", "secondary", "danger"]);
+const CHOICES_DELIVERY_STATES: ReadonlySet<string> = new Set(["pending", "sent", "failed"]);
+const CHOICES_RESOLVE_REASONS: ReadonlySet<string> = new Set(["answered_in_chat", "withdrawn", "superseded"]);
+const CHOICES_DOC_KEYS: ReadonlySet<string> = new Set(["version", "agentId", "nextSeq", "archivedAt", "updatedAt", "cards"]);
+const CHOICES_CARD_KEYS: ReadonlySet<string> = new Set([
+  "cardId", "inputKey", "title", "hint", "detail", "mode", "allowNote", "notePlaceholder", "noteRequired",
+  "groups", "items", "actions", "createdAt", "expiresAt", "submission", "resolved",
+]);
+const CHOICES_GROUP_KEYS: ReadonlySet<string> = new Set(["id", "label"]);
+const CHOICES_ITEM_KEYS: ReadonlySet<string> = new Set([
+  "id", "label", "description", "recommended", "detail", "groupId", "defaultChecked",
+]);
+const CHOICES_ACTION_KEYS: ReadonlySet<string> = new Set(["id", "label", "kind", "submitsSelections"]);
+const CHOICES_SUBMISSION_KEYS: ReadonlySet<string> = new Set([
+  "action", "selectedIds", "note", "messageId", "submittedAt", "sendFailed", "delivery",
+]);
+const CHOICES_RESOLVED_KEYS: ReadonlySet<string> = new Set(["at", "reason", "note"]);
+
+function isOwnRecord(value: unknown): value is Record<string, unknown> {
+  return isChoicesRecord(value);
+}
+
+function hasOnlyOwnKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+  for (const key of Object.keys(record)) if (!allowed.has(key)) return false;
+  return true;
+}
+
+function hasOwn(record: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function isBoundedString(value: unknown, min: number, max: number): value is string {
+  return typeof value === "string" && value.length >= min && value.length <= max;
+}
+
+/** Zod `z.string().trim().min(min).max(max)` checks the trimmed length. */
+function isTrimmedBoundedString(value: unknown, min: number, max: number): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length >= min && trimmed.length <= max;
+}
+
+/** Zod v4 `z.number().int()` accepts safe integers only; nonnegative/positive add the sign bound. */
+function isChoicesInt(value: unknown, min: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min;
+}
+
+function isValidChoiceGroup(value: unknown): boolean {
+  if (!isOwnRecord(value)) return false;
+  if (!hasOnlyOwnKeys(value, CHOICES_GROUP_KEYS)) return false;
+  if (!hasOwn(value, "id") || !hasOwn(value, "label")) return false;
+  return typeof value.id === "string" && CHOICES_ID_RE.test(value.id) && isTrimmedBoundedString(value.label, 1, 80);
+}
+
+function isValidChoiceItem(value: unknown): boolean {
+  if (!isOwnRecord(value)) return false;
+  if (!hasOnlyOwnKeys(value, CHOICES_ITEM_KEYS)) return false;
+  if (!hasOwn(value, "id") || !hasOwn(value, "label")) return false;
+  if (typeof value.id !== "string" || !CHOICES_ID_RE.test(value.id)) return false;
+  if (!isTrimmedBoundedString(value.label, 1, 160)) return false;
+  if (value.description !== undefined && !isTrimmedBoundedString(value.description, 0, 300)) return false;
+  if (value.recommended !== undefined && typeof value.recommended !== "boolean") return false;
+  if (value.detail !== undefined && !isTrimmedBoundedString(value.detail, 0, 600)) return false;
+  if (value.groupId !== undefined && (typeof value.groupId !== "string" || !CHOICES_ID_RE.test(value.groupId))) return false;
+  if (value.defaultChecked !== undefined && typeof value.defaultChecked !== "boolean") return false;
+  return true;
+}
+
+function isValidChoiceAction(value: unknown): boolean {
+  if (!isOwnRecord(value)) return false;
+  if (!hasOnlyOwnKeys(value, CHOICES_ACTION_KEYS)) return false;
+  if (!hasOwn(value, "id") || !hasOwn(value, "label")) return false;
+  if (typeof value.id !== "string" || !CHOICES_ACTION_ID_RE.test(value.id)) return false;
+  if (!isTrimmedBoundedString(value.label, 1, 40)) return false;
+  if (value.kind !== undefined && (typeof value.kind !== "string" || !CHOICES_ACTION_KINDS.has(value.kind))) return false;
+  if (value.submitsSelections !== undefined && typeof value.submitsSelections !== "boolean") return false;
+  return true;
+}
+
+function isValidChoiceSubmission(value: unknown): boolean {
+  if (!isChoicesRecord(value)) return false;
+  if (!hasOnlyOwnKeys(value, CHOICES_SUBMISSION_KEYS)) return false;
+  if (!hasOwn(value, "action") || !hasOwn(value, "selectedIds") || !hasOwn(value, "messageId")
+    || !hasOwn(value, "submittedAt") || !hasOwn(value, "sendFailed")) return false;
+  if (!isBoundedString(value.action, 1, 32)) return false;
+  if (!Array.isArray(value.selectedIds) || value.selectedIds.length > 50) return false;
+  for (let index = 0; index < value.selectedIds.length; index += 1) {
+    if (!isBoundedString(value.selectedIds[index], 1, 32)) return false;
+  }
+  if (value.note !== undefined && !isBoundedString(value.note, 1, 4000)) return false;
+  if (!isBoundedString(value.messageId, 1, 256)) return false;
+  if (!isChoicesInt(value.submittedAt, 0)) return false;
+  if (typeof value.sendFailed !== "boolean") return false;
+  if (value.delivery !== undefined) {
+    if (typeof value.delivery !== "string" || !CHOICES_DELIVERY_STATES.has(value.delivery)) return false;
+    // superRefine: explicit delivery and sendFailed must agree.
+    if (value.sendFailed !== (value.delivery === "failed")) return false;
+  }
+  return true;
+}
+
+function isValidChoiceResolved(value: unknown): boolean {
+  if (!hasOnlyOwnKeys(value as Record<string, unknown>, CHOICES_RESOLVED_KEYS)) return false;
+  const resolved = value as Record<string, unknown>;
+  if (!hasOwn(resolved, "at") || !hasOwn(resolved, "reason")) return false;
+  if (!isChoicesInt(resolved.at, 0)) return false;
+  if (typeof resolved.reason !== "string" || !CHOICES_RESOLVE_REASONS.has(resolved.reason)) return false;
+  if (resolved.note !== undefined && !isBoundedString(resolved.note, 1, 300)) return false;
+  return true;
+}
+
+function isValidStoredChoiceCard(value: unknown): boolean {
+  if (!isChoicesRecord(value)) return false;
+  if (!hasOnlyOwnKeys(value, CHOICES_CARD_KEYS)) return false;
+  for (const key of ["cardId", "inputKey", "title", "groups", "items", "actions", "createdAt", "expiresAt", "submission"]) {
+    if (!hasOwn(value, key)) return false;
+  }
+  if (!isBoundedString(value.cardId, 1, 64)) return false;
+  if (!isBoundedString(value.inputKey, 1, 8000)) return false;
+  if (!isBoundedString(value.title, 1, 120)) return false;
+  if (value.hint !== undefined && !isBoundedString(value.hint, 0, 300)) return false;
+  if (value.detail !== undefined && !isBoundedString(value.detail, 0, 2000)) return false;
+  if (value.mode !== undefined && (typeof value.mode !== "string" || !CHOICES_MODES.has(value.mode))) return false;
+  if (value.allowNote !== undefined && typeof value.allowNote !== "boolean") return false;
+  if (value.notePlaceholder !== undefined && !isBoundedString(value.notePlaceholder, 0, 200)) return false;
+  if (value.noteRequired !== undefined && typeof value.noteRequired !== "boolean") return false;
+  if (!Array.isArray(value.groups) || value.groups.length > 8) return false;
+  for (let index = 0; index < value.groups.length; index += 1) {
+    if (!isValidChoiceGroup(value.groups[index])) return false;
+  }
+  if (!Array.isArray(value.items) || value.items.length > 50) return false;
+  for (let index = 0; index < value.items.length; index += 1) {
+    if (!isValidChoiceItem(value.items[index])) return false;
+  }
+  if (!Array.isArray(value.actions) || value.actions.length < 1 || value.actions.length > 4) return false;
+  for (let index = 0; index < value.actions.length; index += 1) {
+    if (!isValidChoiceAction(value.actions[index])) return false;
+  }
+  if (!isChoicesInt(value.createdAt, 0)) return false;
+  if (!isChoicesInt(value.expiresAt, 0)) return false;
+  if (value.submission !== null && !isValidChoiceSubmission(value.submission)) return false;
+  if (value.resolved !== undefined && value.resolved !== null && !isValidChoiceResolved(value.resolved)) return false;
+  return true;
+}
+
+/** Whole-document schema mirror: unknown keys, missing required fields or one bad card reject everything. */
+function isValidWorkbenchChoicesDoc(doc: Record<string, unknown>): boolean {
+  if (!hasOnlyOwnKeys(doc, CHOICES_DOC_KEYS)) return false;
+  for (const key of ["version", "agentId", "nextSeq", "archivedAt", "updatedAt", "cards"]) {
+    if (!hasOwn(doc, key)) return false;
+  }
+  if (doc.version !== 1) return false;
+  if (!isBoundedString(doc.agentId, 1, 256)) return false;
+  if (!isChoicesInt(doc.nextSeq, 1)) return false;
+  if (doc.archivedAt !== null && !isChoicesInt(doc.archivedAt, 0)) return false;
+  if (!isChoicesInt(doc.updatedAt, 0)) return false;
+  if (!isChoicesRecord(doc.cards)) return false;
+  for (const key of Object.keys(doc.cards)) {
+    if (!isValidStoredChoiceCard(doc.cards[key])) return false;
+  }
+  return true;
+}
+
 /**
  * Shared extraction behind both the complete-snapshot evaluator and the light
  * wire summary. Returns the open cards' finite expiry timestamps, or null when
- * the session is closed/archived or the metadata is malformed (fail-closed).
+ * the session is closed/archived, the document belongs to another agent, or
+ * the whole choices document fails the strict workbench v0.7.4 schema
+ * (fail-closed). Complete snapshots, light encoding and the expiry timer all
+ * enter through this ONE parser.
  */
 function readPendingChoiceExpiries(complete: unknown): number[] | null {
   if (!isChoicesRecord(complete)) return null;
   if (complete.status === "closed") return null;
   if (complete.archivedAt != null) return null;
+  if (typeof complete.id !== "string" || complete.id.length === 0) return null;
   const metadata = complete.metadata;
   if (!isChoicesRecord(metadata)) return null;
   if (!Object.prototype.hasOwnProperty.call(metadata, SESSION_WORKBENCH_CHOICES_METADATA_KEY)) {
@@ -203,16 +382,18 @@ function readPendingChoiceExpiries(complete: unknown): number[] | null {
   }
   const doc = metadata[SESSION_WORKBENCH_CHOICES_METADATA_KEY];
   if (!isChoicesRecord(doc)) return null;
-  if (doc.archivedAt != null) return null;
-  const cards = doc.cards;
-  if (!isChoicesRecord(cards)) return null;
+  if (!isValidWorkbenchChoicesDoc(doc)) return null;
+  // R117 S-01 parity: the document must belong to the current top-level agent.
+  if (doc.agentId !== complete.id) return null;
+  if (doc.archivedAt !== null) return null;
+  const cards = doc.cards as Record<string, unknown>;
   const expiries: number[] = [];
   for (const card of Object.values(cards)) {
-    if (!isChoicesRecord(card)) continue;
-    if (card.submission != null) continue;
+    if (!isChoicesRecord(card)) return null;
+    if (card.submission !== null) continue;
     if (card.resolved != null) continue;
     const expiresAt = card.expiresAt;
-    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) continue;
+    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null;
     expiries.push(expiresAt);
   }
   return expiries;
@@ -236,12 +417,15 @@ function pendingStatusFromExpiries(expiries: readonly number[], now: number): Pe
  * Pure, fail-closed evaluation of the session-workbench choices document inside
  * one complete PaseoAgent snapshot at `now`:
  *   - only non-archived, non-closed sessions are eligible;
- *   - metadata[key] / doc / doc.cards must be record objects;
- *   - doc.archivedAt == null (a non-null archivedAt means archived -> never pending);
- *   - a card is pending iff submission == null && resolved == null &&
- *     typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > now.
- * Malformed values, prototype-inherited keys and throwing getters degrade to the
- * empty status instead of crashing a render.
+ *   - the whole metadata[key] document must satisfy the strict
+ *     session-workbench v0.7.4 choicesDocSchema (all cards, unknown keys,
+ *     required fields, bounds and delivery/sendFailed consistency);
+ *   - doc.agentId must equal the current snapshot's own agent id;
+ *   - doc.archivedAt must be null (a non-null archivedAt means archived -> never pending);
+ *   - a card is pending iff submission === null && resolved == null &&
+ *     expiresAt (safe nonnegative integer per schema) > now.
+ * Any malformed/foreign document yields the empty status; throwing getters
+ * degrade instead of crashing a render.
  */
 export function pendingUserChoicesStatus(complete: unknown, now: number): PendingUserChoicesStatus {
   try {
@@ -365,8 +549,16 @@ interface HostConnection {
   readonly hostId: string;
   generation: number;
   stopped: boolean;
-  /** True only while this connection holds a live subscription; invalid/failed connections are false. */
-  live: boolean;
+  /**
+   * R140 R2: subscription held is NOT the same thing as an authoritative
+   * baseline. `subscriptionOpen` is true while this connection owns a live
+   * subscription and may receive realtime updates. `baselineAuthoritative` is
+   * true ONLY after every cursor page of the CURRENT generation has been read
+   * and committed to `fullStates`; until then the retained older complete
+   * snapshot is merely a fallback that loses to a strictly newer light row.
+   */
+  subscriptionOpen: boolean;
+  baselineAuthoritative: boolean;
   unsubscribe: (() => void) | null;
   subscription: OfficialAgentSubscription | null;
   /**
@@ -474,14 +666,15 @@ export class OfficialAgentStateDirectory {
   get liveHostIds(): ReadonlySet<string> {
     const live = new Set<string>();
     for (const connection of this.hosts.values()) {
-      if (!connection.stopped && connection.live) live.add(connection.hostId);
+      if (!connection.stopped && connection.subscriptionOpen && connection.baselineAuthoritative) live.add(connection.hostId);
     }
     return live;
   }
 
   /** True only while a live subscription is held for this desired online host. */
   hasSubscription(hostId: string): boolean {
-    return this.isHostLive(hostId);
+    const connection = this.hosts.get(hostId);
+    return Boolean(connection && !connection.stopped && connection.subscriptionOpen);
   }
 
   /**
@@ -509,7 +702,7 @@ export class OfficialAgentStateDirectory {
   /** Whether complete snapshots for this host are authoritative right now. */
   isHostLive(hostId: string): boolean {
     const connection = this.hosts.get(hostId);
-    return Boolean(connection && !connection.stopped && connection.live);
+    return Boolean(connection && !connection.stopped && connection.subscriptionOpen && connection.baselineAuthoritative);
   }
 
   subscribe(listener: () => void): () => void {
@@ -642,7 +835,8 @@ export class OfficialAgentStateDirectory {
       hostId,
       generation: 0,
       stopped: false,
-      live: false,
+      subscriptionOpen: false,
+      baselineAuthoritative: false,
       unsubscribe: null,
       subscription: null,
       realtimeAgentIds: new Set<string>(),
@@ -707,9 +901,10 @@ export class OfficialAgentStateDirectory {
   /** Releases transport resources for one actual connection; does not touch desired online state. */
   private stopConnection(connection: HostConnection, notify = true): boolean {
     if (connection.stopped) return false;
-    const wasLive = connection.live;
+    const wasLive = connection.subscriptionOpen || connection.baselineAuthoritative;
     connection.stopped = true;
-    connection.live = false;
+    connection.subscriptionOpen = false;
+    connection.baselineAuthoritative = false;
     connection.generation += 1;
     connection.baselineToken = null;
     const unsubscribe = connection.unsubscribe;
@@ -779,9 +974,11 @@ export class OfficialAgentStateDirectory {
       const subscription = first.subscription;
       if (!subscription) throw new Error(`agents.list subscription missing for ${hostId}`);
       connection.subscription = subscription;
-      // The subscription is now live; snapshots are authoritative. A complete
-      // rebuild is only declared after every page has also been read below.
-      connection.live = true;
+      // R140 R2: the transport subscription is now held and may deliver
+      // realtime updates, but this generation becomes authoritative only after
+      // every cursor page has been read and committed in runBaseline below.
+      connection.subscriptionOpen = true;
+      connection.baselineAuthoritative = false;
       const unsubscribe = subscription.subscribe({
         snapshot: (snapshot) => {
           if (!this.isCurrent(connection, generation)) return;
@@ -813,8 +1010,12 @@ export class OfficialAgentStateDirectory {
         return;
       }
       connection.unsubscribe = unsubscribe;
-      // Validity changed (false→true) even if a snapshot happens to be empty.
-      this.notify();
+      // First loads keep the existing early notification (the subscription is
+      // open and incremental pages follow). A staged rebuild/retry of a host
+      // that already owns a complete baseline publishes only on commit or
+      // failure, so a held-but-uncommitted subscription is never rendered as
+      // authoritative.
+      if (!staged) this.notify();
       // R101 r3: a synchronous onChange/listener may have disposed this directory
       // or replaced/stopped this connection inside notify().
       if (!this.isCurrentBaseline(connection, generation, initialToken)) return;
@@ -847,6 +1048,10 @@ export class OfficialAgentStateDirectory {
     if (!this.isCurrent(connection, generation)) return;
     const token = {};
     connection.baselineToken = token;
+    // R140 R2: a new generation on the same subscription is not authoritative
+    // until its own pagination pass commits; the previous committed baseline
+    // stays in fullStates as the fallback while this flag is false.
+    connection.baselineAuthoritative = false;
     connection.realtimeAgentIds = new Set<string>();
     connection.observedAgentIds = new Set<string>();
     const staged = this.completeBaselineHostIds.has(connection.hostId);
@@ -940,16 +1145,25 @@ export class OfficialAgentStateDirectory {
         pages += 1;
       }
       if (!this.isCurrentBaseline(connection, generation, token)) return;
+      // R140 R2: every page of this generation is now present. Mark authority
+      // only at this point, before the atomic publish/cleanup notification so
+      // subscribers observe the new baseline and its authority together.
+      connection.baselineAuthoritative = true;
+      let published = false;
       if (stagedEntries) {
         // Complete rebuild success: replace the whole host in one atomic publish.
-        this.commitRebaseline(connection, stagedEntries);
+        published = this.commitRebaseline(connection, stagedEntries);
       } else if (connection.sawBaseline) {
         // First complete baseline success: only now remove rows absent from the new directory.
-        this.cleanupAbsentSnapshots(hostId, connection.observedAgentIds);
+        published = this.cleanupAbsentSnapshots(hostId, connection.observedAgentIds);
       }
       // commitRebaseline()/cleanupAbsentSnapshots() may notify synchronously and the
       // callback may dispose() or offline/replace this host. Only a still-current
       // generation may record completion bookkeeping.
+      if (!this.isCurrentBaseline(connection, generation, token)) return;
+      // Authority itself is a visible change: if the commit did not already
+      // notify (identical data / nothing absent), publish it exactly once.
+      if (!published) this.notify();
       if (!this.isCurrentBaseline(connection, generation, token)) return;
       this.completeBaselineHostIds.add(hostId);
       this.consecutiveFailures.delete(hostId);
@@ -961,7 +1175,7 @@ export class OfficialAgentStateDirectory {
   }
 
   /** Atomically replaces one host's complete snapshots with the finished baseline generation. */
-  private commitRebaseline(connection: HostConnection, staged: ReadonlyMap<string, OfficialAgentSnapshot>): void {
+  private commitRebaseline(connection: HostConnection, staged: ReadonlyMap<string, OfficialAgentSnapshot>): boolean {
     const hostId = connection.hostId;
     const prefix = `${hostId}\u0000`;
     const finalStates = new Map<string, OfficialAgentSnapshot>();
@@ -991,6 +1205,7 @@ export class OfficialAgentStateDirectory {
       }
     }
     if (changed) this.notify();
+    return changed;
   }
 
   private upsert(hostId: string, agent: OfficialAgentSnapshot): boolean {
@@ -1030,7 +1245,7 @@ export class OfficialAgentStateDirectory {
     if (changed) this.notify();
   }
 
-  private cleanupAbsentSnapshots(hostId: string, observedAgentIds: ReadonlySet<string>): void {
+  private cleanupAbsentSnapshots(hostId: string, observedAgentIds: ReadonlySet<string>): boolean {
     const prefix = `${hostId}\u0000`;
     let removed = false;
     for (const key of [...this.fullStates.keys()]) {
@@ -1041,6 +1256,7 @@ export class OfficialAgentStateDirectory {
       removed = true;
     }
     if (removed) this.notify();
+    return removed;
   }
 
   private applyUpdate(connection: HostConnection, message: OfficialAgentSubscriptionMessage): void {

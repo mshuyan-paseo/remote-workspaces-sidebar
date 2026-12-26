@@ -3956,6 +3956,16 @@ test('R67 session rename: “…” adds 重命名 after 复制会话 ID with ma
     await input.waitFor({ state: 'visible' });
     assert.equal(await input.inputValue(), '本机第二会话原标题', `${label}: prefilled current title`);
     const save = () => page.getByRole('button', { name: /^(?:保存|保存中…)$/, exact: true });
+    // R140 R6: clearing the whole title through real keyboard editing (select-all + Backspace)
+    // must show the same inline validation error as a whitespace-only draft, not just disable Save.
+    await input.press('Control+a');
+    await input.press('Backspace');
+    assert.equal(await input.inputValue(), '', `${label}: select-all + Backspace clears the rename input`);
+    assert.equal(await save().isDisabled(), true, `${label}: empty title cannot submit`);
+    await page.getByText('会话标题不能为空。', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('会话标题不能为空。', { exact: true }).isVisible(), true, `${label}: cleared title shows the empty-title validation error`);
+    await input.press('Enter');
+    assert.equal((await page.evaluate(() => window.fixture.renameCalls.length)), 0, `${label}: cleared title Enter sends nothing`);
     // Blank/whitespace: disabled, Enter sends nothing.
     await input.fill('   ');
     assert.equal(await save().isDisabled(), true, `${label}: blank title cannot submit`);
@@ -4985,10 +4995,10 @@ test('R73 compact idle row: ▸ N 个空闲 / ▾ 收起空闲 tight row aligns 
 
 const R50_CHOICES_KEY = 'session-workbench-choices';
 
-function r50ChoicesDoc({ expiresAt, archivedAt = null, submission = null, resolved = null, cardId = 'card-1', extraCards = {} } = {}) {
+function r50ChoicesDoc({ expiresAt, archivedAt = null, submission = null, resolved = null, cardId = 'card-1', extraCards = {}, agentId = 'ignored-by-sidebar' } = {}) {
   return {
     version: 1,
-    agentId: 'ignored-by-sidebar',
+    agentId,
     nextSeq: 3,
     archivedAt,
     updatedAt: Date.now(),
@@ -5011,8 +5021,8 @@ function r50ChoicesDoc({ expiresAt, archivedAt = null, submission = null, resolv
     },
   };
 }
-function r50PendingMeta(expiresAt, overrides = {}) {
-  return { [R50_CHOICES_KEY]: r50ChoicesDoc({ expiresAt, ...overrides }) };
+function r50PendingMeta(expiresAt, overrides = {}, agentId = 'ignored-by-sidebar') {
+  return { [R50_CHOICES_KEY]: r50ChoicesDoc({ expiresAt, ...overrides, agentId }) };
 }
 
 const readR50WorkspaceVisual = (page, title) => page.evaluate(({ title }) => {
@@ -5110,7 +5120,7 @@ test('R50 pending choices: top-level running/waiting/attention/done/failed sessi
       [wsFailed, 'failed-pending', '出错中待确认会话', { status: 'error', requiresAttention: true, attentionReason: 'error', lastActivityAt: iso(5) }],
       [wsPinned, 'pinned-pending', '置顶待确认会话', { status: 'idle', requiresAttention: true, attentionReason: 'finished', lastActivityAt: iso(6) }],
     ];
-    const agents = pendingSpecs.map(([workspace, id, title, patch]) => makeAgent(workspace, id, { title, ...patch, metadata: r50PendingMeta(expiresAt) }));
+    const agents = pendingSpecs.map(([workspace, id, title, patch]) => makeAgent(workspace, id, { title, ...patch, metadata: r50PendingMeta(expiresAt, {}, id) }));
     agents.push(makeAgent(wsControl, 'control-running', { title: '对照运行会话', status: 'running', lastActivityAt: iso(0) }));
     const data = {
       hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
@@ -5245,16 +5255,16 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
   const wsDone = makeWorkspace(project, 'w-dyn-done', 'done', { title: '动态完成工作区', lastPromptAt: iso(1000) });
   const wsChildOnly = makeWorkspace(project, 'w-dyn-child', 'done', { title: '仅子会话工作区', lastPromptAt: iso(2000) });
   const wsControl = makeWorkspace(project, 'w-dyn-control', 'running', { title: '宿主对照工作区', lastPromptAt: iso(3000) });
-  const sessionA = (metadata = r50PendingMeta(expiresA)) => makeAgent(wsRun, 'dyn-a', { title: '运行待确认', status: 'running', lastActivityAt: iso(0), metadata });
+  const sessionA = (metadata = r50PendingMeta(expiresA, {}, 'dyn-a')) => makeAgent(wsRun, 'dyn-a', { title: '运行待确认', status: 'running', lastActivityAt: iso(0), metadata });
   const sessionB = (metadata) => makeAgent(wsDone, 'dyn-b', { title: '完成待确认', status: 'idle', lastActivityAt: iso(10), metadata });
-  const childC = makeAgent(wsRun, 'dyn-c', { title: '同区子会话待确认', status: 'running', parentAgent: agentRefFor('h1', 'dyn-a'), lastActivityAt: iso(1), metadata: r50PendingMeta(now + 3_600_000) });
-  const childD = makeAgent(wsChildOnly, 'dyn-d', { title: '孤立子会话待确认', status: 'running', parentAgent: agentRefFor('h1', 'dyn-a'), lastActivityAt: iso(2), metadata: r50PendingMeta(now + 3_600_000) });
+  const childC = makeAgent(wsRun, 'dyn-c', { title: '同区子会话待确认', status: 'running', parentAgent: agentRefFor('h1', 'dyn-a'), lastActivityAt: iso(1), metadata: r50PendingMeta(now + 3_600_000, {}, 'dyn-c') });
+  const childD = makeAgent(wsChildOnly, 'dyn-d', { title: '孤立子会话待确认', status: 'running', parentAgent: agentRefFor('h1', 'dyn-a'), lastActivityAt: iso(2), metadata: r50PendingMeta(now + 3_600_000, {}, 'dyn-d') });
   const controlE = makeAgent(wsControl, 'dyn-e', { title: '宿主运行会话', status: 'running', lastActivityAt: iso(0) });
   const data = {
     hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
     projects: [project],
     workspaces: [wsRun, wsDone, wsChildOnly, wsControl],
-    agents: [sessionA(), sessionB(r50PendingMeta(now + 3_600_000)), childC, childD, controlE],
+    agents: [sessionA(), sessionB(r50PendingMeta(now + 3_600_000, {}, 'dyn-b')), childC, childD, controlE],
   };
   const { page, errors } = await openPage({ width: 1280, height: 900 });
   await applyTheme(page, 'light');
@@ -5293,7 +5303,7 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
   await assertNoChildPollution('initial');
 
   // B pending native done → submitted with sendFailed:true is NOT awaiting confirmation anymore → native done restored immediately.
-  const sentFailedMeta = r50PendingMeta(now + 3_600_000, { submission: { action: 'submit', selectedIds: ['yes'], messageId: 'msg-failed', submittedAt: Date.now(), sendFailed: true } });
+  const sentFailedMeta = r50PendingMeta(now + 3_600_000, { submission: { action: 'submit', selectedIds: ['yes'], messageId: 'msg-failed', submittedAt: Date.now(), sendFailed: true } }, 'dyn-b');
   await seedAgents([sessionA(), sessionB(sentFailedMeta), childC, childD, controlE]);
   await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
   assert.equal(await sessionRow(page, '完成待确认').count(), 0, 'submitted sendFailed:true card no longer counts as pending; native done row hides again in default list');
@@ -5308,12 +5318,12 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
   assert.equal(doneHeader.text, '2/3', 'A running + control E running active; B native done idle; pending children are excluded from the top-level total');
 
   // Pending again via live update → orange returns; resolved withdrawal clears to native done immediately.
-  await seedAgents([sessionA(), sessionB(r50PendingMeta(now + 3_600_000)), childC, childD, controlE]);
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(now + 3_600_000, {}, 'dyn-b')), childC, childD, controlE]);
   await page.getByRole('button', { name: /^打开会话 完成待确认，需处理，/ }).waitFor({ state: 'visible' });
   doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
   assert.equal(doneWs.glyph, 'AlertCircle');
   assert.equal(doneWs.glyphColor, warning);
-  const withdrawnMeta = r50PendingMeta(now + 3_600_000, { resolved: { at: Date.now(), reason: 'withdrawn' } });
+  const withdrawnMeta = r50PendingMeta(now + 3_600_000, { resolved: { at: Date.now(), reason: 'withdrawn' } }, 'dyn-b');
   await seedAgents([sessionA(), sessionB(withdrawnMeta), childC, childD, controlE]);
   await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
   assert.equal(await sessionRow(page, '完成待确认').count(), 0, 'resolved/withdrawn card clears immediately');
@@ -5323,9 +5333,9 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
   assert.equal(doneWs.countText, '1');
 
   // Pending again then an update whose only card already has expiresAt <= now clears immediately.
-  await seedAgents([sessionA(), sessionB(r50PendingMeta(now + 3_600_000)), childC, childD, controlE]);
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(now + 3_600_000, {}, 'dyn-b')), childC, childD, controlE]);
   await page.getByRole('button', { name: /^打开会话 完成待确认，需处理，/ }).waitFor({ state: 'visible' });
-  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1)), childC, childD, controlE]);
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1, {}, 'dyn-b')), childC, childD, controlE]);
   await page.waitForFunction(() => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith('打开会话 完成待确认，需处理，')));
   doneWs = await readR50WorkspaceVisual(page, '动态完成工作区');
   assert.ok(doneWs.aria.startsWith('打开工作区 动态完成工作区，已完成，0 个活跃，共 1 个会话'), 'expiresAt <= now clears immediately on update');
@@ -5334,14 +5344,14 @@ test('R50 pending choices lifecycle: live agent_update submission (sendFailed:tr
 
   // Corrupt metadata on a native running session degrades to its official running state without crashing.
   const corruptE = { ...controlE, metadata: { [R50_CHOICES_KEY]: { archivedAt: null, cards: { broken: [null, 7, 'x'], maybe: { expiresAt: 'tomorrow', submission: null, resolved: null } } } } };
-  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1)), childC, childD, corruptE]);
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1, {}, 'dyn-b')), childC, childD, corruptE]);
   await page.getByRole('button', { name: /^打开会话 宿主运行会话，运行中，/ }).waitFor({ state: 'visible' });
   const corruptControl = await readSessionVisual(page, '宿主运行会话');
   assert.equal(corruptControl.icons.includes('AlertCircle'), false, 'corrupt metadata on control never promotes');
   assert.equal(corruptControl.spinner, 1, 'control remains official running');
   assert.equal(corruptControl.spinnerColor, runningColor);
   assert.equal((await readR50WorkspaceVisual(page, '宿主对照工作区')).glyphColor === warning, false);
-  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1)), childC, childD, controlE]);
+  await seedAgents([sessionA(), sessionB(r50PendingMeta(Date.now() - 1, {}, 'dyn-b')), childC, childD, controlE]);
 
   // A is the only pending session left; it must auto-expire by the directory single timer with no new agent_update or API call.
   await assertNoChildPollution('before-auto-expiry');
@@ -5405,13 +5415,13 @@ test('RWS-01 degraded directory: a newer light submission/resolution clears oran
   const freshAt = iso(now - 1_000);
   const project = makeProject('p-rws01-a', '降级恢复项目');
   const ws = makeWorkspace(project, 'w-rws01-a', 'running', { title: '降级恢复工作区', lastPromptAt: iso(now - 120_000) });
-  const pendingMeta = r50PendingMeta(now + 3_600_000);
+  const pendingMeta = r50PendingMeta(now + 3_600_000, {}, 'rws01-a');
   const completeA = makeAgent(ws, 'rws01-a', {
     title: '降级恢复会话', status: 'running', updatedAt: staleAt, lastActivityAt: staleAt, metadata: pendingMeta,
   });
   const submittedMeta = r50PendingMeta(now + 3_600_000, {
     submission: { action: 'submit', selectedIds: ['yes'], messageId: 'msg-rws01', submittedAt: now, sendFailed: true },
-  });
+  }, 'rws01-a');
   const lightSubmitted = { ...completeA, updatedAt: freshAt, lastActivityAt: freshAt, metadata: submittedMeta };
   const { page, errors } = await openPage({ width: 1280, height: 900 });
   await applyTheme(page, 'light');
@@ -5475,7 +5485,7 @@ test('RWS-01 degraded directory: a new pending card that exists only in the ligh
   const project = makeProject('p-rws01-b', '降级新增项目');
   const ws = makeWorkspace(project, 'w-rws01-b', 'running', { title: '降级新增工作区', lastPromptAt: iso(now - 120_000) });
   const newPending = makeAgent(ws, 'rws01-new', {
-    title: '降级新建待确认', status: 'running', updatedAt: iso(now - 500), lastActivityAt: iso(now - 500), metadata: r50PendingMeta(expiresAt),
+    title: '降级新建待确认', status: 'running', updatedAt: iso(now - 500), lastActivityAt: iso(now - 500), metadata: r50PendingMeta(expiresAt, {}, 'rws01-new'),
   });
   const { page, errors } = await openPage({ width: 1280, height: 900 });
   await applyTheme(page, 'light');
@@ -5555,7 +5565,7 @@ test('RWS-207-T01 degraded directory: a hidden background pending card expires w
   const hiddenPending = makeAgent(ws, 'rws207-bg', {
     title: '后台待确认', status: 'running', background: true,
     updatedAt: iso(now - 500), lastActivityAt: iso(now - 500),
-    metadata: r50PendingMeta(expiresAt),
+    metadata: r50PendingMeta(expiresAt, {}, 'rws207-bg'),
   });
   const { page, errors } = await openPage({ width: 1280, height: 900 });
   await applyTheme(page, 'light');
@@ -6306,3 +6316,158 @@ test('R101 silent reconnect: a directory change that moves a later row ahead of 
 function agentRefFor(hostId, id) {
   return { kind: 'agent', key: JSON.stringify([hostId, id]), hostId, id };
 }
+
+// ---------------------------------------------------------------------------
+// R140 R3 (242-A2 audit): coarse-pointer hit targets are real >=44px boxes.
+// ---------------------------------------------------------------------------
+const R140_READ_RECTS = {
+  controls: (page, args) => page.evaluate(({ projectName, workspaceTitle }) => {
+    const box = (node) => {
+      if (!node) return null;
+      const r = node.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const byLabel = (label) => [...document.querySelectorAll('[role="button"]')]
+      .find((node) => node.getAttribute('aria-label') === label);
+    const frameNode = document.querySelector('[data-testid="sidebar-view-frame"]');
+    const clear = byLabel('清空搜索');
+    const parent = clear?.parentElement ?? null;
+    const input = document.querySelector('input[aria-label="搜索主机与工作区"]');
+    const controls = {};
+    for (const label of ['按主机', '按状态', '最近 ↓', '名称', '运行优先']) {
+      controls[`toolbar chip ${label}`] = box(byLabel(label));
+    }
+    controls['collapse all'] = box(byLabel('全部折叠'));
+    controls['search clear'] = box(clear);
+    controls['project new workspace'] = box(byLabel(`在 ${projectName} 新建工作区`));
+    controls['project actions'] = box(byLabel(`项目操作 ${projectName}`));
+    return {
+      controls,
+      frame: box(frameNode),
+      frameScrollWidth: frameNode?.scrollWidth ?? null,
+      frameClientWidth: frameNode?.clientWidth ?? null,
+      docScrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+      searchBar: box(parent),
+      searchInput: box(input),
+      searchClearParentIsBar: parent !== null && parent.querySelector('input[aria-label="搜索主机与工作区"]') !== null,
+      workspaceTrigger: box(byLabel(`工作区操作 ${workspaceTitle}`)),
+    };
+  }, args),
+  menuItems: (page) => page.evaluate(() => {
+    const box = (node) => {
+      const r = node.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const items = [...document.querySelectorAll('[role="menuitem"]')];
+    let menu = items[0]?.parentElement ?? null;
+    while (menu && getComputedStyle(menu).position !== 'absolute') menu = menu.parentElement;
+    return {
+      items: items.map((node) => ({ label: node.getAttribute('aria-label'), ...box(node) })),
+      menu: menu ? box(menu) : null,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+    };
+  }),
+};
+
+function assertR140NoOverlap(namedRects, context) {
+  for (let i = 0; i < namedRects.length; i += 1) {
+    for (let j = i + 1; j < namedRects.length; j += 1) {
+      const a = namedRects[i];
+      const b = namedRects[j];
+      const overlapX = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+      const overlapY = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+      assert.ok(overlapX <= 0.5 || overlapY <= 0.5, `${context}: ${a.name} overlaps ${b.name} (${overlapX.toFixed(1)}x${overlapY.toFixed(1)})`);
+    }
+  }
+}
+
+test('R140 R3 coarse-pointer touch targets: 390px coarse pointer makes anchor-menu items, search clear, collapse-all, ToolbarChip and project header buttons real >=44px targets with zero overflow/overlap; 1280px fine pointer stays compact', { timeout: 240000 }, async () => {
+  for (const entry of [
+    { tag: '390-coarse', width: 390, height: 844, hasTouch: true, coarse: true },
+    { tag: '1280-fine', width: 1280, height: 900, hasTouch: false, coarse: false },
+  ]) {
+    const projectName = '触控热区项目';
+    const workspaceTitle = '触控热区工作区';
+    const project = makeProject('p-r140-touch', projectName);
+    const ws = makeWorkspace(project, 'w-r140-touch', 'running', { title: workspaceTitle, lastPromptAt: new Date().toISOString() });
+    const agent = makeAgent(ws, 'r140-touch-agent', { title: '触控热区会话', status: 'running', lastActivityAt: new Date().toISOString() });
+    const data = {
+      hosts: [{ serverId: 'h1', label: '公司-pc', status: 'online' }],
+      projects: [project],
+      workspaces: [ws],
+      agents: [agent],
+    };
+    const { page, errors } = await openPage({ width: entry.width, height: entry.height }, entry.hasTouch ? { hasTouch: true } : {});
+    await applyTheme(page, 'light');
+    if (entry.width !== 1280) await setFrameWidth(page, entry.width);
+    assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), entry.coarse, `${entry.tag}: media pointer mode`);
+    await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }), data });
+    await page.getByRole('button', { name: `工作区操作 ${workspaceTitle}`, exact: true }).waitFor({ state: 'visible' });
+    const search = page.getByRole('textbox', { name: '搜索主机与工作区', exact: true });
+    await search.fill('触控热区');
+    await page.getByRole('button', { name: '清空搜索', exact: true }).waitFor({ state: 'visible' });
+    const measured = await R140_READ_RECTS.controls(page, { projectName, workspaceTitle });
+    const names = Object.keys(measured.controls);
+    for (const name of names) {
+      const rect = measured.controls[name];
+      assert.ok(rect && rect.width > 0 && rect.height > 0, `${entry.tag}: ${name} has a real painted box`);
+      if (entry.coarse) {
+        assert.ok(rect.width >= 44 - 0.1, `${entry.tag}: ${name} real hit width >=44 (${rect.width.toFixed(2)})`);
+        assert.ok(rect.height >= 44 - 0.1, `${entry.tag}: ${name} real hit height >=44 (${rect.height.toFixed(2)})`);
+      } else {
+        assert.ok(rect.height < 44, `${entry.tag}: ${name} desktop stays compact (<44 high, got ${rect.height.toFixed(2)})`);
+      }
+      assert.ok(rect.left >= -0.5 && rect.right <= entry.width + 0.5 && rect.top >= -0.5 && rect.bottom <= entry.height + 0.5, `${entry.tag}: ${name} stays inside the viewport`);
+    }
+    // No horizontal overflow of the frame/document at 390 or 1280.
+    assert.ok(measured.frame && measured.frame.right <= entry.width + 0.5 && measured.frame.left >= -0.5, `${entry.tag}: sidebar frame inside viewport`);
+    assert.ok(measured.frameScrollWidth <= measured.frameClientWidth + 1, `${entry.tag}: frame has no horizontal overflow (${measured.frameScrollWidth} <= ${measured.frameClientWidth})`);
+    assert.ok(measured.docScrollWidth <= measured.innerWidth + 1, `${entry.tag}: document has no horizontal overflow (${measured.docScrollWidth} <= ${measured.innerWidth})`);
+    // Toolbar chips + collapse-all never overlap each other, the search clear stays inside its bar and never covers the input.
+    const toolbar = names.filter((name) => name.startsWith('toolbar chip ') || name === 'collapse all').map((name) => ({ name, rect: measured.controls[name] }));
+    assertR140NoOverlap(toolbar, `${entry.tag} toolbar`);
+    assertR140NoOverlap([
+      { name: 'project new workspace', rect: measured.controls['project new workspace'] },
+      { name: 'project actions', rect: measured.controls['project actions'] },
+    ], `${entry.tag} project header`);
+    assert.ok(measured.searchBar && measured.searchInput, `${entry.tag}: search bar and input exist`);
+    const clear = measured.controls['search clear'];
+    assert.ok(clear.left >= measured.searchBar.left - 0.5 && clear.right <= measured.searchBar.right + 0.5 && clear.top >= measured.searchBar.top - 0.5 && clear.bottom <= measured.searchBar.bottom + 0.5, `${entry.tag}: clear button stays inside the search bar`);
+    assert.ok(measured.searchInput.right <= clear.left + 0.5, `${entry.tag}: clear button never overlaps the search input`);
+
+    // Real clicks on the enlarged controls: clear search, toggle toolbar view, collapse/expand all.
+    await page.getByRole('button', { name: '清空搜索', exact: true }).click();
+    assert.equal(await search.inputValue(), '', `${entry.tag}: real click on clear empties search`);
+    await page.getByRole('button', { name: '全部折叠', exact: true }).click();
+    await page.waitForFunction((title) => ![...document.querySelectorAll('[role="button"]')].some((node) => (node.getAttribute('aria-label') ?? '').startsWith(`打开工作区 ${title}，`)), workspaceTitle);
+    await page.getByRole('button', { name: '全部展开', exact: true }).click();
+    await page.getByRole('button', { name: `工作区操作 ${workspaceTitle}`, exact: true }).click();
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).waitFor({ state: 'visible' });
+    await page.getByRole('menuitem', { name: '归档工作区', exact: true }).waitFor({ state: 'visible' });
+    const menu = await R140_READ_RECTS.menuItems(page);
+    assert.ok(menu.menu && menu.items.length >= 2, `${entry.tag}: anchor menu rendered with menu items`);
+    assert.ok(menu.menu.left >= -0.5 && menu.menu.right <= entry.width + 0.5 && menu.menu.top >= -0.5 && menu.menu.bottom <= entry.height + 0.5, `${entry.tag}: anchor menu inside viewport`);
+    for (const item of menu.items) {
+      assert.equal(typeof item.label, 'string', `${entry.tag}: menu item has an accessible label`);
+      if (entry.coarse) {
+        assert.ok(item.width >= 44 - 0.1 && item.height >= 44 - 0.1, `${entry.tag}: menu item ${item.label} real hit box >=44x44 (${item.width.toFixed(1)}x${item.height.toFixed(1)})`);
+      } else {
+        assert.ok(item.height < 44, `${entry.tag}: menu item ${item.label} stays compact on desktop (${item.height.toFixed(2)})`);
+      }
+      assert.ok(item.left >= menu.menu.left - 0.5 && item.right <= menu.menu.right + 0.5 && item.top >= menu.menu.top - 0.5 && item.bottom <= menu.menu.bottom + 0.5, `${entry.tag}: menu item ${item.label} inside menu`);
+    }
+    assertR140NoOverlap(menu.items.map((item) => ({ name: `menu item ${item.label}`, rect: item })), `${entry.tag} anchor menu`);
+    await shot(page, `r140-touch-${entry.tag}-menu.png`);
+    await page.getByRole('button', { name: '关闭菜单', exact: true }).click();
+    await page.getByRole('menuitem', { name: '重命名', exact: true }).waitFor({ state: 'detached' });
+    // Toolbar chip stays a real clickable target after the search is cleared.
+    await search.fill('触控热区');
+    await page.getByRole('button', { name: '按状态', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[role="button"]').length > 0 && document.body.innerText.includes('触控热区工作区'));
+    await page.getByRole('button', { name: '按主机', exact: true }).click();
+    await shot(page, `r140-touch-${entry.tag}.png`);
+    assert.deepEqual(errors, [], `${entry.tag}: no page errors`);
+    await page.close();
+  }
+});

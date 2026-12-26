@@ -1017,9 +1017,11 @@ test("ui-structure: R50 pending choices on top-level running and done sessions p
   (running as any).lastPromptAt = nowIso;
   (done as any).lastPromptAt = new Date(nowMs - 2000).toISOString();
   const choicesKey = "session-workbench-choices";
-  const pendingDoc = {
+  // R140 R1: the choices document is owner-scoped, so each top-level session
+  // carries a strict valid doc whose agentId equals its own id.
+  const pendingDocFor = (agentId: string) => ({
     version: 1,
-    agentId: "ignored-by-sidebar",
+    agentId,
     nextSeq: 2,
     archivedAt: null,
     updatedAt: nowMs,
@@ -1039,13 +1041,13 @@ test("ui-structure: R50 pending choices on top-level running and done sessions p
         resolved: null,
       },
     },
-  };
+  });
   harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
   harness.clientState.projects = [project];
   harness.clientState.workspaces = [running, done];
   harness.clientState.agents = [
-    makeAgent(running, "ui-run-pending", { title: "运行中待确认", status: "running", lastActivityAt: nowIso, metadata: { [choicesKey]: pendingDoc } }),
-    makeAgent(done, "ui-done-pending", { title: "完成后待确认", status: "idle", lastActivityAt: new Date(nowMs - 1000).toISOString(), metadata: { [choicesKey]: pendingDoc } }),
+    makeAgent(running, "ui-run-pending", { title: "运行中待确认", status: "running", lastActivityAt: nowIso, metadata: { [choicesKey]: pendingDocFor("ui-run-pending") } }),
+    makeAgent(done, "ui-done-pending", { title: "完成后待确认", status: "idle", lastActivityAt: new Date(nowMs - 1000).toISOString(), metadata: { [choicesKey]: pendingDocFor("ui-done-pending") } }),
   ];
   // Public getPaseoClient(serverId).agents.list double: one subscribed complete snapshot per online host.
   const completeSnapshots = harness.clientState.agents.map((agent: any) => ({

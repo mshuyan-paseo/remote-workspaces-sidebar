@@ -28,6 +28,13 @@ import {
   type OfficialAgentStateBucket,
   type PendingUserChoicesSummary,
 } from "./official-agent-state.ts";
+import {
+  evaluateGoalActivity,
+  extractGoalActivity,
+  parseGoalActivityFacts,
+  readActiveUnstalledGoal,
+  type GoalActivityFacts,
+} from "./session-workbench-goal.ts";
 export {
   SESSION_WORKBENCH_CHOICES_METADATA_KEY,
   earliestPendingUserChoicesExpiresAt,
@@ -36,6 +43,17 @@ export {
   pendingUserChoicesStatusFromSummary,
   summarizePendingUserChoices,
 } from "./official-agent-state.ts";
+export {
+  GOAL_CONFIRMATION_WINDOW_MS,
+  GOAL_RETRY_PLAN_STALE_GRACE_MS,
+  SESSION_WORKBENCH_GOAL_METADATA_KEY,
+  evaluateGoalActivity,
+  extractGoalActivity,
+  parseGoalActivityFacts,
+  readActiveUnstalledGoal,
+  type ActiveUnstalledGoal,
+  type GoalActivityFacts,
+} from "./session-workbench-goal.ts";
 
 export const UNTITLED_SESSION_LABEL = "未命名会话";
 /** R160 addendum 2: "显示更多" exists only for completed-unread rows beyond five. */
@@ -80,6 +98,12 @@ export interface SessionRowSnapshot {
    */
   readonly pendingChoices?: PendingUserChoicesSummary | null;
   /**
+   * R140 R5: compact display-only facts from the light snapshot's
+   * `metadata["session-workbench-goal"]` (never raw goal text). Absent when no
+   * potentially active goal exists; re-evaluated at `nowMs` on every decorate.
+   */
+  readonly goalActivity?: GoalActivityFacts;
+  /**
    * R160 addendum 4: the official `WorkspaceStateBucket` for this row, attached
    * by `decorateSessionStates` from `deriveAgentStateBucket` (complete snapshot
    * when known, otherwise reduced fields). Every consumer goes through
@@ -112,6 +136,7 @@ interface EncodedSessionWire {
   readonly requiresAttention: boolean;
   readonly attentionReason: string | null;
   readonly pendingChoices?: PendingUserChoicesSummary | null;
+  readonly goalActivity?: GoalActivityFacts | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -176,6 +201,9 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
     // RWS-01: real 0.22.4 light snapshots carry plugin metadata; project only
     // the read-only pending-choice summary (no raw metadata/card payload).
     const pendingChoices = summarizePendingUserChoices(agent);
+    // R140 R5: only compact goal activity facts cross the wire; raw goal text
+    // and unrelated metadata never do.
+    const goalActivity = extractGoalActivity(agent.metadata);
     const wire: EncodedSessionWire = {
       v: 1,
       ref: {
@@ -212,6 +240,7 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
       requiresAttention: Boolean(agent.requiresAttention),
       attentionReason: agent.attentionReason ?? null,
       ...(pendingChoices ? { pendingChoices } : {}),
+      ...(goalActivity ? { goalActivity } : {}),
     };
     title = JSON.stringify(wire);
     encodedTitleCache.set(agent, title);
@@ -263,6 +292,12 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     }
     // Malformed summaries fail closed to "no pending summary"; the row itself stays usable.
   }
+  let goalActivity: GoalActivityFacts | undefined;
+  if (parsed.goalActivity !== undefined && parsed.goalActivity !== null) {
+    const parsedGoal = parseGoalActivityFacts(parsed.goalActivity);
+    if (parsedGoal) goalActivity = parsedGoal;
+    // Malformed/forged goal projections fail closed; the row keeps its official bucket.
+  }
   return {
     ref: { kind: "agent", key: ref.key, hostId: ref.hostId, id: ref.id },
     hostId: parsed.hostId,
@@ -286,6 +321,7 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     requiresAttention: parsed.requiresAttention,
     attentionReason: parsed.attentionReason as SessionAttentionReason | null,
     ...(pendingChoices ? { pendingChoices } : {}),
+    ...(goalActivity ? { goalActivity } : {}),
   };
 }
 
@@ -376,6 +412,21 @@ export function decorateSessionStates(
     // snapshots never promote and expiry is evaluated at read time so a timer
     // notification alone restores the base official bucket computed above.
     if (pending) bucket = "needs_input";
+    // R140 R5: display-only overlay aligned with paseo-island-reporter's
+    // readActiveUnstalledGoal. Only official attention (idle+finished unread)
+    // and official done (idle read) can be shown as running while an active
+    // unstalled goal exists. The higher-priority official buckets (needs_input,
+    // failed, running, waiting) were already decided above and are never
+    // overwritten; paused/terminal-obstructed/stalled/orphan-expired goals
+    // evaluate to null. Activity is always evaluated at the render clock.
+    if ((bucket === "attention" || bucket === "done") && (useComplete ? complete!.status : row.status) === "idle") {
+      const activeGoal = useComplete
+        ? readActiveUnstalledGoal(complete!, nowMs)
+        : row.goalActivity
+          ? evaluateGoalActivity(row.goalActivity, nowMs)
+          : null;
+      if (activeGoal && (bucket === "attention" || activeGoal.loopState !== null)) bucket = "running";
+    }
     const previous = decoratedRowCache.get(row);
     if (previous && previous.bucket === bucket) return previous.row;
     const decorated = Object.freeze({ ...row, stateBucket: bucket });

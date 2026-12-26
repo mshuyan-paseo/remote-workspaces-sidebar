@@ -2,6 +2,9 @@
   "name": "paseo-remote-workspaces-sidebar",
   "version": "0.12.9",
   "private": true,
+  "engines": {
+    "node": ">=22.15.0"
+  },
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
