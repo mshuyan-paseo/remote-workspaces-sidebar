@@ -1,8 +1,11 @@
 /**
- * R160 browser mount entry: the REAL HostTreeSidebarView rendered by the REAL
- * react-native-web DOM renderer. Data hooks come from the pre-existing
- * tests/browser/host.jsx browser host double (aliased to @getpaseo/plugin/client
- * and /client/ui by the esbuild harness), so no component under test is stubbed.
+ * R160 browser mount entry: the REAL HostTreeSidebarView / HostTreeSettingsScreen
+ * rendered through the repo-self-contained React DOM native shim
+ * (tests/r160-rnw-native.jsx). Since r3 Y1 this harness imports ZERO external
+ * react-native-web: a clean `npm ci` has only declared dependencies. Data hooks
+ * come from the pre-existing tests/browser/host.jsx browser host double
+ * (aliased to @getpaseo/plugin/client and /client/ui by the esbuild harness),
+ * so no component under test is stubbed.
  */
 import React from "react";
 import { createRoot } from "react-dom/client";

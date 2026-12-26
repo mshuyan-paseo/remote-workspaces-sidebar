@@ -7,8 +7,9 @@
  *   1. pure tree-model contract: status view folds native attention into the
  *      orange needs_input (待查看) group, keeps individual attention visuals,
  *      and sums the merged member SessionSummary objects;
- *   2. REAL react-native-web rendered in headless Microsoft Edge at 390×844
- *      (light + dark): surface2 fused bar, 36px visual/44px effective touch
+ *   2. repo-self-contained React DOM native shim (tests/r160-rnw-native.jsx,
+ *      zero external RN runtime) rendered in headless Microsoft Edge at 390×844
+ *      (light + dark): real CSS box model/geometry/clicks for surface2 fused bar, 36px visual/44px effective touch
  *      row, 14px typography, compact arrow slots with invisible hitSlop,
  *      compact … triggers beside content-sized right-aligned counts, status view
  *      unified orange 待查看 with non-empty counts on every visible group,
@@ -142,7 +143,7 @@ test("R160 unit: status view folds native attention into the single orange 待�
 });
 
 // ---------------------------------------------------------------------------
-// 2. Real react-native-web + headless Edge 390×844
+// 2. Repo-self-contained React DOM shim (r3 Y1: no react-native-web) + headless Edge 390×844
 // ---------------------------------------------------------------------------
 const bundle = await build({
   entryPoints: ["tests/r160-rnw-entry.jsx"],
@@ -345,7 +346,7 @@ async function shot(page, name) {
 }
 
 // --------------------------- R160 RNW: host view ---------------------------
-test("R160 RNW Edge 390×844 host view: surface2 36px bar with 14px typography, compact 18px arrow slots + ≥44px hit areas, 22px … beside compact content-sized counts, real session alignment; screenshot saved", { timeout: 180000 }, async () => {
+test("R160 DOM shim Edge 390×844 host view: surface2 36px bar with 14px typography, compact 18px arrow slots + ≥44px hit areas, 22px … beside compact content-sized counts, real session alignment; screenshot saved", { timeout: 180000 }, async () => {
   const { page, errors } = await openPage();
   await mountFixture(page);
   await page.locator('[aria-label^="主机 公司-pc，"]').waitFor({ state: "visible" });
@@ -600,7 +601,7 @@ test("R160 RNW Edge 390×844 host view: surface2 36px bar with 14px typography, 
 });
 
 // --------------------------- R160 RNW: status view -------------------------
-test("R160 RNW Edge 390×844 status view: no green 有新结果 group; native attention merges into orange 待查看; every visible group (pinned/running/待查看/…/已完成 zero-session) shows a right-aligned numeric count; screenshot saved", { timeout: 180000 }, async () => {
+test("R160 DOM shim Edge 390×844 status view: no green 有新结果 group; native attention merges into orange 待查看; every visible group (pinned/running/待查看/…/已完成 zero-session) shows a right-aligned numeric count; screenshot saved", { timeout: 180000 }, async () => {
   const { page, errors } = await openPage();
   await mountFixture(page, { prefs: defaultPrefs({ viewMode: "status" }) });
   await page.locator('[aria-label^="切换状态 待查看"]').waitFor({ state: "visible" });
@@ -671,7 +672,7 @@ test("R160 RNW Edge 390×844 status view: no green 有新结果 group; native at
 });
 
 // ------------------------ R160 RNW: scheduler drawer -----------------------
-test("R160 RNW Edge 390×844 scheduler drawer: pause/resume uses a monochrome 14px vector icon (Pause/Play) inheriting text colour, zero ⏸/▶ emoji or variation selector; real control click toggles to Play; screenshot saved", { timeout: 180000 }, async () => {
+test("R160 DOM shim Edge 390×844 scheduler drawer: pause/resume uses a monochrome 14px vector icon (Pause/Play) inheriting text colour, zero ⏸/▶ emoji or variation selector; real control click toggles to Play; screenshot saved", { timeout: 180000 }, async () => {
   const { page, errors } = await openPage();
   await mountFixture(page, { view: fullView() });
   // R160 r2: tapping the top summary opens the drawer directly (no intermediate list).

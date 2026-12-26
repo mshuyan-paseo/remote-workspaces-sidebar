@@ -5,7 +5,8 @@
  * (logs/r2-red-baseline.log) and the green proof. Covers:
  *   1. pure preference contract: mobileResourceBarStyle bars|rings, default
  *      bars, legacy/missing and unknown stored values fall back to bars;
- *   2. REAL react-native-web@0.21.2 + headless Edge 390×844 default bars:
+ *   2. repo-self-contained React DOM native shim (tests/r160-rnw-native.jsx,
+ *      zero external RN runtime) + headless Edge 390×844 default bars:
  *      equal-width four-host columns, dual vertical equalizer bars bottom-up by
  *      real percent, right stacked CPU/MEM tabular numbers, restrained colors
  *      (normal foreground/muted; ≥65 amber; ≥85 soft red; high-load host short
@@ -113,7 +114,7 @@ test("R160 r2 unit: mobileResourceBarStyle defaults to bars, accepts rings, and 
 });
 
 // ---------------------------------------------------------------------------
-// 2. Real react-native-web + headless Edge 390×844
+// 2. Repo-self-contained React DOM shim (r3 Y1: no react-native-web) + headless Edge 390×844
 // ---------------------------------------------------------------------------
 const bundle = await build({
   entryPoints: ["tests/r160-rnw-entry.jsx"],
@@ -276,7 +277,7 @@ const READ_COMMON = `
 `;
 
 // --------------------------- RNW: default bars -----------------------------
-test("R160 r2 RNW Edge 390×844 default bars: four equal-width hosts, dual vertical equalizer tracks bottom-up by real percent, right stacked 11px tabular CPU/MEM values with restrained colors (≥65 amber, ≥85 soft red, high-load alias follows), unready CPU empty track + —, dark adaptive track; 44px summary opens drawer directly with no intermediate list; bars screenshot saved", { timeout: 180000 }, async () => {
+test("R160 r2 DOM shim Edge 390×844 default bars: four equal-width hosts, dual vertical equalizer tracks bottom-up by real percent, right stacked 11px tabular CPU/MEM values with restrained colors (≥65 amber, ≥85 soft red, high-load alias follows), unready CPU empty track + —, dark adaptive track; 44px summary opens drawer directly with no intermediate list; bars screenshot saved", { timeout: 180000 }, async () => {
   const { page, errors } = await openPage();
   await mountFixture(page);
   const bars = await page.evaluate(`(() => {
@@ -489,7 +490,7 @@ test("R160 r2 RNW Edge 390×844 default bars: four equal-width hosts, dual verti
 });
 
 // ------------------- RNW: settings switch + rings + direct ------------------
-test("R160 r2 RNW Edge 390×844 rings: settings segmented radio switches bars→rings live and persists; four equal columns, two concentric 24/16px round-cap rings clockwise from 12, CPU normal/warning + memory normal/danger colors, same right stacked numbers, unready CPU track only, dark adaptive; clicking summary opens drawer directly with no intermediate list; rings + settings screenshots saved", { timeout: 180000 }, async () => {
+test("R160 r2 DOM shim Edge 390×844 rings: settings segmented radio switches bars→rings live and persists; four equal columns, two concentric 24/16px round-cap rings clockwise from 12, CPU normal/warning + memory normal/danger colors, same right stacked numbers, unready CPU track only, dark adaptive; clicking summary opens drawer directly with no intermediate list; rings + settings screenshots saved", { timeout: 180000 }, async () => {
   const { page, errors } = await openPage();
   await mountFixture(page);
   assert.equal(await page.locator('[data-testid="host-resource-bars-h1"]').count(), 1, "starts in persisted default bars");
@@ -745,4 +746,48 @@ test("R160 r2 RNW Edge 390×844 rings: settings segmented radio switches bars→
   assert.ok(darkRings.overflow.doc <= 390 && darkRings.overflow.root <= 390);
   assert.deepEqual(dark.errors, [], "zero console/page errors rings dark");
   await dark.page.close();
+});
+
+// ------------------------- DOM shim: Z1 three-digit width -------------------
+test("R160 r3 Z1 regression: the right stacked CPU/MEM value column reserves a fixed 22px minimum so three-digit 100 and two-digit percentages share exactly the same width in both bars and rings; 100% is also a full ring", { timeout: 180000 }, async () => {
+  const resources = resourceSpecs();
+  resources.h2.snapshot = { ...resources.h2.snapshot, cpuUsedCores: 12, cpuPercent: 100, cpuReady: true };
+  for (const [variant, prefs] of [["bars", defaultPrefs()], ["rings", defaultPrefs({ mobileResourceBarStyle: "rings" })]]) {
+    const { page, errors } = await openPage();
+    await mountFixture(page, { prefs, resources });
+    const widths = await page.evaluate(() => {
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      return ["h1", "h2", "h3", "h4"].flatMap((sid) => ["cpu", "mem"].map((kind) => {
+        const node = q(`host-resource-value-${kind}-${sid}`);
+        const cs = getComputedStyle(node);
+        return {
+          sid, kind, text: node.textContent,
+          width: node.getBoundingClientRect().width,
+          minWidth: cs.minWidth, fontSize: cs.fontSize, fontWeight: cs.fontWeight, fontVariantNumeric: cs.fontVariantNumeric,
+          left: node.getBoundingClientRect().left,
+        };
+      }));
+    });
+    const byKey = Object.fromEntries(widths.map((entry) => [`${entry.sid}-${entry.kind}`, entry]));
+    assert.equal(byKey["h2-cpu"].text, "100", `${variant}: triple-digit CPU value rendered verbatim`);
+    assert.equal(byKey["h2-mem"].text, "61", `${variant}: two-digit memory value on the same host`);
+    assert.equal(variant === "rings" ? await page.locator('[data-testid="host-resource-ring-cpu-full-h2"]').count() : 1, 1, "100% CPU renders a complete outer ring");
+    if (variant === "rings") {
+      assert.equal(await page.locator('[data-testid="host-resource-ring-cpu-right-clip-h2"]').count(), 0, "full 100% ring needs no partial clip");
+      assert.equal(await page.locator('[data-testid="host-resource-ring-cpu-cap-start-h2"]').count(), 0);
+    }
+    for (const entry of widths) {
+      assert.equal(entry.minWidth, "22px", `${variant} ${entry.sid} ${entry.kind}: fixed minimum width reserves room for three digits`);
+      assert.equal(entry.fontSize, "11px");
+      assert.equal(entry.fontWeight, "500");
+      assert.ok(entry.fontVariantNumeric.includes("tabular-nums"));
+      assert.ok(entry.width >= 22 - 0.01 && entry.width <= 22.05, `${variant} ${entry.sid} ${entry.kind}: value column width stays at the fixed 22px floor (${entry.width})`);
+    }
+    const numericWidths = widths.map((entry) => entry.width);
+    assert.ok(Math.max(...numericWidths) - Math.min(...numericWidths) <= 0.05, `${variant}: 100 and two-digit numbers have zero width drift (${Math.max(...numericWidths) - Math.min(...numericWidths)}px)`);
+    assert.ok(Math.abs(byKey["h2-cpu"].width - byKey["h2-mem"].width) <= 0.05, `${variant}: same-host 100 vs 61 widths identical`);
+    for (const sid of ["h1", "h2", "h3", "h4"]) assert.ok(Math.abs(byKey[`${sid}-cpu`].left - byKey[`${sid}-mem`].left) <= 0.01, `${variant} ${sid}: CPU/MEM stay left aligned`);
+    assert.deepEqual(errors, [], `zero console/page errors in ${variant} three-digit case`);
+    await page.close();
+  }
 });

@@ -1,12 +1,13 @@
 /**
- * R160 r2 test-only real react-native-web renderer for the plugin settings
- * surface. Production keeps importing @getpaseo/plugin/client/ui; the browser
- * harness aliases that module here so HostTreeSettingsScreen renders genuine
- * RNW primitives for screenshots and real clicks. Data/icon helpers are reused
- * from the existing browser host double.
+ * R160 r2/r3 test-only renderer for the plugin settings surface. Production
+ * keeps importing @getpaseo/plugin/client/ui; the browser harness aliases that
+ * module here so HostTreeSettingsScreen renders the repo-self-contained local
+ * React DOM primitives for screenshots and real clicks. No third-party RN
+ * runtime is imported (r3 Y1: react-native-web is not a declared dependency).
+ * Data/icon helpers are reused from the existing browser host double.
  */
 import React from "react";
-import * as RNW from "react-native-web";
+import * as RNW from "./r160-rnw-native.jsx";
 
 export { Icon, ProjectIcon, TextInput, copyText, useToast } from "./browser/host.jsx";
 

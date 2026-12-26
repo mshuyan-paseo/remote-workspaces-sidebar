@@ -216,7 +216,9 @@ const METER_ALIAS_FONT_WEIGHT = 400;
 const METER_VALUE_FONT_SIZE = 11;
 const METER_VALUE_FONT_WEIGHT = 500;
 const METER_VALUE_LINE_HEIGHT = 12;
-const METER_VALUE_MIN_WIDTH = 18;
+// Fixed floor fits three tabular digits ("100") so a mixed 100 / two-digit row
+// never drifts by subpixel glyph-width differences (r3 Z1).
+const METER_VALUE_MIN_WIDTH = 22;
 const METER_ITEM_GAP = 6;
 const METER_INTERNAL_GAP = 5;
 const METER_TRACK_LIGHT = "#dedee3";
