@@ -53,6 +53,18 @@
 - **保留更严格安全边界**：真实 oracle 的 `JSON.stringify/parse` 归一化会触发 getter/toJSON；本镜像拒绝任何访问器/Proxy/Symbol/不可枚举键/自定义原型且零执行，`tests/r147-workbench-qa.test.mjs` 与 `tests/r147-r2-blockers.test.mjs` 的 getter/Proxy 全量零 trap/零调用回归继续通过。既有测试夹具已改为真实 writer 一致的 `topics` 与算术自洽 `review`，原“stale review.items 直接驱动”断言改为 R145 topics 实时派生；归档编码预期改为 fail-closed 无摘要。
 - **对拍测试固化**：将真实 `166c0a3d` 的 `tests/fixtures/qa-canonical-vectors.json` 原字节引入 `tests/fixtures/qa-canonical-vectors.json`（SHA-256 `43B8A788E8E337ADB1BAFA81A546F18A66DAB44AD0D369DCC61B07194641FE4D9`），新增 `tests/r145-qa-canonical-parity.test.mjs` 2 条：digest 校验 + **34/34** `projectQaReview` 深度精确相等（含 `alertRevision`）及 complete status/has、light summary/wire/decode/decorate 全链路一致；另 7 项漂移探针（review/topics 不一致双向、emoji49、31 active、revision 越界+重复 cardBinding、archived）与真实 oracle 仓外实测 7/7 MATCH；fixture legacySamples 4 项布尔口径 4/4 一致。
 
+### r3 终核 4 项精准阻断封箱（2026-12-26，基于 `18520b9953e3b3b82e82274b47e9159d1e436fdc`，版本号保持 `0.12.10`）
+
+- **R149-02 真实 RNW DOM ARIA**：真实 `react-native-web@0.21.2` 只透传显式 `aria-*`，不映射 `accessibilityState`。`client/host-resource-bar.tsx` 摘要按钮保留 `accessibilityState={{expanded:!collapsed}}` 并显式 `aria-expanded={!collapsed}`；抽屉刷新周期按钮保留 `accessibilityState={{selected}}` 并显式 `aria-selected={selected}`。测试宿主 `tests/browser/host.jsx` 的 `Pressable` 彻底删除把 `accessibilityState.expanded/selected` 伪映射成 `aria-*` 的失真代码（第699行改为仅透传显式 `"aria-expanded"`/`"aria-selected"` props）；同时为 `client/host-tree-view.tsx` 既有依赖真实 DOM `aria-expanded` 的空闲行开关/工作区开关/会话箭头补显式 `aria-expanded`，真实 Edge R149（展开/收起、周期 10→5→10 等）与 R73 均直接锁定真实 DOM 属性。
+- **R147-04 >64 KiB QA 文档 fail-closed**：`client/session-workbench-qa.ts` 新增 `MAX_WORKBENCH_QA_DOC_UTF8_BYTES = 64 * 1024` 与 `measureSafeJsonUtf8WithinLimit`：先全描述符校验普通对象/纯数组/原始值，再仅对安全原始字符串与数字调用 `JSON.stringify` 计算 JSON 转义后的 UTF-8 字节（绝不对 `rawDoc`/对象/数组调用 `JSON.stringify`，零 getter、零 Proxy trap、零 toJSON）；同步计入完整、轻量摘要、wire、目录所共用的 `parseQaV1Doc`。`===65536` 合法接受，`65537` 与 `padding:"x".repeat(70*1024)`（>70KB）以及多字节 UTF-8 越界均整档无效、不提升、不排定时器、wire 无摘要且抑制 legacy；带抛错 getter/Proxy 的越界输入保持零执行。
+- **R147-05 非法 `awaiting.expiresAt` 双路径统一 fail-closed**：`parseProjectionTopic` 的 `expiresAt` 由有限 number 收紧为 `isSafeNonNegInt`；`NOW+1000.5`、`-5`、`Number.MAX_SAFE_INTEGER+100`（及 NaN/Infinity）完整投影返回 null、不提升，`summarizeWorkbenchReview` 同步 null，wire 不产摘要/解码无 invalid 分裂；合法安全非负整数仍完整/轻量一致。
+- **R147-06 >40 可行动主题双路径统一 fail-closed**：`parseQaV1Doc` 在 topics 描述符投影后统计潜在可行动主题（`awaitingExpiresAt !== null || unreadAssistant === true`），超过 `MAX_WORKBENCH_REVIEW_ITEMS=40` 即整档拒绝，完整/status/摘要/wire/目录一致；41 个 pending、41 个 unread、30 pending+11 unread 全部不提升且无轻量摘要，40 个可行动主题边界仍完整/轻量接受；真实 canonical `too-many-active-topics` 31 项及 34/34 规范对拍全部保持通过。
+
+#### r3 先红后绿（仓外 `logs/r3-red-baseline.log`）
+
+- 红基线严格在未改生产的 `18520b9953e3b3b82e82274b47e9159d1e436fdc` 上（仅新增/调整测试及诚实化测试宿主）：新增 `tests/r147-r3-containment.test.mjs` **0/3**（R147-04 65537B 仍被完整/轻量投影；R147-05 浮点 expiresAt 完整提升；R147-06 41 可行动主题完整提升）；R149 UI 结构 **4/7**（3 条缺显式 `aria-expanded`/`aria-selected` props）；真实 Edge R149 去掉伪映射后 **4/8**（摘要/展开点击/R148-1/R148-2 的 `aria-expanded`/`aria-selected` 真实 DOM 断言失败）；附带暴露既有 R73 工作区空闲开关真实 DOM `aria-expanded` 缺失 **0/1**。
+- 修复后 r3 定向：新单元 **3/3**、R145 canonical parity **2/2（34/34+漂移）**、R149 UI **7/7**、真实 Edge R149 **8/8**、真实 Edge R73 **1/1**；最终全套门禁计数见本轮 `logs/r3-final-*.log`。
+
 ## v0.12.10（2026-12-26）
 
 > 242-RWS-r140 系列未发版变更，基于 `v0.12.9`；仅功能分支 `feat/r140-242-audit-fixes`，版本号保持 `0.12.9`。

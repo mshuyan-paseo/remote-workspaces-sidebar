@@ -41,6 +41,13 @@
  *
  * ZERO static imports of Node builtins; Proxy detection uses the optional
  * guarded `process.getBuiltinModule("node:util")?.types?.isProxy` check.
+ *
+ * r3 containment (family-pc final review blockers R147-04/05/06): the validated QA doc must
+ * serialize to <= 64 KiB UTF-8, measured descriptor-by-descriptor (JSON.stringify
+ * is never called on rawDoc/objects/arrays, only on safe primitive leaves);
+ * topic awaiting.expiresAt must be a safe non-negative integer; and more than
+ * 40 potentially actionable topics fail closed at parse time so complete,
+ * summary/wire and directory paths agree.
  */
 import { readPendingChoiceExpiries } from "./session-workbench-choices.ts";
 
@@ -532,10 +539,122 @@ function validateTopicsJson(raw: unknown): boolean {
   }
 }
 
+/** R3 R147-04: R145 writer hard metadata budget (64 KiB UTF-8 of serialized QA doc). */
+export const MAX_WORKBENCH_QA_DOC_UTF8_BYTES = 64 * 1024;
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; index += 1; } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+/** UTF-8 byte length of JSON.stringify(primitive). Only ever called on validated primitives, never on rawDoc. */
+function jsonPrimitiveUtf8Bytes(value: string | number | boolean | null): number | null {
+  if (value === null) return 4;
+  if (typeof value === "boolean") return value ? 4 : 5;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+    const serialized = JSON.stringify(value);
+    return typeof serialized === "string" ? serialized.length : null;
+  }
+  if (typeof value === "string") {
+    const serialized = JSON.stringify(value);
+    return typeof serialized === "string" ? utf8ByteLength(serialized) : null;
+  }
+  return null;
+}
+
+/**
+ * R147-04 r3: descriptor-only, side-effect-free UTF-8 byte accounting for the
+ * serialized QA document. Never calls JSON.stringify on rawDoc (or any object/
+ * array); only validated primitive strings/numbers/booleans/null pass through
+ * JSON.stringify for their exact JSON escaping. Accessors/Proxy/Symbol/hidden
+ * keys/custom prototypes/functions/non-JSON values fail closed without running.
+ * Stops early once the budget is exceeded, so a 70 KiB padding string is cheap.
+ */
+function measureSafeJsonUtf8WithinLimit(raw: unknown, maxBytes: number): boolean {
+  if (isProxyValue(raw)) return false;
+  if (!prototypesUnpolluted()) return false;
+  const budget = { bytes: 0, nodes: 0 };
+  const MAX_NODES = 20000;
+  const MAX_DEPTH = 16;
+  const add = (bytes: number): boolean => {
+    budget.bytes += bytes;
+    return budget.bytes <= maxBytes;
+  };
+  const measure = (value: unknown, depth: number): boolean => {
+    budget.nodes += 1;
+    if (budget.nodes > MAX_NODES || depth > MAX_DEPTH) return false;
+    if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      const bytes = jsonPrimitiveUtf8Bytes(value);
+      return bytes !== null && add(bytes);
+    }
+    if (typeof value !== "object") return false;
+    if (isProxyValue(value)) return false;
+    if (Array.isArray(value)) {
+      if (Object.getPrototypeOf(value) !== ARRAY_PROTOTYPE) return false;
+      const lengthDescriptor = Object.getOwnPropertyDescriptor(value, "length");
+      if (!lengthDescriptor || !("value" in lengthDescriptor)) return false;
+      const length = lengthDescriptor.value;
+      if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > 5000) return false;
+      const keys = Reflect.ownKeys(value);
+      if (keys.length !== length + 1) return false;
+      let sawLength = false;
+      for (const key of keys) {
+        if (key === "length") { sawLength = true; continue; }
+        if (typeof key !== "string" || !/^(0|[1-9]\d*)$/.test(key)) return false;
+        const index = Number(key);
+        if (!Number.isSafeInteger(index) || index < 0 || index >= length) return false;
+      }
+      if (!sawLength) return false;
+      if (!add(2 + Math.max(0, length - 1))) return false;
+      for (let index = 0; index < length; index += 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+        if (!descriptor || !("value" in descriptor)) return false;
+        if (descriptor.get !== undefined || descriptor.set !== undefined || descriptor.enumerable !== true) return false;
+        if (!measure(descriptor.value, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (!isStrictPlainObject(value)) return false;
+    const keys = Reflect.ownKeys(value);
+    if (!add(2)) return false;
+    let written = 0;
+    for (const key of keys) {
+      if (typeof key !== "string") return false;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor)) return false;
+      if (descriptor.get !== undefined || descriptor.set !== undefined || descriptor.enumerable !== true) return false;
+      const keyBytes = jsonPrimitiveUtf8Bytes(key);
+      if (keyBytes === null || !add((written > 0 ? 1 : 0) + keyBytes + 1)) return false;
+      if (!measure(descriptor.value, depth + 1)) return false;
+      written += 1;
+    }
+    return true;
+  };
+  try {
+    return measure(raw, 0);
+  } catch {
+    return false;
+  }
+}
+
 function parseQaV1Doc(raw: unknown): QaV1DocSnapshot | null {
   const fields = snapshotStrictFields(raw, QA_DOC_KEYS);
   if (fields === null) return null;
   if (!hasOnlyWhitelistedFields(fields, ["version", "agentId", "revision", "nextSeq", "archivedAt", "updatedAt", "review", "topics"])) return null;
+  // R147-04: the complete and light paths share this parser, so the 64 KiB
+  // serialized UTF-8 budget fails closed identically everywhere without ever
+  // invoking JSON.stringify on rawDoc or executing any getter.
+  if (!measureSafeJsonUtf8WithinLimit(raw, MAX_WORKBENCH_QA_DOC_UTF8_BYTES)) return null;
   if (fields.get("version") !== 1) return null;
   // R145 qaAgentIdSchema: 1..256, already trimmed, ASCII identifier subset only.
   const agentId = parseQaAgentId(fields.get("agentId"));
@@ -557,6 +676,14 @@ function parseQaV1Doc(raw: unknown): QaV1DocSnapshot | null {
   // topic projection fields are well-formed JSON descriptors.
   const topics = parseQaTopicsProjection(fields.get("topics"));
   if (topics === null) return null;
+  // R147-06: more than maxReviewItems (40) potentially actionable topics is
+  // rejected at parse time so complete, status, summary/wire and directory all
+  // fail closed consistently. The canonical 31-topic consumer vector stays valid.
+  let actionableTopics = 0;
+  for (const topic of topics) {
+    if (topic.awaitingExpiresAt !== null || topic.unreadAssistant === true) actionableTopics += 1;
+  }
+  if (actionableTopics > MAX_WORKBENCH_REVIEW_ITEMS) return null;
   return Object.freeze({ version: 1, agentId, revision, nextSeq, archivedAt: archivedAt as number | null, updatedAt, review, topics });
 }
 
@@ -582,7 +709,9 @@ function parseProjectionTopic(raw: unknown): QaProjectionTopic | null {
     const expiresDescriptor = Object.getOwnPropertyDescriptor(awaiting, "expiresAt");
     if (!expiresDescriptor || !("value" in expiresDescriptor)) return null;
     if (expiresDescriptor.get !== undefined || expiresDescriptor.set !== undefined) return null;
-    if (typeof expiresDescriptor.value !== "number" || !Number.isFinite(expiresDescriptor.value)) return null;
+    // R147-05: valid awaiting expiries use the same safeNonNegInt rule as the
+    // wire summary parser so float/negative/unsafe values fail closed everywhere.
+    if (!isSafeNonNegInt(expiresDescriptor.value)) return null;
     awaitingExpiresAt = expiresDescriptor.value;
   }
   return Object.freeze({ unreadAssistant: unreadDescriptor.value, awaitingExpiresAt });

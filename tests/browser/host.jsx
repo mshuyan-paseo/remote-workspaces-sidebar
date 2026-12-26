@@ -679,7 +679,7 @@ export function Text({ children, style, numberOfLines, accessibilityRole, access
 // R9: RN-web Pressable forwards its ref to a focusable host node (tabIndex 0
 // unless disabled) and exposes focus()/blur(). The keyboard-focus recovery
 // tests need the same contract from this double.
-export const Pressable = forwardRef(function Pressable({ children, style, onPress, onLongPress, onPressIn, onPressOut, onHoverIn, onHoverOut, onFocus, onBlur, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID }, ref) {
+export const Pressable = forwardRef(function Pressable({ children, style, onPress, onLongPress, onPressIn, onPressOut, onHoverIn, onHoverOut, onFocus, onBlur, disabled, accessibilityLabel, accessibilityRole, accessibilityState, testID, "aria-expanded": ariaExpanded, "aria-selected": ariaSelected }, ref) {
   if (controls.renderLog && typeof accessibilityLabel === 'string') controls.renderLog.push(accessibilityLabel);
   const [pressed, setPressed] = useState(false);
   const isDisabled = Boolean(disabled || accessibilityState?.disabled);
@@ -696,7 +696,7 @@ export const Pressable = forwardRef(function Pressable({ children, style, onPres
     },
   }), []);
   return (
-    <div ref={nodeRef} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={isDisabled || undefined} aria-expanded={accessibilityState?.expanded === undefined ? undefined : Boolean(accessibilityState.expanded)} aria-selected={accessibilityState?.selected === undefined ? undefined : Boolean(accessibilityState.selected)} data-testid={testID}
+    <div ref={nodeRef} role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} aria-disabled={isDisabled || undefined} aria-expanded={ariaExpanded} aria-selected={ariaSelected} data-testid={testID}
       tabIndex={isDisabled ? undefined : 0}
       onClick={isDisabled ? undefined : (event) => onPress?.(event)}
       onContextMenu={onLongPress ? (event) => { event.preventDefault(); if (!isDisabled) onLongPress(event); } : undefined}

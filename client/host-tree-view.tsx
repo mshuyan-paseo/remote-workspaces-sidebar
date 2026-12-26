@@ -772,6 +772,7 @@ function QuietTextButton({
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={accessibilityState}
+      aria-expanded={accessibilityState?.expanded}
       onPress={onPress}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
@@ -842,6 +843,7 @@ function IdleToggleRow({
       accessibilityRole="button"
       accessibilityLabel={presentation.accessibilityLabel}
       accessibilityState={presentation.accessibilityState}
+      aria-expanded={presentation.accessibilityState.expanded}
       onPress={onPress}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
@@ -1197,6 +1199,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
           accessibilityRole="button"
           accessibilityLabel={`${sessionsOpen ? "折叠" : "展开"}会话 ${title}`}
           accessibilityState={{ expanded: sessionsOpen }}
+          aria-expanded={sessionsOpen}
           onPress={() => onToggleSessions?.(reference.key)}
           style={{
             alignSelf: "stretch",

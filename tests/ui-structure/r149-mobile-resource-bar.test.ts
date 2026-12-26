@@ -147,6 +147,7 @@ test("R149 ui-structure: compact/mobile bar is same-surface frameless Style A �
   const summary = byTestId(renderer, "host-resource-summary");
   assert.ok(summary, "collapsed default renders the single summary row");
   assert.equal(summary!.props.accessibilityState?.expanded, false);
+  assert.equal(summary!.props["aria-expanded"], false, "R149-02 r3: explicit aria-expanded mirrors expanded state for real RNW DOM");
   const summaryStyle = flat(summary!.props.style);
   assert.ok(Number(summaryStyle.minHeight) >= 44, "summary touch target ≥ 44px");
   const summaryText = textOf(summary!);
@@ -260,8 +261,10 @@ test("R149 ui-structure: 5+ hosts fold the summary tail into a compact +K badge 
   assert.equal(textOf(badge!), "+1");
   assert.equal(summary.findAll((node) => String(node.type) === "Text" && textOf(node) === "●").length, 4, "only four chips render in the summary");
   assert.equal(summary.props.accessibilityState?.expanded, false);
+  assert.equal(summary.props["aria-expanded"], false, "r3 explicit aria-expanded false before toggle");
   await press(summary);
   assert.equal(byTestId(renderer, "host-resource-summary")!.props.accessibilityState?.expanded, true, "summary accessibilityState.expanded toggles");
+  assert.equal(byTestId(renderer, "host-resource-summary")!.props["aria-expanded"], true, "r3 explicit aria-expanded toggles with accessibilityState");
   const detailsText = textOf(byTestId(renderer, "host-resource-details")!);
   for (const host of zHosts) assert.ok(detailsText.includes(host.label), `expanded detail still lists folded host ${host.label}`);
   assert.equal((renderer.root.findAll((n) => typeof n.type === "string" && typeof n.props.testID === "string" && n.props.testID.startsWith("host-resource-row-"))).length, 5);
@@ -310,10 +313,14 @@ test("R149 ui-structure: clicking anywhere in the expanded area opens the detail
   }
   assert.equal(intervalButtons[1]!.props.accessibilityState?.selected, true, "default 10s selected");
   assert.equal(intervalButtons[0]!.props.accessibilityState?.selected, false);
+  assert.equal(intervalButtons[1]!.props["aria-selected"], true, "r3 explicit aria-selected mirrors selected state for real RNW DOM");
+  assert.equal(intervalButtons[0]!.props["aria-selected"], false);
   await press(intervalButtons[0]);
   assert.equal(res.readHostResourcePreferences().intervalSec, 5, "5s selected and remembered");
   assert.equal(byTestId(renderer, "host-resource-interval-5")!.props.accessibilityState?.selected, true);
   assert.equal(byTestId(renderer, "host-resource-interval-10")!.props.accessibilityState?.selected, false);
+  assert.equal(byTestId(renderer, "host-resource-interval-5")!.props["aria-selected"], true, "r3 explicit aria-selected follows selection after real press");
+  assert.equal(byTestId(renderer, "host-resource-interval-10")!.props["aria-selected"], false);
   await press(byTestId(renderer, "host-resource-interval-15"));
   assert.equal(res.readHostResourcePreferences().intervalSec, 15);
   await press(byTestId(renderer, "host-resource-interval-30"));

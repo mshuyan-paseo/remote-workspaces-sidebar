@@ -282,6 +282,7 @@ function ResourceDetailDrawer({
                       accessibilityRole="button"
                       accessibilityLabel={`刷新周期 ${sec} 秒`}
                       accessibilityState={{ selected }}
+                      aria-selected={selected}
                       onPress={() => onSelectInterval(sec)}
                       style={{
                         minWidth: TOUCH_TARGET_SIZE,
@@ -462,6 +463,7 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
         accessibilityRole="button"
         accessibilityLabel={collapsed ? "主机资源摘要，点击展开" : "主机资源摘要，点击收起"}
         accessibilityState={{ expanded: !collapsed }}
+        aria-expanded={!collapsed}
         onPress={toggleCollapsed}
         style={{
           minHeight: TOUCH_TARGET_SIZE,
