@@ -105,7 +105,7 @@ function barProps(extra: Record<string, unknown> = {}) {
   return { hosts: [], theme: lightTheme, layout: { compact: true, platform: "web" }, ...extra } as any;
 }
 
-test("R149/R153/R160 ui-structure: bar stays fused in surface2 with typographic chips (no dot glyph); 5+ hosts fold the tail into +K while the expanded list keeps every host", async () => {
+test("R149/R153/R160/R160-r2 ui-structure: graphical bars stay fused in surface2; 5+ hosts fold the tail into +K with no intermediate expanded list, and pressing the top summary opens the drawer directly with every host", async () => {
   clearPool();
   const zHosts = ["零一", "零二", "零三", "零四", "零五"].map((label, index) => ({ serverId: `z${index + 1}`, label, status: "online" }));
   const zSnapshots = Object.fromEntries(zHosts.map((host, index) => [host.serverId, snapshot(host.serverId, { cpuPercent: 41 + index, memPercent: 61 + index })]));
@@ -117,29 +117,39 @@ test("R149/R153/R160 ui-structure: bar stays fused in surface2 with typographic 
   assert.equal(flat(bar.props.style).backgroundColor, lightTheme.colors.surface2, "R160 fuses into the official quota surface2 gray block");
   assert.equal(flat(bar.props.style).borderBottomWidth, 1);
   const summary = byTestId(renderer, "host-resource-summary")!;
-  const text = textOf(summary).replace(/\s+/g, " ").trim();
-  for (const visible of ["零 41/61", "零二 42/62", "零三 43/63", "零四 44/64"]) assert.ok(text.includes(visible), `summary shows ${visible}: ${text}`);
-  assert.equal(text.includes("零五"), false, "hidden fifth host chip is folded away from the one-line summary");
+  assert.equal(textOf(byTestId(renderer, "host-resource-chip-name-z1")!), "零");
+  assert.equal(textOf(byTestId(renderer, "host-resource-chip-name-z2")!), "零二");
+  assert.equal(textOf(byTestId(renderer, "host-resource-chip-name-z3")!), "零三");
+  assert.equal(textOf(byTestId(renderer, "host-resource-chip-name-z4")!), "零四");
+  for (const [sid, cpu, mem] of [["z1", "41", "61"], ["z2", "42", "62"], ["z3", "43", "63"], ["z4", "44", "64"]] as const) {
+    assert.equal(textOf(byTestId(renderer, `host-resource-value-cpu-${sid}`)!), cpu);
+    assert.equal(textOf(byTestId(renderer, `host-resource-value-mem-${sid}`)!), mem);
+    assert.ok(byTestId(renderer, `host-resource-meter-cpu-fill-${sid}`), `visible host ${sid} renders the CPU equalizer fill`);
+    assert.ok(byTestId(renderer, `host-resource-meter-mem-fill-${sid}`), `visible host ${sid} renders the memory equalizer fill`);
+  }
+  assert.equal(byTestId(renderer, "host-resource-chip-z5"), null, "hidden fifth host is folded away from the single graphical row");
+  assert.equal(byTestId(renderer, "host-resource-chip-name-z5"), null);
   assert.equal(textOf(summary).includes("●"), false, "R153 removed the colored status dot from the summary");
   const badge = byTestId(renderer, "host-resource-overflow-badge");
   assert.ok(badge, "5th host folds tail into a compact +K badge");
   assert.equal(textOf(badge!), "+1");
-  assert.equal(summary.props.accessibilityState?.expanded, false);
-  assert.equal(summary.props["aria-expanded"], false, "explicit aria-expanded false before toggle");
+  assert.equal(summary.props.accessibilityLabel, "主机资源用量，点击查看详情");
+  assert.equal(summary.props.accessibilityState, undefined, "R160 r2 removed the expand/collapse state");
+  assert.equal(summary.props["aria-expanded"], undefined, "no aria-expanded on direct-open summary");
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "no intermediate expanded list exists");
+  assert.equal(byTestId(renderer, "host-resource-drawer"), null, "drawer stays closed before the press");
   await press(summary);
-  assert.equal(byTestId(renderer, "host-resource-summary")!.props.accessibilityState?.expanded, true, "summary accessibilityState.expanded toggles");
-  assert.equal(byTestId(renderer, "host-resource-summary")!.props["aria-expanded"], true, "explicit aria-expanded toggles with accessibilityState");
-  const details = byTestId(renderer, "host-resource-details")!;
-  const detailsText = textOf(details);
-  for (const host of zHosts) assert.ok(detailsText.includes(host.label), `expanded detail still lists folded host ${host.label}`);
-  const rows = renderer.root.findAll((n) => typeof n.type === "string" && typeof n.props.testID === "string" && n.props.testID.startsWith("host-resource-row-"));
-  assert.equal(rows.length, 5, "expanded list keeps all five hosts as compact single-line rows");
-  for (const row of rows) assert.equal(flat(row.props.style).height, 28);
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "pressing the summary never inserts an intermediate four-row list");
+  assert.equal(byTestId(renderer, "host-resource-row-z1"), null);
+  const drawer = byTestId(renderer, "host-resource-drawer")!;
+  assert.ok(drawer, "one press opens the detail drawer directly");
+  const drawerText = textOf(drawer);
+  for (const host of zHosts) assert.ok(drawerText.includes(host.label), `drawer still lists folded host ${host.label}`);
   await unmountStructure(renderer);
   clearPool();
 });
 
-test("R149/R153 ui-structure: long unknown host names shrink with tail ellipsis and right metrics never shrink; ready-null CPU used cores uses 已用 — / 共 N 核, unready CPU shows — / 采样中… and never fabricates 0.0", async () => {
+test("R149/R153/R160-r2 ui-structure: long unknown host aliases stay single-line inside flex:1 graphical items without overflow; pressing the top row opens the drawer whose ready-null CPU used cores uses 已用 — / 共 N 核, unready CPU shows — / 采样中… and never fabricates 0.0", async () => {
   clearPool();
   const longZh = "超长中文主机名称用于验证截断收缩边界零一二三四五六七八九十甲乙丙丁戊己庚辛壬癸";
   const longEn = "EXTREMELY-LONG-UNKNOWN-ENGLISH-HOSTNAME-FOR-MOBILE-OVERFLOW-BOUNDARY-abcdefghijklmnopqrstuvwxyz-0123456789";
@@ -156,30 +166,31 @@ test("R149/R153 ui-structure: long unknown host names shrink with tail ellipsis 
     lu: snapshot("lu", { cpuCores: 8, cpuUsedCores: 7, cpuPercent: 42, cpuReady: false, memPercent: 51, totalMemMB: 16 * 1024, usedMemMB: 8 * 1024 }),
   };
   installPool(resources);
-  res.writeHostResourcePreferences({ collapsed: false });
   const renderer = await renderStructure(h(MobileHostResourceBar, barProps({ hosts })));
   await flushUi();
   assertCleanStructure(renderer.toJSON());
+  const expectedValues: Record<string, [string, string]> = { lz: ["44", "68"], le: ["25", "50"], ln: ["37", "55"], lu: ["—", "51"] };
   for (const serverId of ["lz", "le", "ln", "lu"]) {
-    const name = byTestId(renderer, `host-resource-name-${serverId}`)!;
-    const ns = flat(name.props.style);
-    assert.equal(name.props.numberOfLines, 1);
-    assert.equal(name.props.ellipsizeMode, "tail");
-    assert.equal(ns.flexGrow, 1);
-    assert.equal(ns.flexShrink, 1);
-    assert.equal(ns.minWidth, 0);
-    const metrics = byTestId(renderer, `host-resource-metrics-${serverId}`)!;
-    assert.equal(flat(metrics.props.style).flexShrink, 0, "right metrics never shrink");
-    const row = byTestId(renderer, `host-resource-row-${serverId}`)!;
-    assert.equal(flat(row.props.style).minWidth, 0, "row content container minWidth 0");
+    const item = byTestId(renderer, `host-resource-chip-${serverId}`)!;
+    const is = flat(item.props.style);
+    assert.equal(is.flexGrow, 1, "each graphical host item fills an equal flex:1 column");
+    assert.equal(is.flexShrink, 1);
+    assert.equal(is.flexBasis, 0);
+    assert.equal(is.minWidth, 0, "flex item minWidth 0 prevents long aliases from overflowing");
+    assert.equal(is.justifyContent, "center");
+    const name = byTestId(renderer, `host-resource-chip-name-${serverId}`)!;
+    assert.equal(name.props.numberOfLines, 1, "short alias is single-line");
+    assert.equal(flat(name.props.style).flexShrink, 0, "alias never collapses");
+    assert.ok(byTestId(renderer, `host-resource-values-${serverId}`), "right stacked value column exists");
+    assert.equal(textOf(byTestId(renderer, `host-resource-value-cpu-${serverId}`)!), expectedValues[serverId][0]);
+    assert.equal(textOf(byTestId(renderer, `host-resource-value-mem-${serverId}`)!), expectedValues[serverId][1]);
+    assert.equal(flat(byTestId(renderer, `host-resource-values-${serverId}`)!.props.style).flexShrink, 0, "right value column never shrinks");
   }
-  const rowText = (id: string) => textOf(byTestId(renderer, `host-resource-row-${id}`)!);
-  assert.equal(textOf(byTestId(renderer, "host-resource-expanded-cpu-lu")!), "—", "cpuReady:false shows honest em dash");
-  assert.equal(textOf(byTestId(renderer, "host-resource-expanded-cpu-ln")!), "37%", "ready CPU percent remains visible even when used cores are missing");
-  assert.equal(/7\.0|0\.0|--%|--\//.test(rowText("lu")), false, "unready row never fabricates used cores or percent");
-  assert.equal(textOf(byTestId(renderer, "host-resource-expanded-cpu-lz")!), "44%");
-  assert.ok(rowText("ln").includes("37%"));
-  await press(byTestId(renderer, "host-resource-details"));
+  assert.equal(byTestId(renderer, "host-resource-meter-cpu-fill-lu"), null, "cpuReady:false shows an empty CPU track, never a fabricated fill");
+  assert.equal(flat(byTestId(renderer, "host-resource-value-mem-lz")!.props.style).color, lightTheme.colors.statusWarning, "lz memory 68 uses warning tone");
+  assert.equal(flat(byTestId(renderer, "host-resource-value-mem-le")!.props.style).color, lightTheme.colors.foregroundMuted, "normal memory uses the softer muted tone");
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "no intermediate expanded rows");
+  await press(byTestId(renderer, "host-resource-summary"));
   const drawer = byTestId(renderer, "host-resource-drawer")!;
   assert.ok(drawer);
   const drawerText = textOf(drawer);
@@ -199,7 +210,7 @@ test("R149/R153 ui-structure: long unknown host names shrink with tail ellipsis 
   clearPool();
 });
 
-test("R149/R153 ui-structure: missing CHO, rejected or invalid RPC degrade silently to hidden bar or only healthy hosts in the new typographic summary without toasts", async () => {
+test("R149/R153/R160-r2 ui-structure: missing CHO, rejected or invalid RPC degrade silently to hidden bar or only healthy hosts in the graphical bars summary without toasts", async () => {
   clearPool();
   resetHarness();
   const hosts = [
@@ -223,10 +234,13 @@ test("R149/R153 ui-structure: missing CHO, rejected or invalid RPC degrade silen
   const summary = byTestId(partial, "host-resource-summary");
   assert.ok(summary, "one healthy host still renders");
   const text = textOf(summary!).replace(/\s+/g, " ").trim();
-  assert.ok(text.includes("本 26/88"), `only the ready host is shown: ${text}`);
+  assert.equal(textOf(byTestId(partial, "host-resource-chip-name-h3")!), "本");
+  assert.equal(textOf(byTestId(partial, "host-resource-value-cpu-h3")!), "26");
+  assert.equal(textOf(byTestId(partial, "host-resource-value-mem-h3")!), "88");
+  assert.ok(byTestId(partial, "host-resource-meter-cpu-fill-h3"), "only the ready host is shown with its equalizer");
   assert.equal(text.includes("公"), false);
   assert.equal(text.includes("家"), false);
-  assert.equal(flat(byTestId(partial, "host-resource-chip-value-h3")!.props.style).color, lightTheme.colors.statusDanger, "peak 88 uses the soft danger tone only for the ready host");
+  assert.equal(flat(byTestId(partial, "host-resource-value-mem-h3")!.props.style).color, lightTheme.colors.statusDanger, "peak 88 uses the soft danger tone only for the ready host");
   assert.deepEqual(harness.toastCalls, []);
   await unmountStructure(partial);
   clearPool();
@@ -292,14 +306,13 @@ test("R149 ui-structure r2: an open detail drawer is not auto-closed by a transi
     h2: snapshot("h2"),
   });
   res.resetHostResourcePreferences();
-  res.writeHostResourcePreferences({ collapsed: false });
   const hosts = [
     { serverId: "h1", label: "公司-pc", status: "online" },
     { serverId: "h2", label: "家-pc", status: "online" },
   ];
   const renderer = await renderStructure(h(MobileHostResourceBar, barProps({ hosts })));
   await flushUi();
-  await press(byTestId(renderer, "host-resource-details"));
+  await press(byTestId(renderer, "host-resource-summary"));
   assert.ok(byTestId(renderer, "host-resource-drawer"), "drawer opened");
   // Transient fluctuation: no online host samples for one refresh, then samples return.
   await act(async () => {

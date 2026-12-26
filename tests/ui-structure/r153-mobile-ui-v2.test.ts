@@ -215,9 +215,9 @@ function barProps(extra: Record<string, unknown> = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Resource bar collapsed + expanded
+// 1. Resource bar default graphical bars + rings variant (direct-open summary, no intermediate expanded list)
 // ---------------------------------------------------------------------------
-test("R153/R160 ui-structure: collapsed bar fuses into surface2 with no green dot — muted 14px alias + 14px/500 tabular numerals, threshold colors only ≥65/≥85, compact ~36px visual row with invisible hitSlop, aria-expanded intact", async () => {
+test("R153/R160/R160-r2 ui-structure: default graphical bars stay fused in surface2 with no dot — 14px aliases, dual bottom-up fill tracks, right stacked 11px/500 tabular values, restrained colors, compact ~36px row with invisible hitSlop, direct-open summary", async () => {
   clearPool();
   const snaps = previewSnapshots();
   snaps.h3.memPercent = 88;
@@ -236,10 +236,11 @@ test("R153/R160 ui-structure: collapsed bar fuses into surface2 with no green do
     assert.ok(!barStyle[forbidden], `frameless: no ${forbidden}`);
   }
   const summary = byTestId(renderer, "host-resource-summary")!;
-  assert.ok(summary, "collapsed summary renders");
+  assert.ok(summary, "graphical summary renders");
   assert.equal(summary.props.accessibilityRole, "button");
-  assert.equal(summary.props.accessibilityState?.expanded, false);
-  assert.equal(summary.props["aria-expanded"], false);
+  assert.equal(summary.props.accessibilityLabel, "主机资源用量，点击查看详情");
+  assert.equal(summary.props.accessibilityState, undefined, "R160 r2 removes the expand/collapse state");
+  assert.equal(summary.props["aria-expanded"], undefined);
   const summaryStyle = flat(summary.props.style);
   assert.equal(summaryStyle.paddingHorizontal, 16);
   assert.equal(summaryStyle.minHeight, 36, "R160 compact official-quota-like visual height ~36px");
@@ -247,138 +248,165 @@ test("R153/R160 ui-structure: collapsed bar fuses into surface2 with no green do
   assert.equal(summary.props.hitSlop?.bottom, 4);
   assert.ok(summaryStyle.minHeight + summary.props.hitSlop.top + summary.props.hitSlop.bottom >= 44, "invisible vertical hitSlop keeps a ≥44px touch target");
   const row = byTestId(renderer, "host-resource-summary-row")!;
-  assert.equal(flat(row.props.style).gap, 12, "measured chip gap 12px");
-  const summaryText = norm(textOf(summary));
-  for (const expected of ["公 38/59", "家 34/76", "本 31/88", "笼 9/51"]) assert.ok(summaryText.includes(expected), `summary shows ${expected}: ${summaryText}`);
+  assert.equal(flat(row.props.style).gap, 6, "R160 r2 equal host columns use one 6px gap token");
+  assert.equal(flat(row.props.style).alignItems, "center");
   assert.equal(textOf(summary).includes("●"), false, "no glaring green dot remains");
-  assert.equal(byTestId(renderer, "host-resource-overflow-badge"), null, "four regular chips fit with no +K");
-  assert.equal(byTestId(renderer, "host-resource-details"), null, "details hidden while collapsed");
-  assert.equal(byTestId(renderer, "host-resource-cpu-bar-h1"), null, "no bulky bars in the collapsed bar");
-  for (const [sid, shortName, value, severity] of [
-    ["h1", "公", "38/59", "normal"],
-    ["h2", "家", "34/76", "warning"],
-    ["h3", "本", "31/88", "danger"],
-    ["h4", "笼", "9/51", "normal"],
+  assert.equal(byTestId(renderer, "host-resource-overflow-badge"), null, "four regular hosts fit with no +K");
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "no intermediate four-row list");
+  assert.equal(byTestId(renderer, "host-resource-drawer"), null, "drawer closed before press");
+  assert.equal(allWithTestIdPrefix(renderer, "host-resource-ring-").length, 0, "default bars style renders no rings");
+  for (const [sid, shortName, cpuText, memText] of [
+    ["h1", "公", "38", "59"],
+    ["h2", "家", "34", "76"],
+    ["h3", "本", "31", "88"],
+    ["h4", "笼", "9", "51"],
   ] as const) {
-    const chip = byTestId(renderer, `host-resource-chip-${sid}`)!;
-    assert.ok(chip, `chip ${sid} exists`);
+    const item = byTestId(renderer, `host-resource-chip-${sid}`)!;
+    assert.ok(item, `graphical host item ${sid} exists`);
+    const itemStyle = flat(item.props.style);
+    assert.equal(itemStyle.flexGrow, 1, "four hosts share equal flex:1 widths");
+    assert.equal(itemStyle.flexShrink, 1);
+    assert.equal(itemStyle.flexBasis, 0);
+    assert.equal(itemStyle.minWidth, 0);
+    assert.equal(itemStyle.flexDirection, "row");
+    assert.equal(itemStyle.alignItems, "center");
+    assert.equal(itemStyle.gap, 5);
     const name = byTestId(renderer, `host-resource-chip-name-${sid}`)!;
-    const valueNode = byTestId(renderer, `host-resource-chip-value-${sid}`)!;
-    const slash = byTestId(renderer, `host-resource-chip-slash-${sid}`)!;
     assert.equal(textOf(name).trim(), shortName);
-    assert.equal(textOf(valueNode), value);
     const nameStyle = flat(name.props.style);
-    assert.equal(nameStyle.color, lightTheme.colors.foregroundMuted);
-    assert.equal(nameStyle.fontSize, 14, "R160 alias lifts to 14px like the native quota row");
+    const expectedNameColor = sid === "h2" ? lightTheme.colors.statusWarning : sid === "h3" ? lightTheme.colors.statusDanger : lightTheme.colors.foregroundMuted;
+    assert.equal(nameStyle.color, expectedNameColor, `${sid} alias follows high-load peak, otherwise muted`);
+    assert.equal(nameStyle.fontSize, 14, "alias stays 14px like the native quota row");
     assert.equal(nameStyle.fontWeight, "400");
-    const valueStyle = flat(valueNode.props.style);
-    assert.equal(valueStyle.fontSize, 14, "R160 numerals lift to 14px like the native quota row");
-    assert.equal(valueStyle.fontWeight, "500");
-    assert.ok(Array.isArray(valueStyle.fontVariant) && valueStyle.fontVariant.includes("tabular-nums"));
-    const expectedColor = severity === "warning" ? lightTheme.colors.statusWarning : severity === "danger" ? lightTheme.colors.statusDanger : lightTheme.colors.foreground;
-    assert.equal(valueStyle.color, expectedColor, `${sid} numeric pair color for ${severity}`);
-    assert.equal(flat(slash.props.style).color, lightTheme.colors.foregroundMuted, "slash is muted");
-    assert.equal(flat(slash.props.style).fontWeight, "400");
-    assert.equal(flat(chip.props.style).flexShrink, 0);
+    const cpuNode = byTestId(renderer, `host-resource-value-cpu-${sid}`)!;
+    const memNode = byTestId(renderer, `host-resource-value-mem-${sid}`)!;
+    assert.equal(textOf(cpuNode), cpuText);
+    assert.equal(textOf(memNode), memText);
+    const cpuStyle = flat(cpuNode.props.style);
+    const memStyle = flat(memNode.props.style);
+    assert.equal(cpuStyle.fontSize, 11, "R160 r2 right stacked values 10.5~11px");
+    assert.equal(memStyle.fontSize, 11);
+    assert.equal(cpuStyle.fontWeight, "500");
+    assert.equal(memStyle.fontWeight, "500");
+    assert.ok(Array.isArray(cpuStyle.fontVariant) && cpuStyle.fontVariant.includes("tabular-nums"));
+    assert.ok(Array.isArray(memStyle.fontVariant) && memStyle.fontVariant.includes("tabular-nums"));
+    assert.equal(cpuStyle.color, lightTheme.colors.foreground, `${sid} normal CPU value uses deep foreground`);
+    const expectedMemColor = sid === "h2" ? lightTheme.colors.statusWarning : sid === "h3" ? lightTheme.colors.statusDanger : lightTheme.colors.foregroundMuted;
+    assert.equal(memStyle.color, expectedMemColor, `${sid} memory value uses muted normal / amber ≥65 / soft red ≥85`);
+    for (const kind of ["cpu", "mem"] as const) {
+      const track = byTestId(renderer, `host-resource-meter-${kind}-track-${sid}`)!;
+      const ts = flat(track.props.style);
+      assert.equal(ts.width, 5);
+      assert.equal(ts.height, 18);
+      assert.equal(ts.borderRadius, 2.5);
+      assert.equal(ts.backgroundColor, "#dedee3");
+      const fill = byTestId(renderer, `host-resource-meter-${kind}-fill-${sid}`)!;
+      const fs = flat(fill.props.style);
+      const expectedPercent = kind === "cpu" ? Number(cpuText) : Number(memText);
+      assert.equal(fs.height, `${expectedPercent}%`, `${sid} ${kind} fill grows from bottom by true percent`);
+      assert.equal(fs.bottom, 0);
+      assert.equal(fs.position, "absolute");
+      assert.equal(fs.backgroundColor, kind === "cpu" ? lightTheme.colors.foreground : expectedMemColor);
+    }
   }
   const visible = textOf(bar);
-  for (const forbidden of ["插件", "▾", "多机资源", "在线", "详情"]) {
+  for (const forbidden of ["插件", "▾", "多机资源", "在线"]) {
     assert.equal(visible.includes(forbidden), false, `visible text never contains ${forbidden}`);
   }
-  // Dark theme: same surface2 token, adaptive numeral colors.
+  // Direct press opens drawer without inserting the removed intermediate list.
+  await press(summary);
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "no intermediate rows after press");
+  assert.ok(byTestId(renderer, "host-resource-drawer"), "pressing top summary opens drawer directly");
+  await unmountStructure(renderer);
+  // Dark theme: same surface2 token, adaptive normal tracks/values and threshold colors.
   clearPool();
   installPool({ h1: { snapshot: snaps.h1 }, h2: { snapshot: snaps.h2 }, h3: { snapshot: snaps.h3 }, h4: { snapshot: snaps.h4 } });
   const dark = await renderStructure(h(MobileHostResourceBar, barProps({ theme: darkTheme })));
   await flushUi();
   assert.equal(flat(byTestId(dark, "host-resource-bar")!.props.style).backgroundColor, darkTheme.colors.surface2);
-  assert.equal(flat(byTestId(dark, "host-resource-chip-value-h1")!.props.style).color, darkTheme.colors.foreground);
-  assert.equal(flat(byTestId(dark, "host-resource-chip-value-h2")!.props.style).color, darkTheme.colors.statusWarning);
-  assert.equal(flat(byTestId(dark, "host-resource-chip-value-h3")!.props.style).color, darkTheme.colors.statusDanger);
+  assert.equal(flat(byTestId(dark, "host-resource-value-cpu-h1")!.props.style).color, darkTheme.colors.foreground);
+  assert.equal(flat(byTestId(dark, "host-resource-value-mem-h1")!.props.style).color, darkTheme.colors.foregroundMuted);
+  assert.equal(flat(byTestId(dark, "host-resource-value-mem-h2")!.props.style).color, darkTheme.colors.statusWarning);
+  assert.equal(flat(byTestId(dark, "host-resource-value-mem-h3")!.props.style).color, darkTheme.colors.statusDanger);
+  assert.equal(flat(byTestId(dark, "host-resource-meter-cpu-track-h1")!.props.style).backgroundColor, darkTheme.colors.border + "80", "dark track uses semi-transparent border token");
   await unmountStructure(dark);
-  await unmountStructure(renderer);
   clearPool();
 });
 
-test("R153/R160 ui-structure: expanding stays in surface2 — 28px single-line rows, full name shrinks/tail-ellipsizes, right metrics shrink-0 show CPU/内存 percentages (honest — for unready CPU), no dots/progress bars in the expanded list", async () => {
+test("R153/R160/R160-r2 ui-structure: rings style renders concentric pure-RN arc rings in the same surface2 36px row with right stacked values, restrained colors and direct-open summary (no intermediate list)", async () => {
   clearPool();
   const snaps = previewSnapshots();
-  snaps.h3.memPercent = 88; // warning/danger color coverage for the expanded numerals
+  snaps.h3.memPercent = 88;
   snaps.h4.cpuReady = false;
   snaps.h4.cpuPercent = 42;
   snaps.h4.cpuUsedCores = 7;
   installPool({ h1: { snapshot: snaps.h1 }, h2: { snapshot: snaps.h2 }, h3: { snapshot: snaps.h3 }, h4: { snapshot: snaps.h4 } });
-  res.writeHostResourcePreferences({ collapsed: false });
-  const renderer = await renderStructure(h(MobileHostResourceBar, barProps()));
+  const renderer = await renderStructure(h(MobileHostResourceBar, barProps({ styleVariant: "rings" })));
   await flushUi();
   assertCleanStructure(renderer.toJSON());
+  const bar = byTestId(renderer, "host-resource-bar")!;
+  assert.equal(flat(bar.props.style).backgroundColor, lightTheme.colors.surface2, "rings share the same fused surface2 block");
   const summary = byTestId(renderer, "host-resource-summary")!;
-  assert.equal(summary.props.accessibilityState?.expanded, true);
-  assert.equal(summary.props["aria-expanded"], true);
-  assert.equal(flat(byTestId(renderer, "host-resource-bar")!.props.style).backgroundColor, lightTheme.colors.surface2, "R160 expanded list stays inside the same surface2 gray block");
-  const details = byTestId(renderer, "host-resource-details")!;
-  assert.ok(details, "expanded block renders");
-  assert.equal(details.props.accessibilityRole, "button", "whole expanded block is the tap target");
-  assert.equal(flat(details.props.style).paddingHorizontal, 16);
-  const rows = allWithTestIdPrefix(renderer, "host-resource-row-");
-  assert.deepEqual(rows.map((row) => row.props.testID), ["host-resource-row-h1", "host-resource-row-h2", "host-resource-row-h3", "host-resource-row-h4"]);
-  for (const row of rows) {
-    const style = flat(row.props.style);
-    assert.ok(style.height >= 28 && style.height <= 30, `compact single-line row height 28..30, got ${style.height}`);
-    assert.equal(style.flexDirection, "row");
-    assert.equal(style.alignItems, "center");
-    assert.equal(style.minWidth, 0);
-  }
-  for (const [sid, fullName, cpu, mem, cpuColor, memColor] of [
-    ["h1", "公司-pc", "38%", "59%", lightTheme.colors.foreground, lightTheme.colors.foreground],
-    ["h2", "家-PC", "34%", "76%", lightTheme.colors.foreground, lightTheme.colors.statusWarning],
-    ["h3", "公司-笔记本", "31%", "88%", lightTheme.colors.foreground, lightTheme.colors.statusDanger],
-    ["h4", "公司-pc-cage", "—", "51%", lightTheme.colors.foregroundMuted, lightTheme.colors.foreground],
+  assert.equal(summary.props.accessibilityState, undefined);
+  assert.equal(summary.props["aria-expanded"], undefined);
+  assert.equal(summary.props.hitSlop?.top, 4);
+  assert.equal(summary.props.hitSlop?.bottom, 4);
+  assert.equal(allWithTestIdPrefix(renderer, "host-resource-meter-cpu-track-").length, 0, "rings style renders no bar tracks");
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "no intermediate expanded rows exist in rings style");
+  for (const [sid, cpuText, memText, cpuColor, memColor, aliasColor] of [
+    ["h1", "38", "59", lightTheme.colors.foreground, lightTheme.colors.foregroundMuted, lightTheme.colors.foregroundMuted],
+    ["h2", "34", "76", lightTheme.colors.foreground, lightTheme.colors.statusWarning, lightTheme.colors.statusWarning],
+    ["h3", "31", "88", lightTheme.colors.foreground, lightTheme.colors.statusDanger, lightTheme.colors.statusDanger],
+    ["h4", "—", "51", lightTheme.colors.foregroundMuted, lightTheme.colors.foregroundMuted, lightTheme.colors.foregroundMuted],
   ] as const) {
-    const name = byTestId(renderer, `host-resource-name-${sid}`)!;
-    const nameStyle = flat(name.props.style);
-    assert.equal(textOf(name), fullName);
-    assert.equal(name.props.numberOfLines, 1);
-    assert.equal(name.props.ellipsizeMode, "tail");
-    assert.equal(nameStyle.flexGrow, 1);
-    assert.equal(nameStyle.flexShrink, 1);
-    assert.equal(nameStyle.flexBasis, 0);
-    assert.equal(nameStyle.minWidth, 0);
-    assert.equal(nameStyle.fontSize, 13);
-    assert.equal(nameStyle.fontWeight, "500");
-    assert.equal(nameStyle.color, lightTheme.colors.foreground);
-    const metrics = byTestId(renderer, `host-resource-metrics-${sid}`)!;
-    assert.equal(flat(metrics.props.style).flexShrink, 0, "right-side metrics never shrink");
-    const cpuNode = byTestId(renderer, `host-resource-expanded-cpu-${sid}`)!;
-    const memNode = byTestId(renderer, `host-resource-expanded-mem-${sid}`)!;
-    assert.equal(textOf(cpuNode), cpu);
-    assert.equal(textOf(memNode), mem);
-    const cpuStyle = flat(cpuNode.props.style);
-    const memStyle = flat(memNode.props.style);
-    assert.equal(cpuStyle.fontSize, 13);
-    assert.equal(cpuStyle.fontWeight, "500");
-    assert.ok(Array.isArray(cpuStyle.fontVariant) && cpuStyle.fontVariant.includes("tabular-nums"));
-    assert.equal(cpuStyle.color, cpuColor, `${sid} CPU value color`);
-    assert.equal(memStyle.color, memColor, `${sid} memory value color`);
-    const rowText = norm(textOf(byTestId(renderer, `host-resource-row-${sid}`)!));
-    assert.ok(rowText.includes("CPU") && rowText.includes(cpu), `${sid} row includes CPU ${cpu}: ${rowText}`);
-    assert.ok(rowText.includes("内存") && rowText.includes(mem), `${sid} row includes memory ${mem}: ${rowText}`);
+    assert.equal(flat(byTestId(renderer, `host-resource-chip-name-${sid}`)!.props.style).color, aliasColor, `${sid} alias color`);
+    assert.equal(textOf(byTestId(renderer, `host-resource-value-cpu-${sid}`)!), cpuText);
+    assert.equal(textOf(byTestId(renderer, `host-resource-value-mem-${sid}`)!), memText);
+    const vs = flat(byTestId(renderer, `host-resource-value-cpu-${sid}`)!.props.style);
+    const ms = flat(byTestId(renderer, `host-resource-value-mem-${sid}`)!.props.style);
+    assert.equal(vs.fontSize, 11);
+    assert.equal(ms.fontSize, 11);
+    assert.ok(Array.isArray(vs.fontVariant) && vs.fontVariant.includes("tabular-nums"));
+    assert.equal(vs.color, cpuColor, `${sid} CPU value color`);
+    assert.equal(ms.color, memColor, `${sid} memory value color`);
+    const outer = byTestId(renderer, `host-resource-ring-cpu-${sid}`)!;
+    const inner = byTestId(renderer, `host-resource-ring-mem-${sid}`)!;
+    assert.ok(outer && inner, `${sid} outer CPU + inner memory rings render as pure RN views`);
+    assert.equal(flat(outer.props.style).width, 24);
+    assert.equal(flat(outer.props.style).height, 24);
+    assert.equal(flat(inner.props.style).width, 16);
+    assert.equal(flat(inner.props.style).height, 16);
+    const outerTrack = byTestId(renderer, `host-resource-ring-cpu-track-${sid}`)!;
+    const innerTrack = byTestId(renderer, `host-resource-ring-mem-track-${sid}`)!;
+    for (const track of [outerTrack, innerTrack]) {
+      const ts = flat(track.props.style);
+      assert.equal(ts.borderWidth, 3, "track stroke 3px");
+      assert.equal(ts.borderStyle, "solid", "cross-platform solid circular border");
+      assert.equal(ts.borderColor, "#dedee3", "approved light track color");
+    }
+    if (sid === "h4") {
+      assert.equal(byTestId(renderer, `host-resource-ring-cpu-full-${sid}`), null);
+      assert.equal(byTestId(renderer, `host-resource-ring-cpu-right-clip-${sid}`), null, "cpuReady:false outer ring shows base track only");
+      assert.equal(byTestId(renderer, `host-resource-ring-cpu-cap-start-${sid}`), null);
+    } else {
+      assert.ok(byTestId(renderer, `host-resource-ring-cpu-cap-start-${sid}`), `${sid} CPU arc carries round start cap`);
+      assert.ok(byTestId(renderer, `host-resource-ring-cpu-cap-end-${sid}`), `${sid} CPU arc carries round end cap`);
+      assert.equal(flat(byTestId(renderer, `host-resource-ring-cpu-cap-start-${sid}`)!.props.style).backgroundColor, cpuColor);
+    }
+    assert.ok(byTestId(renderer, `host-resource-ring-mem-cap-end-${sid}`), `${sid} memory arc carries round end cap`);
+    assert.equal(flat(byTestId(renderer, `host-resource-ring-mem-cap-end-${sid}`)!.props.style).backgroundColor, memColor);
   }
-  assert.equal(/0%|0\/|--%/.test(norm(textOf(byTestId(renderer, "host-resource-row-h4")!))), false, "cpuReady:false never fabricates 0% or a percent sign");
-  const expandedText = textOf(details);
-  assert.equal(expandedText.includes("●"), false, "expanded list has no green status dots");
-  assert.equal(expandedText.includes("›"), true, "each row carries the muted chevron affordance");
-  assert.equal(byTestId(renderer, "host-resource-cpu-bar-h1"), null, "no bulky progress bars in the expanded list");
-  assert.equal(byTestId(renderer, "host-resource-mem-bar-h2"), null);
-  assert.equal(/7\.0|0\.0|--\//.test(expandedText), false, "expanded rows do not show fake used-core totals");
-
-  await press(details);
-  const drawer = byTestId(renderer, "host-resource-drawer");
-  assert.ok(drawer, "tapping the expanded block opens the detail drawer");
-  assert.ok(textOf(drawer!).includes("主机资源详情"), "old CHO degraded title");
+  // h1 CPU 38% (≤180°) uses only the right half; h1 memory 59% (>180°) adds the left half.
+  assert.ok(byTestId(renderer, "host-resource-ring-cpu-right-rot-h1"));
+  assert.equal(byTestId(renderer, "host-resource-ring-cpu-left-rot-h1"), null);
+  assert.ok(byTestId(renderer, "host-resource-ring-mem-right-rot-h1"));
+  assert.ok(byTestId(renderer, "host-resource-ring-mem-left-rot-h1"));
+  await press(summary);
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "pressing rings summary never opens an intermediate list");
+  assert.ok(byTestId(renderer, "host-resource-drawer"), "pressing rings summary opens detail drawer directly");
   await unmountStructure(renderer);
   clearPool();
 });
-
 // ---------------------------------------------------------------------------
 // 4. Redesigned full-width two-column drawer + scheduler + fallback
 // ---------------------------------------------------------------------------
@@ -392,7 +420,6 @@ test("R153 ui-structure: old-CHO degraded drawer — full-width white rounded tw
   snaps.h4.cpuPercent = 42;
   snaps.h4.containerCapped = false;
   installPool({ h1: { snapshot: snaps.h1 }, h2: { snapshot: snaps.h2 }, h3: { snapshot: snaps.h3 }, h4: { snapshot: snaps.h4 } });
-  res.writeHostResourcePreferences({ collapsed: false });
   let h1Calls = 0;
   const pool: any = (globalThis as any)[res.HOST_RESOURCES_POOL_KEY];
   for (const [id, entry] of pool.entries()) {
@@ -406,7 +433,8 @@ test("R153 ui-structure: old-CHO degraded drawer — full-width white rounded tw
   }
   const renderer = await renderStructure(h(MobileHostResourceBar, barProps()));
   await flushUi();
-  await press(byTestId(renderer, "host-resource-details"));
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "R160 r2: pressing the top summary opens the drawer directly with no intermediate rows");
+  await press(byTestId(renderer, "host-resource-summary"));
   const drawer = byTestId(renderer, "host-resource-drawer")!;
   assert.ok(drawer, "drawer opened");
   assertCleanStructure(renderer.toJSON());
@@ -616,7 +644,6 @@ test("R153 ui-structure: full scheduler drawer — title/pause pill/close, singl
   const renderer = await renderStructure(h(MobileHostResourceBar, barProps()));
   await flushUi();
   await press(byTestId(renderer, "host-resource-summary"));
-  await press(byTestId(renderer, "host-resource-details"));
   const drawer = byTestId(renderer, "host-resource-drawer")!;
   assert.ok(drawer, "drawer opens");
   assertCleanStructure(renderer.toJSON());
@@ -743,7 +770,6 @@ test("R153 ui-structure: scheduler control busy/sanitized failure — pending di
   const renderer = await renderStructure(h(MobileHostResourceBar, barProps()));
   await flushUi();
   await press(byTestId(renderer, "host-resource-summary"));
-  await press(byTestId(renderer, "host-resource-details"));
   const pause = byTestId(renderer, "host-resource-pause-toggle")!;
   await act(async () => { pause.props.onPress?.({}); });
   await flushUi();
@@ -782,7 +808,6 @@ test("R153 ui-structure: scheduler control busy/sanitized failure — pending di
   assert.deepEqual(harness.toastCalls, [], "no raw error toast/toast spam");
   await press(byTestId(renderer, "host-resource-close"));
   assert.equal(byTestId(renderer, "host-resource-drawer"), null);
-  await press(byTestId(renderer, "host-resource-details"));
   assert.equal(byTestId(renderer, "host-resource-control-error"), null, "closing the drawer clears the failure hint");
   await unmountStructure(renderer);
   clearPool();

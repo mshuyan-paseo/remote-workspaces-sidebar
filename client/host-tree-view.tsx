@@ -3484,7 +3484,7 @@ export function HostTreeSidebarView({
       {/* R149: mobile-only integrated multi-host resource bar at the very top,
           directly below the official quota bar and above the search box. Wide
           PC desktop renders nothing here (CHO owns the desktop footer). */}
-      <MobileHostResourceBar hosts={hosts} theme={theme} layout={layout} />
+      <MobileHostResourceBar hosts={hosts} theme={theme} layout={layout} styleVariant={prefs.mobileResourceBarStyle} />
       <View
         style={{
           paddingHorizontal: 10,

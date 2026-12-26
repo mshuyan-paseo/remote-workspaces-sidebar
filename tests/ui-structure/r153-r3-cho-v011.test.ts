@@ -141,7 +141,7 @@ async function press(node: ReactTestInstance | null) {
   await flushUi();
 }
 
-test("R153 r3 X-02 ui-structure: 19-key CHO v0.11.0 snapshots reach HostResourceMonitor and render the old-CHO degraded mobile bar, expanded 28px rows and full-width hardware cards", async () => {
+test("R153 r3 X-02 ui-structure: 19-key CHO v0.11.0 snapshots reach HostResourceMonitor and render the old-CHO degraded graphical mobile bar and full-width hardware cards directly (no intermediate expanded rows)", async () => {
   clearPool();
   resetHarness();
   const snaps = previewSnapshots();
@@ -154,21 +154,17 @@ test("R153 r3 X-02 ui-structure: 19-key CHO v0.11.0 snapshots reach HostResource
   const bar = byTestId(renderer, "host-resource-bar");
   assert.ok(bar, "19-key samples keep the mobile bar rendered instead of returning null");
   const summary = byTestId(renderer, "host-resource-summary")!;
-  assert.ok(summary, "collapsed typographic summary exists");
-  const summaryText = textOf(summary).replace(/\s+/g, " ").trim();
-  for (const expected of ["公 38/59", "家 34/76", "本 31/49", "笼 9/51"]) assert.ok(summaryText.includes(expected), `19-key samples render summary ${expected}: ${summaryText}`);
+  assert.ok(summary, "graphical summary exists");
+  for (const [sid, cpu, mem] of [["h1", "38", "59"], ["h2", "34", "76"], ["h3", "31", "49"], ["h4", "9", "51"]] as const) {
+    assert.equal(textOf(byTestId(renderer, `host-resource-value-cpu-${sid}`)!), cpu, `19-key samples render ${sid} CPU top value`);
+    assert.equal(textOf(byTestId(renderer, `host-resource-value-mem-${sid}`)!), mem, `19-key samples render ${sid} memory bottom value`);
+    assert.ok(byTestId(renderer, `host-resource-meter-cpu-track-${sid}`), `${sid} graphical track rendered from 19-key snapshot`);
+  }
   await press(summary);
-  const details = byTestId(renderer, "host-resource-details")!;
-  assert.ok(details, "expanded list renders from 19-key samples");
-  const rows = renderer.root.findAll((node) => typeof node.type === "string" && typeof node.props.testID === "string" && node.props.testID.startsWith("host-resource-row-"));
-  assert.equal(rows.length, 4, "all four 19-key hosts appear in the expanded state");
-  for (const row of rows) assert.equal(flat(row.props.style).height, 28);
-  assert.equal(textOf(byTestId(renderer, "host-resource-expanded-cpu-h3")!), "31%", "cpuAvg60s:null does not hide ready CPU percent");
-  assert.equal(textOf(byTestId(renderer, "host-resource-expanded-cpu-h4")!), "9%");
-  assert.equal(textOf(byTestId(renderer, "host-resource-expanded-mem-h2")!), "76%");
-  await press(details);
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "R160 r2 removed intermediate expanded list");
+  assert.equal(renderer.root.findAll((node) => typeof node.type === "string" && typeof node.props.testID === "string" && node.props.testID.startsWith("host-resource-row-")).length, 0);
   const drawer = byTestId(renderer, "host-resource-drawer");
-  assert.ok(drawer, "degraded detail drawer opens from 19-key samples");
+  assert.ok(drawer, "degraded detail drawer opens directly from 19-key samples in one press");
   assert.equal(textOf(byTestId(renderer, "host-resource-drawer-title")!), "主机资源详情");
   assert.equal(byTestId(renderer, "host-resource-pause-toggle"), null, "old CHO has no scheduler view");
   assert.equal(byTestId(renderer, "host-resource-scheduler-banner"), null);
@@ -202,9 +198,10 @@ test("R153 r3 X-02 ui-structure: 19-key snapshots also render the full R151 sche
   assert.ok(bar, "full scheduler mode keeps the bar visible with 19-key hardware samples");
   const summary = byTestId(renderer, "host-resource-summary")!;
   assert.ok(summary);
-  assert.ok(textOf(summary).replace(/\s+/g, " ").includes("公 38/59"));
+  assert.equal(textOf(byTestId(renderer, "host-resource-value-cpu-h1")!), "38");
+  assert.equal(textOf(byTestId(renderer, "host-resource-value-mem-h1")!), "59");
   await press(summary);
-  await press(byTestId(renderer, "host-resource-details"));
+  assert.equal(byTestId(renderer, "host-resource-details"), null, "R160 r2 direct open without intermediate rows");
   const drawer = byTestId(renderer, "host-resource-drawer");
   assert.ok(drawer, "full scheduler detail drawer opens");
   assert.equal(textOf(byTestId(renderer, "host-resource-drawer-title")!), "主机资源与调度");

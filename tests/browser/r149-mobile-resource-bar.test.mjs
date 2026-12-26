@@ -129,7 +129,7 @@ test('R149 Edge: wide PC desktop 1280/1920 never renders the mobile bar and neve
     assert.equal(await page.locator('[data-testid="host-resource-bar"]').count(), 0, `${width}: desktop renders no RWS mobile resource bar`);
     assert.equal(await page.locator('[data-testid="host-resource-summary"]').count(), 0);
     assert.equal(await page.locator('[data-testid="host-resource-drawer"]').count(), 0);
-    assert.equal((await page.locator('body').innerText()).includes('公 38/59'), false, `${width}: no mobile summary text on PC`);
+    assert.equal(await page.locator('[data-testid^="host-resource-chip-"], [data-testid^="host-resource-meter-"], [data-testid^="host-resource-ring-"]').count(), 0, `${width}: no mobile graphical resource controls on PC`);
     assert.equal(await page.evaluate(() => window.fixture.hostResourceCalls.length), 0, `${width}: desktop performs zero CHO RPC polling`);
     assert.equal(await page.evaluate(() => window.fixture.hostResourceViewCalls.length), 0, `${width}: desktop performs zero scheduler view polling`);
     assert.deepEqual(errors, [], `${width}: zero console/page errors`);
@@ -137,7 +137,7 @@ test('R149 Edge: wide PC desktop 1280/1920 never renders the mobile bar and neve
   }
 });
 
-test('R149/R153 Edge R148-1: 390px 5+ hosts fold the typographic summary tail into a compact +K badge by measured widths with zero horizontal overflow; expanded lists all five as compact single-line rows', { timeout: 120000 }, async () => {
+test('R149/R153/R160-r2 Edge R148-1: 390px 5+ hosts fold the graphical row tail into a compact +K badge with equal flex columns and zero horizontal overflow; pressing the top row opens the drawer directly showing all five hosts (no intermediate expanded rows)', { timeout: 120000 }, async () => {
   const { page, errors } = await openPage({ width: 390, height: 844 }, { touch: true });
   await setFrameWidth(page, 390);
   const manyHosts = ['零一', '零二', '零三', '零四', '零五'].map((label, index) => ({ serverId: `z${index + 1}`, label, status: 'online' }));
@@ -168,23 +168,37 @@ test('R149/R153 Edge R148-1: 390px 5+ hosts fold the typographic summary tail in
       summaryScrollWidth: summary.scrollWidth, summaryClientWidth: summary.clientWidth,
     };
   });
+  const foldedItems = await page.evaluate(() => ['z1', 'z2', 'z3', 'z4', 'z5'].map((sid) => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const item = q(`host-resource-chip-${sid}`);
+    const name = q(`host-resource-chip-name-${sid}`);
+    const cpu = q(`host-resource-value-cpu-${sid}`);
+    const mem = q(`host-resource-value-mem-${sid}`);
+    const r = item?.getBoundingClientRect();
+    return item ? { sid, name: name.textContent, cpu: cpu.textContent, mem: mem.textContent, rect: { left: r.left, right: r.right, width: r.width } } : null;
+  }));
   const foldedText = norm(folded.summaryText);
-  assert.equal(folded.chips.length, 4, 'exactly four typographic chips stay in the single-line summary for 5 hosts');
-  assert.deepEqual(folded.chips.map((chip) => norm(chip.text)), ['零 41/61', '零二 42/62', '零三 43/63', '零四 44/64'], 'CJK two-char collision aliases 零三/零四 are rendered with their wider measured widths');
+  const visibleItems = foldedItems.filter(Boolean);
+  assert.equal(folded.chips.length, 4, 'exactly four graphical host items stay in the single-line summary for 5 hosts');
+  assert.deepEqual(visibleItems.map((item) => item.name), ['零', '零二', '零三', '零四'], 'aliases for the four visible hosts');
+  assert.deepEqual(visibleItems.map((item) => [item.cpu, item.mem]), [['41', '61'], ['42', '62'], ['43', '63'], ['44', '64']], 'visible hosts keep honest CPU top / memory bottom values');
+  assert.equal(foldedItems[4], null, 'hidden fifth host is folded out of the graphical row');
   assert.equal(foldedText.includes('零五'), false, 'hidden fifth host is folded out of the summary line');
   assert.equal(folded.dotGlyph, false, 'R153 summary has no colored status dots');
   assert.ok(folded.badge, 'compact +K overflow badge is rendered at the tail');
   assert.equal(folded.badge.text, '+1');
-  assert.ok(folded.badge.rect.width > 0 && folded.badge.rect.width <= 36, `overflow badge is compact: ${folded.badge.rect.width}px`);
-  assert.ok(folded.badge.rect.height > 0 && folded.badge.rect.height <= 20, `overflow badge stays on the summary line: ${folded.badge.rect.height}px`);
-  assert.equal(folded.badge.backgroundColor, rgb(LIGHT.surface2));
+  assert.ok(folded.badge.rect.width > 0 && folded.badge.rect.width <= 40, `overflow badge is compact: ${folded.badge.rect.width}px`);
+  assert.ok(folded.badge.rect.height > 0 && folded.badge.rect.height <= 22, `overflow badge stays on the summary line: ${folded.badge.rect.height}px`);
+  assert.equal(folded.badge.backgroundColor, rgb(LIGHT.surface1), 'R160 r2 +K badge uses the quieter surface1 chip tone on the surface2 bar');
   assert.ok(folded.badge.rect.right <= folded.summary.right + 0.5 && folded.badge.rect.left >= folded.summary.left - 0.5, 'badge inside summary bounds');
   for (const chip of folded.chips) {
     assert.ok(chip.rect.left >= folded.summary.left - 0.5 && chip.rect.right <= folded.summary.right + 0.5, `chip ${chip.text} inside summary bounds: ${JSON.stringify(chip.rect)}`);
     assert.ok(chip.rect.right <= folded.badge.rect.left, `chip ${chip.text} stays left of the +K badge`);
     assert.ok(chip.rect.top >= folded.summary.top - 0.5 && chip.rect.bottom <= folded.summary.bottom + 0.5, 'chip on the single summary line');
   }
-  assert.equal(folded.expanded, 'false');
+  assert.equal(folded.expanded, null, 'R160 r2 summary has no intermediate expanded state');
+  const visibleWidths = visibleItems.map((item) => item.rect.width);
+  assert.ok(Math.max(...visibleWidths) - Math.min(...visibleWidths) <= 0.75, `visible hosts keep equal flex:1 widths even with badge: ${JSON.stringify(visibleWidths)}`);
   assert.ok(folded.docScrollWidth <= 390 && folded.bodyScrollWidth <= 390, `no document overflow 5+ hosts: ${folded.docScrollWidth}/${folded.bodyScrollWidth}`);
   assert.ok(folded.frameScrollWidth <= folded.frameClientWidth + 1, `frame no overflow: ${folded.frameScrollWidth}/${folded.frameClientWidth}`);
   assert.ok(folded.barScrollWidth <= folded.barClientWidth + 1, `bar no overflow: ${folded.barScrollWidth}/${folded.barClientWidth}`);
@@ -193,26 +207,26 @@ test('R149/R153 Edge R148-1: 390px 5+ hosts fold the typographic summary tail in
 
   await page.locator('[data-testid="host-resource-summary"]').click();
   const details = page.locator('[data-testid="host-resource-details"]');
-  await details.waitFor({ state: 'visible' });
-  assert.equal(await page.getByTestId('host-resource-summary').getAttribute('aria-expanded'), 'true');
-  assert.equal(await page.locator('[data-testid^="host-resource-row-"]').count(), 5, 'expanded list keeps all five hosts');
-  const expandedNames = await page.locator('[data-testid^="host-resource-name-"]').allInnerTexts();
-  assert.deepEqual(expandedNames, ['零一', '零二', '零三', '零四', '零五']);
-  const heights = await page.locator('[data-testid^="host-resource-row-"]').evaluateAll((rows) => rows.map((row) => row.getBoundingClientRect().height));
-  for (const height of heights) assert.ok(Math.abs(height - 28) <= 0.6, `expanded row compact height 28: ${height}`);
-  const expandedOverflow = await page.evaluate(() => {
-    const details = document.querySelector('[data-testid="host-resource-details"]');
+  const drawer = page.locator('[data-testid="host-resource-drawer"]');
+  await drawer.waitFor({ state: 'visible' });
+  assert.equal(await details.count(), 0, 'R160 r2 never mounts the old intermediate expanded list');
+  assert.equal(await page.locator('[data-testid^="host-resource-row-"]').count(), 0);
+  assert.equal(await page.getByTestId('host-resource-summary').getAttribute('aria-expanded'), null);
+  const drawerText = await drawer.innerText();
+  for (const fullName of ['零一', '零二', '零三', '零四', '零五']) assert.ok(drawerText.includes(fullName), `direct drawer keeps folded host ${fullName}`);
+  const drawerOverflow = await page.evaluate(() => {
+    const drawerNode = document.querySelector('[data-testid="host-resource-drawer"]');
     const frame = document.querySelector('[data-testid="sidebar-view-frame"]');
-    return { details: details.scrollWidth <= details.clientWidth + 1, frame: frame.scrollWidth <= frame.clientWidth + 1, doc: document.documentElement.scrollWidth <= 390 };
+    return { drawer: drawerNode.scrollWidth <= drawerNode.clientWidth + 1, frame: frame.scrollWidth <= frame.clientWidth + 1, doc: document.documentElement.scrollWidth <= 390 };
   });
-  assert.deepEqual(expandedOverflow, { details: true, frame: true, doc: true });
-  await shot(page, 'r149-r153-390-5hosts-expanded.png');
+  assert.deepEqual(drawerOverflow, { drawer: true, frame: true, doc: true });
+  await shot(page, 'r149-r160r2-390-5hosts-drawer.png');
   assert.deepEqual(errors, [], 'zero console/page errors for 5+ host folding');
   assert.equal(await page.evaluate(() => window.fixture.toasts.length), 0);
   await page.close();
 });
 
-test('R149/R153 Edge R148-2/3: 390px expanded unknown long CJK/English names shrink with tail ellipsis and right metrics never shrink; ready CPU with null used cores stays 37% in the row and uses 已用 — / 共 16 核 in the degraded drawer, never 0.0', { timeout: 150000 }, async () => {
+test('R149/R153/R160-r2 Edge R148-2/3: 390px graphical bar keeps long unknown CJK/English aliases in equal flex columns without overflow; ready CPU with null used cores stays 37% with a real fill and drawer uses 已用 — / 共 16 核, never 0.0', { timeout: 150000 }, async () => {
   const { page, errors } = await openPage({ width: 390, height: 844 }, { touch: true });
   await setFrameWidth(page, 390);
   const longZh = '超长中文主机名称用于验证截断收缩边界零一二三四五六七八九十甲乙丙丁戊己庚辛壬癸';
@@ -233,70 +247,40 @@ test('R149/R153 Edge R148-2/3: 390px expanded unknown long CJK/English names shr
   await waitBar(page);
   const summary = page.locator('[data-testid="host-resource-summary"]');
   const summaryText = norm(await summary.innerText());
-  for (const expected of ['超 44/68', 'E 25/50', '采 37/55', '普 50/62']) assert.ok(summaryText.includes(expected), `summary keeps short aliases and honest CPU/memory for boundary hosts: ${summaryText}`);
   assert.equal(summaryText.includes('●'), false);
   assert.ok(!/0\.0\/\d+/.test(summaryText));
-  const valueColors = await page.evaluate(() => Object.fromEntries(['lz', 'le', 'ln', 'lh'].map((id) => [id, getComputedStyle(document.querySelector(`[data-testid="host-resource-chip-value-${id}"]`)).color])));
-  assert.equal(valueColors.lz, rgb(LIGHT.statusWarning), 'peak 68 host uses restrained amber numerals');
-  assert.equal(valueColors.le, rgb(LIGHT.foreground));
-  assert.equal(valueColors.ln, rgb(LIGHT.foreground));
-  assert.equal(valueColors.lh, rgb(LIGHT.foreground));
-  assert.equal(await summary.getAttribute('aria-expanded'), 'false', 'summary accessibilityState.expanded=false initially');
+  const boundaryBar = await page.evaluate(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const ids = ['lz', 'le', 'ln', 'lh'];
+    return {
+      items: Object.fromEntries(ids.map((id) => [id, {
+        name: q(`host-resource-chip-name-${id}`).textContent,
+        cpu: q(`host-resource-value-cpu-${id}`).textContent,
+        mem: q(`host-resource-value-mem-${id}`).textContent,
+        cpuColor: getComputedStyle(q(`host-resource-value-cpu-${id}`)).color,
+        memColor: getComputedStyle(q(`host-resource-value-mem-${id}`)).color,
+        cpuFill: q(`host-resource-meter-cpu-fill-${id}`)?.getBoundingClientRect().height ?? null,
+        memFill: q(`host-resource-meter-mem-fill-${id}`)?.getBoundingClientRect().height ?? null,
+        itemWidth: q(`host-resource-chip-${id}`).getBoundingClientRect().width,
+      }])),
+      summaryScroll: q('host-resource-summary').scrollWidth,
+      summaryClient: q('host-resource-summary').clientWidth,
+    };
+  });
+  assert.deepEqual(Object.fromEntries(['lz', 'le', 'ln', 'lh'].map((id) => [id, boundaryBar.items[id].name])), { lz: '超', le: 'E', ln: '采', lh: '普' }, 'boundary aliases stay short and readable');
+  assert.deepEqual(['lz', 'le', 'ln', 'lh'].map((id) => [boundaryBar.items[id].cpu, boundaryBar.items[id].mem]), [['44', '68'], ['25', '50'], ['37', '55'], ['50', '62']], 'honest CPU top / memory bottom values for every boundary host');
+  assert.equal(boundaryBar.items.lz.memColor, rgb(LIGHT.statusWarning), 'peak 68 memory uses restrained amber numerals');
+  assert.equal(boundaryBar.items.lz.cpuColor, rgb(LIGHT.foreground), 'normal CPU uses deep foreground');
+  assert.equal(boundaryBar.items.le.memColor, rgb(LIGHT.foregroundMuted), 'normal memory uses softer muted tone');
+  assert.equal(boundaryBar.items.ln.cpu, '37', 'ready CPU percent remains visible even when cpuUsedCores is null');
+  assert.equal(boundaryBar.items.ln.cpuFill > 0, true, 'ready null-used CPU still draws its real 37% equalizer fill');
+  for (const id of ['lz', 'le', 'ln', 'lh']) assert.ok(boundaryBar.items[id].memFill > 0, `${id}: memory fill drawn from real percent`);
+  assert.ok(Math.max(...Object.values(boundaryBar.items).map((item) => item.itemWidth)) - Math.min(...Object.values(boundaryBar.items).map((item) => item.itemWidth)) <= 0.75, 'long unknown labels keep four equal-width flex columns');
+  assert.ok(boundaryBar.summaryScroll <= boundaryBar.summaryClient + 1, 'long aliases never overflow the single graphical row');
+  assert.equal(await summary.getAttribute('aria-expanded'), null, 'R160 r2 summary has no intermediate expand state');
   await summary.click();
   const details = page.locator('[data-testid="host-resource-details"]');
-  await details.waitFor({ state: 'visible' });
-  assert.equal(await summary.getAttribute('aria-expanded'), 'true', 'summary accessibilityState.expanded=true after expanding');
-
-  const layout = await page.evaluate(() => {
-    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
-    const rect = (node) => { const r = node.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
-    const frame = q('sidebar-view-frame');
-    const detailsNode = q('host-resource-details');
-    const rows = ['lz', 'le', 'ln', 'lh'].map((id) => {
-      const row = q(`host-resource-row-${id}`);
-      const name = q(`host-resource-name-${id}`);
-      const metrics = q(`host-resource-metrics-${id}`);
-      const cpu = q(`host-resource-expanded-cpu-${id}`);
-      const mem = q(`host-resource-expanded-mem-${id}`);
-      const ns = getComputedStyle(name); const ms = getComputedStyle(metrics);
-      return {
-        id, rowRect: rect(row), rowText: row.innerText, rowScrollWidth: row.scrollWidth, rowClientWidth: row.clientWidth, rowMinWidth: getComputedStyle(row).minWidth,
-        name: { text: name.textContent, rect: rect(name), scrollWidth: name.scrollWidth, clientWidth: name.clientWidth, scrollHeight: name.scrollHeight, clientHeight: name.clientHeight, flexShrink: ns.flexShrink, flexGrow: ns.flexGrow, flexBasis: ns.flexBasis, minWidth: ns.minWidth, overflow: ns.overflow, textOverflow: ns.textOverflow, webkitLineClamp: ns.getPropertyValue('-webkit-line-clamp'), display: ns.display },
-        metrics: { rect: rect(metrics), flexShrink: ms.flexShrink },
-        cpu: { text: cpu.textContent, rect: rect(cpu) }, mem: { text: mem.textContent, rect: rect(mem) },
-      };
-    });
-    return { frame: rect(frame), details: rect(detailsNode), rows, docScrollWidth: document.documentElement.scrollWidth, bodyScrollWidth: document.body.scrollWidth, frameScrollWidth: frame.scrollWidth, frameClientWidth: frame.clientWidth, detailsScrollWidth: detailsNode.scrollWidth, detailsClientWidth: detailsNode.clientWidth };
-  });
-  const expectedFullNames = { lz: longZh, le: longEn, ln: '采样中主机', lh: '普通主机' };
-  for (const row of layout.rows) {
-    assert.equal(row.name.text, expectedFullNames[row.id], `${row.id}: full host name text preserved`);
-    assert.equal(row.name.flexShrink, '1');
-    assert.equal(row.name.minWidth, '0px');
-    assert.equal(row.name.overflow, 'hidden');
-    assert.equal(row.name.textOverflow, 'ellipsis');
-    assert.equal(row.name.webkitLineClamp, '1');
-    assert.equal(row.rowMinWidth, '0px');
-    assert.equal(row.metrics.flexShrink, '0', `${row.id}: right-side metrics never shrink`);
-    assert.ok(row.metrics.rect.right <= layout.frame.right + 0.5 && row.metrics.rect.left >= layout.frame.left - 0.5, `${row.id}: right metrics inside frame`);
-    assert.ok(norm(row.rowText).includes('CPU') && norm(row.rowText).includes('内存') && norm(row.rowText).includes('›'));
-    assert.ok(row.name.rect.left >= row.rowRect.left - 0.5 && row.name.rect.right <= row.metrics.rect.left + 0.5, `${row.id}: name box ends before the shrink-0 metrics (${row.name.rect.right} <= ${row.metrics.rect.left})`);
-    assert.ok(Math.abs(row.rowRect.height - 28) <= 0.6, `${row.id}: compact 28px single-line row (${row.rowRect.height})`);
-    assert.ok(row.rowScrollWidth <= row.rowClientWidth + 1, `${row.id}: row zero horizontal overflow`);
-  }
-  const [zhRow, enRow, nullRow, normalRow] = ['lz', 'le', 'ln', 'lh'].map((id) => layout.rows.find((row) => row.id === id));
-  assert.ok(zhRow.name.scrollWidth > zhRow.name.clientWidth + 20 || zhRow.name.scrollHeight > zhRow.name.clientHeight + 5, `long CJK name actively tail-truncated (${zhRow.name.scrollWidth}/${zhRow.name.clientWidth})`);
-  assert.ok(enRow.name.scrollWidth > enRow.name.clientWidth + 20 || enRow.name.scrollHeight > enRow.name.clientHeight + 5, `long English name actively tail-truncated (${enRow.name.scrollWidth}/${enRow.name.clientWidth})`);
-  assert.equal(nullRow.cpu.text, '37%', 'ready CPU percent remains visible even when cpuUsedCores is null');
-  assert.equal(nullRow.mem.text, '55%');
-  assert.equal(normalRow.cpu.text, '50%');
-  assert.equal(normalRow.mem.text, '62%');
-  assert.ok(layout.docScrollWidth <= 390 && layout.bodyScrollWidth <= 390, 'no document overflow long names');
-  assert.ok(layout.frameScrollWidth <= layout.frameClientWidth + 1 && layout.detailsScrollWidth <= layout.detailsClientWidth + 1, 'no frame/details horizontal overflow long names');
-
-  // Tapping a row in the expanded area still opens the degraded (old CHO) drawer.
-  await page.locator('[data-testid="host-resource-name-lz"]').click();
-  const drawer = page.locator('[data-testid="host-resource-drawer"]');
+  assert.equal(await details.count(), 0, 'R160 r2 pressing the summary opens the drawer directly; no expanded rows are mounted');  const drawer = page.locator('[data-testid="host-resource-drawer"]');
   await drawer.waitFor({ state: 'visible' });
   const drawerText = norm(await drawer.innerText());
   assert.ok(drawerText.includes(longZh), 'drawer shows the full long CJK host name');
@@ -316,7 +300,7 @@ test('R149/R153 Edge R148-2/3: 390px expanded unknown long CJK/English names shr
   await page.close();
 });
 
-test('R149/R153 Edge R149-01 r2: 390px cpuReady:false never leaks used cores for cpuUsedCores 7 / 0 / null — summary --, expanded —, drawer 采样中… with CPU percent —, never 7.0/N核 or fake 0.0/N核', { timeout: 120000 }, async () => {
+test('R149/R153/R160-r2 Edge R149-01 r2: 390px cpuReady:false never leaks used cores for cpuUsedCores 7 / 0 / null — graphical CPU value is em dash with empty track, drawer 采样中… with CPU percent —, never 7.0/N核 or fake 0.0/N核', { timeout: 120000 }, async () => {
   const { page, errors } = await openPage({ width: 390, height: 844 }, { touch: true });
   await setFrameWidth(page, 390);
   const hosts = [
@@ -331,28 +315,36 @@ test('R149/R153 Edge R149-01 r2: 390px cpuReady:false never leaks used cores for
   };
   await seedAndMount(page, { hosts, resources });
   await waitBar(page);
-  const summaryText = norm(await page.locator('[data-testid="host-resource-summary"]').innerText());
-  for (const expected of ['甲 --/21', '乙 --/31', '丙 --/41']) assert.ok(summaryText.includes(expected), `unready CPU summary shows honest --/memory%: ${summaryText}`);
-  for (const forbidden of ['7/', '0/21', '42/21', '0/31', '42%', '0%']) assert.equal(summaryText.includes(forbidden), false, `unready summary never leaks raw used cores/percent: ${forbidden}`);
-  await page.locator('[data-testid="host-resource-summary"]').click();
-  const details = page.locator('[data-testid="host-resource-details"]');
-  await details.waitFor({ state: 'visible' });
-  const expanded = await page.evaluate(() => {
+  const summaryLocator = page.locator('[data-testid="host-resource-summary"]');
+  const summaryText = norm(await summaryLocator.innerText());
+  const unreadyBar = await page.evaluate(() => {
     const q = (id) => document.querySelector(`[data-testid="${id}"]`);
-    return Object.fromEntries(['u7', 'u0', 'un'].map((id) => [id, { row: q(`host-resource-row-${id}`).innerText, cpu: q(`host-resource-expanded-cpu-${id}`).textContent, cpuColor: getComputedStyle(q(`host-resource-expanded-cpu-${id}`)).color, mem: q(`host-resource-expanded-mem-${id}`).textContent }]));
+    return Object.fromEntries(['u7', 'u0', 'un'].map((id) => [id, {
+      name: q(`host-resource-chip-name-${id}`).textContent,
+      cpu: q(`host-resource-value-cpu-${id}`).textContent,
+      mem: q(`host-resource-value-mem-${id}`).textContent,
+      cpuColor: getComputedStyle(q(`host-resource-value-cpu-${id}`)).color,
+      memColor: getComputedStyle(q(`host-resource-value-mem-${id}`)).color,
+      cpuTrack: Boolean(q(`host-resource-meter-cpu-track-${id}`)),
+      cpuFill: Boolean(q(`host-resource-meter-cpu-fill-${id}`)),
+      memFill: Boolean(q(`host-resource-meter-mem-fill-${id}`)),
+    }]));
   });
-  assert.equal(expanded.u7.cpu, '—');
-  assert.equal(expanded.u0.cpu, '—');
-  assert.equal(expanded.un.cpu, '—');
-  assert.equal(expanded.u7.cpuColor, rgb(LIGHT.foregroundMuted), 'unavailable metric uses muted tone');
-  assert.equal(expanded.u7.mem, '21%');
-  assert.equal(expanded.u0.mem, '31%');
-  assert.equal(expanded.un.mem, '41%');
-  for (const [id, info] of Object.entries(expanded)) {
-    assert.equal(/7\.0\/\d+|0\.0\/\d+|7\.0 \/|0\.0 \//.test(info.row), false, `${id}: unready row never shows used cores: ${info.row}`);
-    assert.equal(/\b42%|\b0%/.test(info.row), false, `${id}: unready CPU raw percent (42% / 0%) never shown: ${info.row}`);
+  assert.deepEqual(Object.fromEntries(['u7', 'u0', 'un'].map((id) => [id, [unreadyBar[id].name, unreadyBar[id].cpu, unreadyBar[id].mem]])), {
+    u7: ['甲', '—', '21'], u0: ['乙', '—', '31'], un: ['丙', '—', '41'],
+  }, 'unready graphical row shows empty CPU value as em dash plus honest memory value');
+  for (const id of ['u7', 'u0', 'un']) {
+    assert.equal(unreadyBar[id].cpuColor, rgb(LIGHT.foregroundMuted), `${id}: unavailable CPU value uses muted tone`);
+    assert.equal(unreadyBar[id].memColor, rgb(LIGHT.foregroundMuted), `${id}: normal memory value uses muted tone`);
+    assert.equal(unreadyBar[id].cpuTrack, true, `${id}: unready CPU still renders its empty track`);
+    assert.equal(unreadyBar[id].cpuFill, false, `${id}: unready CPU never renders a fill from raw used cores or percent`);
+    assert.equal(unreadyBar[id].memFill, true, `${id}: memory fill remains real`);
   }
-  await page.locator('[data-testid="host-resource-row-u7"]').click();
+  for (const forbidden of ['7/', '0/21', '42/21', '0/31', '42', '0%', '--']) assert.equal(summaryText.includes(forbidden), false, `unready summary never leaks raw used cores/percent or old double-dash: ${forbidden}`);
+  assert.equal(summaryText.includes('—'), true, 'unready CPU uses the approved em dash');
+  await summaryLocator.click();
+  const details = page.locator('[data-testid="host-resource-details"]');
+  assert.equal(await details.count(), 0, 'R160 r2 pressing the unready summary opens the drawer directly with no intermediate rows');
   const drawer = page.locator('[data-testid="host-resource-drawer"]');
   await drawer.waitFor({ state: 'visible' });
   const drawerText = norm(await drawer.innerText());
@@ -369,7 +361,7 @@ test('R149/R153 Edge R149-01 r2: 390px cpuReady:false never leaks used cores for
   await page.close();
 });
 
-test('R149/R153 Edge: CHO missing hides silently with zero errors/toasts; rejected+invalid hosts isolate and only the healthy host renders in the typographic summary (390)', { timeout: 120000 }, async () => {
+test('R149/R153/R160-r2 Edge: CHO missing hides silently with zero errors/toasts; rejected+invalid hosts isolate and only the healthy host renders in the graphical bars summary (390)', { timeout: 120000 }, async () => {
   const missing = await openPage({ width: 390, height: 844 }, { touch: true });
   await setFrameWidth(missing.page, 390);
   await seedAndMount(missing.page, { resources: null });
@@ -393,7 +385,10 @@ test('R149/R153 Edge: CHO missing hides silently with zero errors/toasts; reject
   await seedAndMount(partial.page, { resources: specs });
   await waitBar(partial.page);
   const text = norm(await partial.page.locator('[data-testid="host-resource-summary"]').innerText());
-  assert.ok(text.includes('家 18/51'), `only healthy host shown: ${text}`);
+  assert.equal(await partial.page.locator('[data-testid="host-resource-chip-name-h2"]').innerText(), '家');
+  assert.equal(await partial.page.locator('[data-testid="host-resource-value-cpu-h2"]').innerText(), '18');
+  assert.equal(await partial.page.locator('[data-testid="host-resource-value-mem-h2"]').innerText(), '51');
+  assert.equal(await partial.page.locator('[data-testid^="host-resource-chip-name-"]').count(), 1, 'only the healthy host renders a graphical item');
   for (const absent of ['公', '本', '笼', '●', '在线', '错误', '失败']) assert.equal(text.includes(absent), false, `degraded summary omits ${absent}: ${text}`);
   assert.equal(await partial.page.locator('[data-testid="host-resource-bar"]').count(), 1);
   assert.equal(await partial.page.evaluate(() => window.fixture.toasts.length), 0, 'per-host failures never toast');

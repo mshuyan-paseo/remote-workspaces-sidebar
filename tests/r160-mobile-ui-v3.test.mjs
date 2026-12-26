@@ -335,7 +335,7 @@ async function mountFixture(page, { theme = lightTheme, prefs = defaultPrefs(), 
     window.__r160.mount({ theme: t, compact: true });
   }, { data, prefs, theme, resources, view });
   await page.locator('[data-testid="host-resource-bar"]').waitFor({ state: "visible" });
-  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-summary"]')?.innerText.includes("38/59"));
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-value-cpu-h1"]')?.textContent.includes("38"));
 }
 
 async function shot(page, name) {
@@ -361,14 +361,14 @@ test("R160 RNW Edge 390×844 host view: surface2 36px bar with 14px typography, 
     const ss = getComputedStyle(summary);
     const chips = ["h1", "h2", "h3", "h4"].map((sid) => {
       const name = q(`host-resource-chip-name-${sid}`);
-      const value = q(`host-resource-chip-value-${sid}`);
-      const slash = q(`host-resource-chip-slash-${sid}`);
-      const ns = getComputedStyle(name); const vs = getComputedStyle(value); const sl = getComputedStyle(slash);
+      const cpu = q(`host-resource-value-cpu-${sid}`);
+      const mem = q(`host-resource-value-mem-${sid}`);
+      const ns = getComputedStyle(name); const cs = getComputedStyle(cpu); const ms = getComputedStyle(mem);
       return {
-        sid, nameText: name.textContent, valueText: value.textContent, slashText: slash.textContent,
+        sid, nameText: name.textContent,
         name: { fontSize: ns.fontSize, fontWeight: ns.fontWeight, color: ns.color },
-        value: { fontSize: vs.fontSize, fontWeight: vs.fontWeight, color: vs.color, fontVariantNumeric: vs.fontVariantNumeric },
-        slash: { fontSize: sl.fontSize, fontWeight: sl.fontWeight, color: sl.color },
+        cpu: { text: cpu.textContent, fontSize: cs.fontSize, fontWeight: cs.fontWeight, color: cs.color, fontVariantNumeric: cs.fontVariantNumeric },
+        mem: { text: mem.textContent, fontSize: ms.fontSize, fontWeight: ms.fontWeight, color: ms.color, fontVariantNumeric: ms.fontVariantNumeric },
       };
     });
     return {
@@ -396,28 +396,30 @@ test("R160 RNW Edge 390×844 host view: surface2 36px bar with 14px typography, 
   assert.ok(bar.bar.height >= 36 && bar.bar.height <= 39, `bar visual height stays ~36-38px incl. hairline, got ${bar.bar.height}`);
   const summarySlop = bar.hitSlop ?? {};
   assert.ok(bar.summary.height + (summarySlop.top ?? 0) + (summarySlop.bottom ?? 0) >= 44, `invisible hitSlop keeps ≥44px effective touch height: ${JSON.stringify(summarySlop)} + ${bar.summary.height}`);
-  assert.equal(bar.ariaExpanded, "false");
+  assert.equal(bar.ariaExpanded, null, "R160 r2: no intermediate expanded toggle state");
   assert.equal(bar.summaryStyle.paddingLeft, "16px");
   assert.equal(bar.summaryStyle.paddingRight, "16px");
   assert.equal(bar.text.includes("●"), false, "no status dots");
-  const normText = norm(bar.text);
-  for (const expected of ["公 38/59", "家 34/76", "本 31/88", "笼 --/51"]) assert.ok(normText.includes(expected), `summary shows ${expected}: ${normText}`);
+  assert.equal(bar.text.includes("--"), false, "unready CPU now uses the em dash — in the graphical value column");
   for (const chip of bar.chips) {
-    assert.equal(chip.name.fontSize, "14px", `${chip.sid} short alias lifts to 14px`);
+    assert.equal(chip.name.fontSize, "14px", `${chip.sid} short alias stays 14px`);
     assert.ok(chip.name.fontWeight === "400" || chip.name.fontWeight === "normal");
-    assert.equal(chip.name.color, rgb(LIGHT.foregroundMuted), "alias stays secondary/muted");
-    assert.equal(chip.value.fontSize, "14px", `${chip.sid} numerals lift to 14px`);
-    assert.equal(chip.value.fontWeight, "500", `${chip.sid} numerals weight 500`);
-    assert.ok(chip.value.fontVariantNumeric.includes("tabular-nums"), `${chip.sid} tabular numerals`);
-    assert.equal(chip.slash.color, rgb(LIGHT.foregroundMuted), "slash muted");
-    assert.equal(chip.slash.fontWeight, "400");
-    const expectedValueColor = chip.sid === "h2" ? rgb(LIGHT.statusWarning) : chip.sid === "h3" ? rgb(LIGHT.statusDanger) : rgb(LIGHT.foreground);
-    assert.equal(chip.value.color, expectedValueColor, `${chip.sid} keeps restrained threshold colour: normal foreground, ≥65% warm amber, ≥85% soft red`);
+    for (const value of [chip.cpu, chip.mem]) {
+      assert.equal(value.fontSize, "11px", `${chip.sid} R160 r2 stacked value font size`);
+      assert.equal(value.fontWeight, "500");
+      assert.ok(value.fontVariantNumeric.includes("tabular-nums"), `${chip.sid} tabular numerals`);
+    }
+    const expectedCpu = chip.sid === "h4" ? rgb(LIGHT.foregroundMuted) : rgb(LIGHT.foreground);
+    const expectedMem = chip.sid === "h2" ? rgb(LIGHT.statusWarning) : chip.sid === "h3" ? rgb(LIGHT.statusDanger) : rgb(LIGHT.foregroundMuted);
+    assert.equal(chip.cpu.color, expectedCpu, `${chip.sid} CPU top value colour`);
+    assert.equal(chip.mem.color, expectedMem, `${chip.sid} memory bottom value colour`);
+    if (chip.sid === "h4") assert.equal(chip.cpu.text, "—", "unready CPU shows em dash");
   }
+  for (const expected of ["公", "家", "本", "笼"]) assert.ok(bar.text.includes(expected), `graphical bar still shows alias ${expected}`);
   assert.ok(bar.overflow.doc <= 390 && bar.overflow.body <= 390 && bar.overflow.root <= 390, `no horizontal overflow collapsed: ${JSON.stringify(bar.overflow)}`);
-  assert.ok(bar.overflow.row <= bar.overflow.rowClient + 1, `summary never wraps or clips with larger type: ${bar.overflow.row}/${bar.overflow.rowClient}`);
-  const baselineTops = await page.locator('[data-testid^="host-resource-chip-"]').evaluateAll((nodes) => nodes.filter((n) => /^host-resource-chip-h/.test(n.getAttribute("data-testid"))).map((n) => Math.round(n.getBoundingClientRect().top)));
-  assert.equal(new Set(baselineTops).size, 1, "all four chips share one baseline row");
+  assert.ok(bar.overflow.row <= bar.overflow.rowClient + 1, `summary never wraps or clips: ${bar.overflow.row}/${bar.overflow.rowClient}`);
+  const baselineTops = await page.locator('[data-testid^="host-resource-chip-name-"]').evaluateAll((nodes) => nodes.map((n) => Math.round(n.getBoundingClientRect().top)));
+  assert.equal(new Set(baselineTops).size <= 1, true, `all four host aliases share one row: ${JSON.stringify(baselineTops)}`);
   assert.deepEqual(errors, [], "zero console/page errors");
 
   // ---- tree rows: compact arrow slots, invisible hit areas, compact … and counts
@@ -573,7 +575,7 @@ test("R160 RNW Edge 390×844 host view: surface2 36px bar with 14px typography, 
     const q = (id) => document.querySelector(`[data-testid="${id}"]`);
     const bar = q("host-resource-bar"); const summary = q("host-resource-summary");
     const bs = getComputedStyle(bar);
-    const value = getComputedStyle(q("host-resource-chip-value-h1"));
+    const value = getComputedStyle(q("host-resource-value-cpu-h1"));
     const name = getComputedStyle(q("host-resource-chip-name-h1"));
     return { bg: bs.backgroundColor, borderTop: bs.borderTopWidth, borderBottom: bs.borderBottomWidth, summaryHeight: summary.getBoundingClientRect().height, valueSize: value.fontSize, nameSize: name.fontSize, valueWeight: value.fontWeight };
   });
@@ -581,17 +583,18 @@ test("R160 RNW Edge 390×844 host view: surface2 36px bar with 14px typography, 
   assert.equal(darkBar.borderTop, "0px");
   assert.equal(darkBar.borderBottom, "1px");
   assert.ok(darkBar.summaryHeight >= 35 && darkBar.summaryHeight <= 37.5);
-  assert.equal(darkBar.valueSize, "14px");
+  assert.equal(darkBar.valueSize, "11px");
   assert.equal(darkBar.nameSize, "14px");
   assert.equal(darkBar.valueWeight, "500");
   await dark.page.locator('[data-testid="host-resource-summary"]').click();
-  await dark.page.locator('[data-testid="host-resource-details"]').waitFor({ state: "visible" });
-  const darkExpanded = await dark.page.evaluate(() => {
+  await dark.page.locator('[data-testid="host-resource-drawer"]').waitFor({ state: "visible" });
+  const darkOpen = await dark.page.evaluate(() => {
     const q = (id) => document.querySelector(`[data-testid="${id}"]`);
-    return { bg: getComputedStyle(q("host-resource-bar")).backgroundColor, rows: document.querySelectorAll('[data-testid^="host-resource-row-"]').length };
+    return { bg: getComputedStyle(q("host-resource-bar")).backgroundColor, details: document.querySelectorAll('[data-testid="host-resource-details"]').length, title: q("host-resource-drawer")?.innerText ?? "" };
   });
-  assert.equal(darkExpanded.bg, rgb("#272A29"), "expanded rows live inside the same dark surface2 block");
-  assert.equal(darkExpanded.rows, 4);
+  assert.equal(darkOpen.bg, rgb("#272A29"), "dark surface2 block stays behind the drawer");
+  assert.equal(darkOpen.details, 0, "R160 r2: direct open, no intermediate expanded list");
+  assert.ok(darkOpen.title.includes("主机资源详情"));
   assert.deepEqual(dark.errors, [], "zero dark theme errors");
   await dark.page.close();
 });
@@ -671,14 +674,11 @@ test("R160 RNW Edge 390×844 status view: no green 有新结果 group; native at
 test("R160 RNW Edge 390×844 scheduler drawer: pause/resume uses a monochrome 14px vector icon (Pause/Play) inheriting text colour, zero ⏸/▶ emoji or variation selector; real control click toggles to Play; screenshot saved", { timeout: 180000 }, async () => {
   const { page, errors } = await openPage();
   await mountFixture(page, { view: fullView() });
-  // Expand the fused surface2 block and tap a row to open the drawer.
+  // R160 r2: tapping the top summary opens the drawer directly (no intermediate list).
   await page.locator('[data-testid="host-resource-summary"]').click();
-  await page.locator('[data-testid="host-resource-row-h2"]').waitFor({ state: "visible" });
-  const expandedBg = await page.evaluate(() => getComputedStyle(document.querySelector('[data-testid="host-resource-bar"]')).backgroundColor);
-  assert.equal(expandedBg, rgb("#f4f4f5"), "expanded list stays in the same surface2 block");
-  await page.locator('[data-testid="host-resource-row-h2"]').click();
   const drawer = page.locator('[data-testid="host-resource-drawer"]');
   await drawer.waitFor({ state: "visible" });
+  assert.equal(await page.locator('[data-testid="host-resource-details"]').count(), 0, "no intermediate expanded list was mounted");
   await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-scheduler-summary"]')?.innerText.includes("1 项任务"));
   const inspectPause = () => page.evaluate(() => {
     const q = (id) => document.querySelector(`[data-testid="${id}"]`);
@@ -758,7 +758,6 @@ test("R160 RNW Edge 390×844 scheduler drawer: pause/resume uses a monochrome 14
   const dark = await openPage();
   await mountFixture(dark.page, { theme: darkTheme, view: fullView() });
   await dark.page.locator('[data-testid="host-resource-summary"]').click();
-  await dark.page.locator('[data-testid="host-resource-row-h2"]').click();
   await dark.page.locator('[data-testid="host-resource-drawer"]').waitFor({ state: "visible" });
   const darkPause = await dark.page.evaluate(() => {
     const pause = document.querySelector('[data-testid="host-resource-pause-toggle"]');

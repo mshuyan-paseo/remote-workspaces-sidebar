@@ -5,19 +5,26 @@
  * (≤640px). Wide PC desktop renders nothing (PC uses cross-host-orchestrator's
  * addSidebarFooterItem instead, so the two never duplicate).
  *
- * R153 visual contract (approved 1:1 preview-mobile-v2) with R160 polish:
+ * R153 visual contract (approved 1:1 preview-mobile-v2) with R160 r1/r2 polish:
  *  - the bar lives in the native quota surface (theme.colors.surface2), frameless,
  *    with only a 1px bottom hairline;
- *  - collapsed: ~36px row with 14px restrained typographic chips (muted 14px/400
- *    alias + 14px/500 tabular numerals, muted slash, amber only ≥65%, soft red only ≥85%)
- *    plus invisible vertical hitSlop for ≥44px touch; no green dots;
- *  - expanded: compact 28px single-line rows inside the same gray block, CPU/memory
- *    percentages on the right with honest "—" for unready CPU; tapping anywhere
- *    opens the detail drawer;
+ *  - top row: ~36px, 16px horizontal padding, up to four hosts in equal flex:1
+ *    columns with one 6px gap; >4 hosts fold the tail into a compact +K badge;
+ *    invisible vertical hitSlop keeps ≥44px touch; no status dots;
+ *  - mobileResourceBarStyle persisted per device (shared/preferences, default bars):
+ *      bars  — alias + dual vertical equalizer columns (CPU left, memory right,
+ *              18px track / 5px column / 2.5px radius, fill bottom-up by real %)
+ *      rings — alias + concentric pure-RN View arcs (CPU outer 24px, memory inner
+ *              16px, 3px stroke, round caps, clockwise from 12 o'clock)
+ *    both show right-side stacked CPU/memory 11px/500 tabular numbers; normal
+ *    colors are foreground (CPU) / foregroundMuted (memory), only ≥65% warning
+ *    and ≥85% soft red, and a high-load host alias follows its peak metric;
+ *  - tapping anywhere on the top row opens the detail drawer directly. There is
+ *    no intermediate expanded list or aria-expanded state on mobile;
  *  - drawer: full-width balanced two-column cards, optional R151 scheduler summary
  *    + pause/resume + owner-scoped doorbell cancel. Old CHO entries degrade to
  *    hardware-only cards with no scheduler strip and no errors.
- * Preferences are strictly in memory; polling only while mounted, mobile-eligible
+ * Monitor preferences (interval/paused/collapsed legacy flag) are strictly in memory; polling only while mounted, mobile-eligible
  * and visible; unmount/hide cancels timers and late responses.
  */
 import {
@@ -35,7 +42,6 @@ import {
   DEFAULT_HOST_RESOURCE_REFRESH_SEC,
   HOST_RESOURCE_REFRESH_OPTIONS_SEC,
   HOST_RESOURCE_SUMMARY_BADGE_PADDING,
-  HOST_RESOURCE_SUMMARY_CHIP_GAP,
   HostResourceMonitor,
   type HostMetricSeverity,
   type HostResourceMonitorState,
@@ -50,7 +56,6 @@ import {
   formatHostCpuCardUsage,
   formatHostMemCardUsage,
   formatHostMetricPercent,
-  formatResourcePercent,
   hostResourceSeverity,
   measureHostResourceSummaryTextWidth,
   metricSeverity,
@@ -63,6 +68,8 @@ import {
   writeHostResourcePreferences,
 } from "./host-resource-monitor.ts";
 import { Icon } from "@getpaseo/plugin/client/ui";
+import type { MobileResourceBarStyle } from "../shared/preferences.ts";
+import { isDarkColor } from "./tree-model.ts";
 
 export interface MobileHostResourceBarTheme {
   readonly colors: HostResourceThemeColors & {
@@ -86,6 +93,8 @@ export interface MobileHostResourceBarProps {
   readonly hosts: readonly MobileHostResourceHost[];
   readonly theme: MobileHostResourceBarTheme;
   readonly layout?: { readonly compact?: boolean; readonly platform?: string };
+  /** R160 r2: persisted graphical style; missing/unknown values default to bars. */
+  readonly styleVariant?: MobileResourceBarStyle;
 }
 
 type ThemeColors = MobileHostResourceBarTheme["colors"];
@@ -188,124 +197,339 @@ function degradedDotColor(colors: ThemeColors, snapshot: HostResourceSample["sna
 }
 
 // ---------------------------------------------------------------------------
-// Collapsed typographic summary chip (pure typography, no status dots)
+// R160 r2: graphical mobile resource bar (bars equalizer | concentric rings)
 // ---------------------------------------------------------------------------
-interface SummaryChipModel {
+interface ResourceMeterModel {
   readonly serverId: string;
   readonly shortName: string;
+  readonly cpuPercent: number | null;
+  readonly memPercent: number | null;
   readonly cpuText: string;
   readonly memText: string;
-  readonly severity: HostMetricSeverity;
+  readonly cpuSeverity: HostMetricSeverity;
+  readonly memSeverity: HostMetricSeverity;
+  readonly peakSeverity: HostMetricSeverity;
 }
 
-/** R160: collapsed mobile summary matches the native quota row: 14px alias and 14px/500 tabular numerals. */
-const SUMMARY_NAME_FONT_SIZE = 14;
-const SUMMARY_NAME_FONT_WEIGHT = 400;
-const SUMMARY_VALUE_FONT_SIZE = 14;
-const SUMMARY_VALUE_FONT_WEIGHT = 500;
+const METER_ALIAS_FONT_SIZE = 14;
+const METER_ALIAS_FONT_WEIGHT = 400;
+const METER_VALUE_FONT_SIZE = 11;
+const METER_VALUE_FONT_WEIGHT = 500;
+const METER_VALUE_LINE_HEIGHT = 12;
+const METER_VALUE_MIN_WIDTH = 18;
+const METER_ITEM_GAP = 6;
+const METER_INTERNAL_GAP = 5;
+const METER_TRACK_LIGHT = "#dedee3";
+const BAR_COLUMN_WIDTH = 5;
+const BAR_COLUMN_HEIGHT = 18;
+const BAR_COLUMN_RADIUS = 2.5;
+const BAR_COLUMN_GAP = 4;
+const RING_OUTER_DIAMETER = 24;
+const RING_INNER_DIAMETER = 16;
+const RING_STROKE_WIDTH = 3;
 
-function SummaryChip({ chip, colors }: { chip: SummaryChipModel; colors: ThemeColors }) {
-  const valueColor = metricColor(colors, chip.severity);
+function unavailableValue(): string {
+  return "—";
+}
+
+function formatMeterValue(percent: number | null): string {
+  return percent === null ? unavailableValue() : String(percent);
+}
+
+/** Normal bars/arcs use the theme foreground hierarchy (CPU stronger, memory softer), never a semantic accent. */
+function meterMetricColor(colors: ThemeColors, kind: "cpu" | "mem", severity: HostMetricSeverity): string {
+  switch (severity) {
+    case "warning":
+      return colors.statusWarning;
+    case "danger":
+      return softDangerColor(colors);
+    case "normal":
+      return kind === "cpu" ? colors.foreground : colors.foregroundMuted;
+    default:
+      return colors.foregroundMuted;
+  }
+}
+
+function meterAliasColor(colors: ThemeColors, peak: HostMetricSeverity): string {
+  if (peak === "warning") return colors.statusWarning;
+  if (peak === "danger") return softDangerColor(colors);
+  return colors.foregroundMuted;
+}
+
+/** Light tracks are the approved #dedee3; dark tracks follow a translucent border token. */
+function meterTrackColor(colors: ThemeColors): string {
+  if (!isDarkColor(colors.surface0)) return METER_TRACK_LIGHT;
+  return withSoftAlpha(colors.border, "80") ?? colors.border;
+}
+
+function MeterValues({ meter, colors }: { meter: ResourceMeterModel; colors: ThemeColors }) {
+  const cpuColor = meterMetricColor(colors, "cpu", meter.cpuSeverity);
+  const memColor = meterMetricColor(colors, "mem", meter.memSeverity);
   return (
-    <View testID={`host-resource-chip-${chip.serverId}`} style={{ flexDirection: "row", alignItems: "baseline", flexShrink: 0 }}>
+    <View testID={`host-resource-values-${meter.serverId}`} style={{ flexDirection: "column", alignItems: "flex-start", justifyContent: "center", flexShrink: 0 }}>
       <Text
-        testID={`host-resource-chip-name-${chip.serverId}`}
-        style={{ fontSize: SUMMARY_NAME_FONT_SIZE, lineHeight: 18, fontWeight: "400", color: colors.foregroundMuted }}
-      >
-        {`${chip.shortName} `}
-      </Text>
-      <Text
-        testID={`host-resource-chip-value-${chip.serverId}`}
+        testID={`host-resource-value-cpu-${meter.serverId}`}
         style={{
-          fontSize: SUMMARY_VALUE_FONT_SIZE,
-          lineHeight: 18,
+          minWidth: METER_VALUE_MIN_WIDTH,
+          fontSize: METER_VALUE_FONT_SIZE,
+          lineHeight: METER_VALUE_LINE_HEIGHT,
           fontWeight: "500",
           fontVariant: ["tabular-nums"],
-          color: valueColor,
+          color: cpuColor,
         }}
       >
-        {chip.cpuText}
-        <Text
-          testID={`host-resource-chip-slash-${chip.serverId}`}
-          style={{ color: colors.foregroundMuted, fontWeight: "400" }}
-        >
-          /
-        </Text>
-        {chip.memText}
+        {meter.cpuText}
+      </Text>
+      <Text
+        testID={`host-resource-value-mem-${meter.serverId}`}
+        style={{
+          minWidth: METER_VALUE_MIN_WIDTH,
+          fontSize: METER_VALUE_FONT_SIZE,
+          lineHeight: METER_VALUE_LINE_HEIGHT,
+          fontWeight: "500",
+          fontVariant: ["tabular-nums"],
+          color: memColor,
+        }}
+      >
+        {meter.memText}
       </Text>
     </View>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Expanded compact single-line host row
-// ---------------------------------------------------------------------------
-function ExpandedHostRow({ sample, colors }: { sample: HostResourceSample; colors: ThemeColors }) {
-  const { snapshot } = sample;
-  const cpuPercent = readyCpuPercent(snapshot);
-  const memPercent = readyMemPercent(snapshot);
+function DualColumnBars({ meter, colors }: { meter: ResourceMeterModel; colors: ThemeColors }) {
+  const trackColor = meterTrackColor(colors);
+  const columns: readonly { kind: "cpu" | "mem"; percent: number | null; severity: HostMetricSeverity }[] = [
+    { kind: "cpu", percent: meter.cpuPercent, severity: meter.cpuSeverity },
+    { kind: "mem", percent: meter.memPercent, severity: meter.memSeverity },
+  ];
+  return (
+    <View testID={`host-resource-bars-${meter.serverId}`} style={{ flexDirection: "row", alignItems: "flex-end", gap: BAR_COLUMN_GAP, height: BAR_COLUMN_HEIGHT, flexShrink: 0 }}>
+      {columns.map((column) => {
+        const fillHeight: `${number}%` = column.percent === null ? "0%" : `${column.percent}%`;
+        const showFill = column.percent !== null && column.percent > 0;
+        return (
+          <View
+            key={column.kind}
+            testID={`host-resource-meter-${column.kind}-track-${meter.serverId}`}
+            style={{
+              width: BAR_COLUMN_WIDTH,
+              height: BAR_COLUMN_HEIGHT,
+              borderRadius: BAR_COLUMN_RADIUS,
+              backgroundColor: trackColor,
+              overflow: "hidden",
+              position: "relative",
+            }}
+          >
+            {showFill ? (
+              <View
+                testID={`host-resource-meter-${column.kind}-fill-${meter.serverId}`}
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: fillHeight,
+                  borderRadius: BAR_COLUMN_RADIUS,
+                  backgroundColor: meterMetricColor(colors, column.kind, column.severity),
+                }}
+              />
+            ) : null}
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+/**
+ * Pure RN View ring arc: a circular track plus up-to-two rotated clipped half
+ * rings. Angles are clockwise from 12 o'clock:
+ *   θ ≤ 180°: the right semicircle is rotated -(180°-θ) and clipped to the right half;
+ *   θ > 180°: a full right semicircle + left semicircle rotated -(360°-θ) clipped left;
+ *   round caps are stroke-sized circles at 12 o'clock and at θ.
+ * No SVG/DOM/CSS-only trick is required: this renders identically on RN and RNW.
+ */
+function RingArc({
+  sid,
+  kind,
+  diameter,
+  stroke,
+  percent,
+  color,
+  trackColor,
+}: {
+  sid: string;
+  kind: "cpu" | "mem";
+  diameter: number;
+  stroke: number;
+  percent: number | null;
+  color: string;
+  trackColor: string;
+}) {
+  const radius = (diameter - stroke) / 2;
+  const center = diameter / 2;
+  const ringStyle = { position: "absolute" as const, width: diameter, height: diameter, borderRadius: center, borderWidth: stroke, borderStyle: "solid" as const, borderColor: color };
+  const theta = percent === null ? 0 : Math.min(360, Math.max(0, percent * 3.6));
+  const partial = percent !== null && theta > 0 && theta < 360;
+  const rightDeg = partial ? Math.min(theta, 180) : 0;
+  const leftDeg = partial ? Math.max(0, theta - 180) : 0;
+  const cap = (angleDeg: number, suffix: "start" | "end") => {
+    const angle = (angleDeg * Math.PI) / 180;
+    const x = center + radius * Math.sin(angle) - stroke / 2;
+    const y = center - radius * Math.cos(angle) - stroke / 2;
+    return (
+      <View
+        key={suffix}
+        testID={`host-resource-ring-${kind}-cap-${suffix}-${sid}`}
+        style={{
+          position: "absolute",
+          left: x,
+          top: y,
+          width: stroke,
+          height: stroke,
+          borderRadius: stroke / 2,
+          backgroundColor: color,
+        }}
+      />
+    );
+  };
   return (
     <View
-      testID={`host-resource-row-${sample.serverId}`}
-      style={{ height: 28, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}
+      testID={`host-resource-ring-${kind}-${sid}`}
+      style={{ position: "relative", width: diameter, height: diameter, flexShrink: 0 }}
+    >
+      <View
+        testID={`host-resource-ring-${kind}-track-${sid}`}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: diameter,
+          height: diameter,
+          borderRadius: center,
+          borderWidth: stroke,
+          borderStyle: "solid",
+          borderColor: trackColor,
+        }}
+      />
+      {percent !== null && theta >= 360 ? (
+        <View testID={`host-resource-ring-${kind}-full-${sid}`} style={ringStyle} />
+      ) : null}
+      {partial && rightDeg > 0 ? (
+        <View
+          testID={`host-resource-ring-${kind}-right-clip-${sid}`}
+          style={{ position: "absolute", left: center, top: 0, width: center, height: diameter, overflow: "hidden" }}
+        >
+          <View
+            testID={`host-resource-ring-${kind}-right-rot-${sid}`}
+            style={{
+              position: "absolute",
+              left: -center,
+              top: 0,
+              width: diameter,
+              height: diameter,
+              transform: [{ rotate: `${-(180 - rightDeg)}deg` }],
+            }}
+          >
+            <View style={{ position: "absolute", left: center, top: 0, width: center, height: diameter, overflow: "hidden" }}>
+              <View testID={`host-resource-ring-${kind}-right-arc-${sid}`} style={[ringStyle, { left: -center }]} />
+            </View>
+          </View>
+        </View>
+      ) : null}
+      {partial && leftDeg > 0 ? (
+        <View
+          testID={`host-resource-ring-${kind}-left-clip-${sid}`}
+          style={{ position: "absolute", left: 0, top: 0, width: center, height: diameter, overflow: "hidden" }}
+        >
+          <View
+            testID={`host-resource-ring-${kind}-left-rot-${sid}`}
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: diameter,
+              height: diameter,
+              transform: [{ rotate: `${-(180 - leftDeg)}deg` }],
+            }}
+          >
+            <View style={{ position: "absolute", left: 0, top: 0, width: center, height: diameter, overflow: "hidden" }}>
+              <View testID={`host-resource-ring-${kind}-left-arc-${sid}`} style={ringStyle} />
+            </View>
+          </View>
+        </View>
+      ) : null}
+      {partial ? cap(0, "start") : null}
+      {partial ? cap(theta, "end") : null}
+    </View>
+  );
+}
+
+function ConcentricRings({ meter, colors }: { meter: ResourceMeterModel; colors: ThemeColors }) {
+  const trackColor = meterTrackColor(colors);
+  const outerInset = (RING_OUTER_DIAMETER - RING_INNER_DIAMETER) / 2;
+  return (
+    <View
+      testID={`host-resource-rings-${meter.serverId}`}
+      style={{ position: "relative", width: RING_OUTER_DIAMETER, height: RING_OUTER_DIAMETER, flexShrink: 0 }}
+    >
+      <RingArc
+        sid={meter.serverId}
+        kind="cpu"
+        diameter={RING_OUTER_DIAMETER}
+        stroke={RING_STROKE_WIDTH}
+        percent={meter.cpuPercent}
+        color={meterMetricColor(colors, "cpu", meter.cpuSeverity)}
+        trackColor={trackColor}
+      />
+      <View style={{ position: "absolute", left: outerInset, top: outerInset, width: RING_INNER_DIAMETER, height: RING_INNER_DIAMETER }}>
+        <RingArc
+          sid={meter.serverId}
+          kind="mem"
+          diameter={RING_INNER_DIAMETER}
+          stroke={RING_STROKE_WIDTH}
+          percent={meter.memPercent}
+          color={meterMetricColor(colors, "mem", meter.memSeverity)}
+          trackColor={trackColor}
+        />
+      </View>
+    </View>
+  );
+}
+
+function ResourceMeterItem({ meter, colors, styleVariant }: { meter: ResourceMeterModel; colors: ThemeColors; styleVariant: MobileResourceBarStyle }) {
+  return (
+    <View
+      testID={`host-resource-chip-${meter.serverId}`}
+      style={{
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: 0,
+        minWidth: 0,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: METER_INTERNAL_GAP,
+      }}
     >
       <Text
-        testID={`host-resource-name-${sample.serverId}`}
+        testID={`host-resource-chip-name-${meter.serverId}`}
         numberOfLines={1}
-        ellipsizeMode="tail"
         style={{
-          flexGrow: 1,
-          flexShrink: 1,
-          flexBasis: 0,
-          minWidth: 0,
-          fontSize: 13,
+          flexShrink: 0,
+          fontSize: METER_ALIAS_FONT_SIZE,
           lineHeight: 18,
-          fontWeight: "500",
-          color: colors.foreground,
+          fontWeight: "400",
+          color: meterAliasColor(colors, meter.peakSeverity),
         }}
       >
-        {sample.label}
+        {meter.shortName}
       </Text>
-      <View
-        testID={`host-resource-metrics-${sample.serverId}`}
-        style={{ flexDirection: "row", alignItems: "baseline", gap: 10, flexShrink: 0 }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 3 }}>
-          <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>CPU</Text>
-          <Text
-            testID={`host-resource-expanded-cpu-${sample.serverId}`}
-            style={{
-              minWidth: 30,
-              textAlign: "right",
-              fontSize: 13,
-              lineHeight: 18,
-              fontWeight: "500",
-              fontVariant: ["tabular-nums"],
-              color: metricColor(colors, metricSeverity(cpuPercent)),
-            }}
-          >
-            {formatHostMetricPercent(cpuPercent)}
-          </Text>
-        </View>
-        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 3 }}>
-          <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>内存</Text>
-          <Text
-            testID={`host-resource-expanded-mem-${sample.serverId}`}
-            style={{
-              minWidth: 30,
-              textAlign: "right",
-              fontSize: 13,
-              lineHeight: 18,
-              fontWeight: "500",
-              fontVariant: ["tabular-nums"],
-              color: metricColor(colors, metricSeverity(memPercent)),
-            }}
-          >
-            {formatHostMetricPercent(memPercent)}
-          </Text>
-        </View>
-        <Text style={{ marginLeft: 2, fontSize: 14, lineHeight: 16, color: colors.foregroundMuted }}>›</Text>
-      </View>
+      {styleVariant === "rings"
+        ? <ConcentricRings meter={meter} colors={colors} />
+        : <DualColumnBars meter={meter} colors={colors} />}
+      <MeterValues meter={meter} colors={colors} />
     </View>
   );
 }
@@ -824,7 +1048,8 @@ function ResourceDetailDrawer({
 // ---------------------------------------------------------------------------
 // Mobile host resource bar
 // ---------------------------------------------------------------------------
-export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResourceBarProps) {
+export function MobileHostResourceBar({ hosts, theme, layout, styleVariant = "bars" }: MobileHostResourceBarProps) {
+  const resolvedStyle: MobileResourceBarStyle = styleVariant === "rings" ? "rings" : "bars";
   const dimensions = useWindowDimensions();
   const viewportWidth = typeof dimensions?.width === "number" ? dimensions.width : null;
   const mobile = shouldRenderHostResourceBar({
@@ -915,22 +1140,34 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
   }, [mobile]);
 
   const shortNames = useMemo(() => shortHostNames(samples.map((sample) => sample.label)), [samples]);
-  const summaryChips = useMemo<SummaryChipModel[]>(
-    () => samples.map((sample, index) => ({
-      serverId: sample.serverId,
-      shortName: shortNames[index] ?? "?",
-      cpuText: formatResourcePercent(readyCpuPercent(sample.snapshot)),
-      memText: formatResourcePercent(readyMemPercent(sample.snapshot)),
-      severity: hostResourceSeverity(sample.snapshot),
-    })),
+  const meters = useMemo<ResourceMeterModel[]>(
+    () => samples.map((sample, index) => {
+      const cpuPercent = readyCpuPercent(sample.snapshot);
+      const memPercent = readyMemPercent(sample.snapshot);
+      return {
+        serverId: sample.serverId,
+        shortName: shortNames[index] ?? "?",
+        cpuPercent,
+        memPercent,
+        cpuText: formatMeterValue(cpuPercent),
+        memText: formatMeterValue(memPercent),
+        cpuSeverity: metricSeverity(cpuPercent),
+        memSeverity: metricSeverity(memPercent),
+        peakSeverity: hostResourceSeverity(sample.snapshot),
+      };
+    }),
     [samples, shortNames],
   );
-  // Budget the one-line summary against the measured inner row width and each
-  // chip's mixed-weight typographic width (muted alias at 14/400 + numerals at 14/500).
+  // Budget the single graphical row against the measured 16px-inset width.
+  // Each visible host estimates alias + internal gaps + graphic + value column;
+  // 5+ hosts (or squeeze) fold the tail into one compact +K badge.
   const summaryPlan = useMemo(() => {
-    const chipWidths = summaryChips.map((chip) =>
-      measureHostResourceSummaryTextWidth(`${chip.shortName} `, SUMMARY_NAME_FONT_SIZE, SUMMARY_NAME_FONT_WEIGHT)
-      + measureHostResourceSummaryTextWidth(`${chip.cpuText}/${chip.memText}`, SUMMARY_VALUE_FONT_SIZE, SUMMARY_VALUE_FONT_WEIGHT)
+    const graphicWidth = resolvedStyle === "rings" ? RING_OUTER_DIAMETER : BAR_COLUMN_WIDTH * 2 + BAR_COLUMN_GAP;
+    const chipWidths = meters.map((meter) =>
+      measureHostResourceSummaryTextWidth(meter.shortName, METER_ALIAS_FONT_SIZE, METER_ALIAS_FONT_WEIGHT)
+      + METER_INTERNAL_GAP * 2
+      + graphicWidth
+      + Math.max(METER_VALUE_MIN_WIDTH, measureHostResourceSummaryTextWidth("00", METER_VALUE_FONT_SIZE, METER_VALUE_FONT_WEIGHT))
       + 0.8,
     );
     const fallbackWidth = viewportWidth !== null && Number.isFinite(viewportWidth) && viewportWidth > 0
@@ -940,13 +1177,11 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
     return planHostResourceSummaryChips({
       availableWidth,
       chipWidths,
+      gap: METER_ITEM_GAP,
       badgeWidth: (hiddenCount) => measureHostResourceSummaryTextWidth(`+${hiddenCount}`, 10, 600) + HOST_RESOURCE_SUMMARY_BADGE_PADDING + 0.8,
     });
-  }, [summaryChips, measuredSummaryWidth, viewportWidth]);
+  }, [meters, measuredSummaryWidth, resolvedStyle, viewportWidth]);
 
-  const toggleCollapsed = useCallback(() => {
-    setPrefs((previous) => writeHostResourcePreferences({ collapsed: !previous.collapsed }));
-  }, []);
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
   const closeDrawer = useCallback(() => {
     setDrawerOpen(false);
@@ -973,7 +1208,6 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
 
   if (!mobile || samples.length === 0) return null;
   const colors = theme.colors;
-  const collapsed = prefs.collapsed;
   return (
     <View
       testID="host-resource-bar"
@@ -982,11 +1216,9 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
       <Pressable
         testID="host-resource-summary"
         accessibilityRole="button"
-        accessibilityLabel={collapsed ? "主机资源摘要，点击展开" : "主机资源摘要，点击收起"}
-        accessibilityState={{ expanded: !collapsed }}
-        aria-expanded={!collapsed}
+        accessibilityLabel="主机资源用量，点击查看详情"
         hitSlop={{ top: 4, bottom: 4, left: 0, right: 0 }}
-        onPress={toggleCollapsed}
+        onPress={openDrawer}
         style={{
           minHeight: 36,
           paddingHorizontal: 16,
@@ -999,21 +1231,21 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
         <View
           testID="host-resource-summary-row"
           onLayout={handleSummaryLayout}
-          style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "baseline", gap: HOST_RESOURCE_SUMMARY_CHIP_GAP }}
+          style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "center", gap: METER_ITEM_GAP }}
         >
-          {summaryChips.slice(0, summaryPlan.visibleCount).map((chip) => (
-            <SummaryChip key={chip.serverId} chip={chip} colors={colors} />
+          {meters.slice(0, summaryPlan.visibleCount).map((meter) => (
+            <ResourceMeterItem key={meter.serverId} meter={meter} colors={colors} styleVariant={resolvedStyle} />
           ))}
           {summaryPlan.showBadge ? (
             <View
               testID="host-resource-overflow-badge"
               style={{
-                height: 16,
+                height: 18,
                 paddingHorizontal: HOST_RESOURCE_SUMMARY_BADGE_PADDING / 2,
                 borderWidth: 1,
                 borderColor: colors.border,
                 borderRadius: 999,
-                backgroundColor: colors.surface2,
+                backgroundColor: colors.surface1,
                 alignItems: "center",
                 justifyContent: "center",
                 flexShrink: 0,
@@ -1026,20 +1258,6 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
           ) : null}
         </View>
       </Pressable>
-      {!collapsed ? (
-        <Pressable
-          testID="host-resource-details"
-          accessibilityRole="button"
-          accessibilityLabel="查看主机资源用量"
-          onPress={openDrawer}
-          style={{ paddingHorizontal: 16, paddingTop: 2, paddingBottom: 10 }}
-        >
-          <View style={{ height: 1, backgroundColor: colors.border, marginBottom: 6 }} />
-          {samples.map((sample) => (
-            <ExpandedHostRow key={sample.serverId} sample={sample} colors={colors} />
-          ))}
-        </Pressable>
-      ) : null}
       {drawerOpen ? (
         <ResourceDetailDrawer
           samples={samples}

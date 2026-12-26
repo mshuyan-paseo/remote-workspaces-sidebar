@@ -183,7 +183,7 @@ async function mount(page, resources, prefs = defaultPrefs()) {
   }, { data: content, values: prefs, specs: resources });
   await page.locator('[data-testid="sidebar-view-frame"]').waitFor({ state: 'visible' });
   await page.locator('[data-testid="host-resource-bar"]').waitFor({ state: 'visible' });
-  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-summary"]')?.innerText.includes('38/59'));
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-value-cpu-h1"]')?.textContent.includes('38'));
 }
 async function mountFull(page, prefs = defaultPrefs()) {
   const content = sampleContent();
@@ -220,7 +220,7 @@ async function mountFull(page, prefs = defaultPrefs()) {
   });
   await page.locator('[data-testid="sidebar-view-frame"]').waitFor({ state: 'visible' });
   await page.locator('[data-testid="host-resource-bar"]').waitFor({ state: 'visible' });
-  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-summary"]')?.innerText.includes('38/59'));
+  await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-value-cpu-h1"]')?.textContent.includes('38'));
 }
 const shot = (page, name) => page.screenshot({ path: join(evidenceDir, name) });
 
@@ -241,30 +241,49 @@ async function inspectCollapsed(page) {
       const text = node.querySelector('span');
       return { label, rect: rect(node), height: cs.height, paddingLeft: cs.paddingLeft, paddingRight: cs.paddingRight, borderRadius: cs.borderTopLeftRadius, borderWidth: cs.borderTopWidth, fontSize: text ? getComputedStyle(text).fontSize : null, fontWeight: text ? getComputedStyle(text).fontWeight : null, backgroundColor: cs.backgroundColor, hitSlop: node.getAttribute('data-hitslop') };
     });
-    const chipsReport = {};
+    const resources = {};
     for (const sid of ['h1', 'h2', 'h3', 'h4']) {
-      const chip = q(`host-resource-chip-${sid}`);
+      const item = q(`host-resource-chip-${sid}`);
       const name = q(`host-resource-chip-name-${sid}`);
-      const value = q(`host-resource-chip-value-${sid}`);
-      const slash = q(`host-resource-chip-slash-${sid}`);
-      const ns = getComputedStyle(name); const vs = getComputedStyle(value); const ss = getComputedStyle(slash);
-      chipsReport[sid] = {
-        text: chip?.innerText ?? null, rect: chip ? rect(chip) : null,
-        name: { text: name.textContent, color: ns.color, fontSize: ns.fontSize, fontWeight: ns.fontWeight },
-        value: { text: value.textContent, color: vs.color, fontSize: vs.fontSize, fontWeight: vs.fontWeight, fontVariantNumeric: vs.fontVariantNumeric },
-        slash: { color: ss.color, fontWeight: ss.fontWeight, fontSize: ss.fontSize },
+      const cpu = q(`host-resource-value-cpu-${sid}`);
+      const mem = q(`host-resource-value-mem-${sid}`);
+      const ns = getComputedStyle(name); const cs = getComputedStyle(cpu); const ms = getComputedStyle(mem);
+      const readMeter = (kind) => {
+        const track = q(`host-resource-meter-${kind}-track-${sid}`);
+        const fill = q(`host-resource-meter-${kind}-fill-${sid}`);
+        const ts = getComputedStyle(track);
+        const fs = fill ? getComputedStyle(fill) : null;
+        return {
+          track: { rect: rect(track), bg: ts.backgroundColor, radius: ts.borderTopLeftRadius },
+          fill: fill ? { rect: rect(fill), bg: fs.backgroundColor, radius: fs.borderTopLeftRadius } : null,
+        };
+      };
+      resources[sid] = {
+        rect: rect(item), flexGrow: getComputedStyle(item).flexGrow, flexShrink: getComputedStyle(item).flexShrink, flexBasis: getComputedStyle(item).flexBasis,
+        text: item.innerText,
+        name: { text: name.textContent, color: ns.color, fontSize: ns.fontSize, fontWeight: ns.fontWeight, rect: rect(name) },
+        cpu: { text: cpu.textContent, color: cs.color, fontSize: cs.fontSize, fontWeight: cs.fontWeight, lineHeight: cs.lineHeight, fontVariantNumeric: cs.fontVariantNumeric, rect: rect(cpu) },
+        mem: { text: mem.textContent, color: ms.color, fontSize: ms.fontSize, fontWeight: ms.fontWeight, lineHeight: ms.lineHeight, fontVariantNumeric: ms.fontVariantNumeric, rect: rect(mem) },
+        bars: q(`host-resource-bars-${sid}`) ? rect(q(`host-resource-bars-${sid}`)) : null,
+        cpuMeter: readMeter('cpu'),
+        memMeter: readMeter('mem'),
       };
     }
     const bs = getComputedStyle(bar);
+    const rs = getComputedStyle(row);
     return {
       frame: rect(frame), bar: rect(bar), summary: rect(summary), row: rect(row),
       barStyle: { backgroundColor: bs.backgroundColor, borderTopWidth: bs.borderTopWidth, borderLeftWidth: bs.borderLeftWidth, borderRightWidth: bs.borderRightWidth, borderBottomWidth: bs.borderBottomWidth, borderBottomColor: bs.borderBottomColor, borderRadius: bs.borderTopLeftRadius, boxShadow: bs.boxShadow },
       summaryStyle: { minHeight: getComputedStyle(summary).minHeight, paddingLeft: getComputedStyle(summary).paddingLeft, paddingRight: getComputedStyle(summary).paddingRight, cursor: getComputedStyle(summary).cursor },
       summaryExpanded: summary.getAttribute('aria-expanded'),
       summaryAccessibilityState: summary.getAttribute('data-accessibility-state'),
+      summaryLabel: summary.getAttribute('aria-label'),
       summaryText: summary.innerText, barText: bar.innerText,
-      rowGap: getComputedStyle(row).gap,
-      chipsReport,
+      rowGap: rs.gap, rowGapColumn: rs.columnGap, rowAlign: rs.alignItems, rowDirection: rs.flexDirection,
+      resources,
+      detailsCount: document.querySelectorAll('[data-testid="host-resource-details"]').length,
+      oldRowCount: document.querySelectorAll('[data-testid^="host-resource-row-"]').length,
+      ringCount: document.querySelectorAll('[data-testid^="host-resource-ring-"]').length,
       searchCount: document.querySelectorAll('input[aria-label="搜索主机与工作区"]').length,
       toolbar: rect(toolbar), collapse: { rect: rect(collapse), hitSlop: collapse.getAttribute('data-hitslop'), label: collapse.getAttribute('aria-label'), borderRadius: getComputedStyle(collapse).borderTopLeftRadius },
       chips,
@@ -275,40 +294,6 @@ async function inspectCollapsed(page) {
     };
   });
 }
-
-async function inspectExpanded(page) {
-  return page.evaluate(() => {
-    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
-    const rect = (node) => { const r = node.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
-    const bar = q('host-resource-bar'); const details = q('host-resource-details'); const frame = q('sidebar-view-frame');
-    const rows = ['h1', 'h2', 'h3', 'h4'].map((sid) => {
-      const row = q(`host-resource-row-${sid}`);
-      const name = q(`host-resource-name-${sid}`);
-      const metrics = q(`host-resource-metrics-${sid}`);
-      const cpu = q(`host-resource-expanded-cpu-${sid}`);
-      const mem = q(`host-resource-expanded-mem-${sid}`);
-      const ns = getComputedStyle(name);
-      return {
-        id: sid, rect: rect(row), text: row.innerText, scrollWidth: row.scrollWidth, clientWidth: row.clientWidth,
-        name: { text: name.textContent, rect: rect(name), scrollWidth: name.scrollWidth, clientWidth: name.clientWidth, fontSize: ns.fontSize, fontWeight: ns.fontWeight, color: ns.color, overflow: ns.overflow, textOverflow: ns.textOverflow, flexGrow: ns.flexGrow, flexShrink: ns.flexShrink, minWidth: ns.minWidth },
-        metrics: { rect: rect(metrics), flexShrink: getComputedStyle(metrics).flexShrink },
-        cpu: { text: cpu.textContent, color: getComputedStyle(cpu).color },
-        mem: { text: mem.textContent, color: getComputedStyle(mem).color },
-      };
-    });
-    const ds = getComputedStyle(details);
-    return {
-      bar: rect(bar), details: rect(details), frame: rect(frame), rows,
-      barBg: getComputedStyle(bar).backgroundColor,
-      detailsPaddingLeft: ds.paddingLeft, detailsPaddingRight: ds.paddingRight, detailsRole: details.getAttribute('role'), detailsAria: details.getAttribute('aria-label'),
-      expandedText: details.innerText,
-      progressBarCount: document.querySelectorAll('[data-testid^="host-resource-cpu-bar-"],[data-testid^="host-resource-mem-bar-"]').length,
-      docScrollWidth: document.documentElement.scrollWidth, bodyScrollWidth: document.body.scrollWidth,
-      frameScrollWidth: frame.scrollWidth, frameClientWidth: frame.clientWidth, barScrollWidth: bar.scrollWidth, barClientWidth: bar.clientWidth,
-    };
-  });
-}
-
 async function inspectDrawer(page) {
   return page.evaluate(() => {
     const q = (id) => document.querySelector(`[data-testid="${id}"]`);
@@ -393,11 +378,11 @@ async function inspectDrawer(page) {
 }
 
 for (const themeName of ['light', 'dark']) {
-  test(`R153/R160 Edge ${themeName} 390×844 — fused surface2 36px/14px summary (no dots), compact 26px toolbar, hidden search + settings toggle, 28px expanded rows, full R151 scheduler drawer pause/cancel, old-CHO degraded drawer; screenshots saved`, { timeout: 180000 }, async () => {
+  test(`R153/R160/R160-r2 Edge ${themeName} 390×844 — surface2 36px graphical bars (four equal columns, no dots), compact 26px toolbar, hidden search + settings toggle, direct-open drawer with full R151 scheduler pause/cancel, old-CHO degraded drawer; screenshots saved`, { timeout: 180000 }, async () => {
     const dark = themeName === 'dark';
     const T = dark ? DARK : LIGHT;
 
-    // ---------------- Full state page: collapsed -> expanded -> drawer -> controls ----------------
+    // ---------------- Full state page: default graphical bars -> direct drawer -> controls ----------------
     const { page, errors } = await openPage({ dark });
     await mountFull(page);
     const collapsed = await inspectCollapsed(page);
@@ -413,35 +398,78 @@ for (const themeName of ['light', 'dark']) {
     assert.equal(collapsed.barStyle.borderRadius, '0px');
     assert.equal(collapsed.barStyle.boxShadow, 'none');
     assert.ok(Math.abs(collapsed.bar.top - collapsed.frame.top) <= 0.5, 'bar sits at the very top of the sidebar, directly under the official quota row region');
-    assert.equal(collapsed.summaryExpanded, 'false');
-    assert.equal(JSON.parse(collapsed.summaryAccessibilityState).expanded, false);
+    assert.equal(collapsed.summaryExpanded, null, 'R160 r2 removed aria-expanded intermediate state');
+    assert.equal(collapsed.summaryAccessibilityState, null, 'R160 r2 removed accessibilityState.expanded');
+    assert.equal(collapsed.summaryLabel, '主机资源用量，点击查看详情');
     assert.equal(collapsed.summaryStyle.minHeight, '36px', 'R160 compact official-quota-like summary height ~36px');
     assert.equal(collapsed.summaryStyle.paddingLeft, '16px');
     assert.equal(collapsed.summaryStyle.paddingRight, '16px');
     assert.ok(collapsed.summary.height >= 35 && collapsed.summary.height <= 37.5, `R160 summary visual height compact (~36px): ${collapsed.summary.height}`);
     assert.equal(collapsed.summaryStyle.cursor, 'pointer');
-    assert.equal(collapsed.rowGap, '12px');
-    const cText = norm(collapsed.summaryText);
-    for (const expected of ['公 38/59', '家 34/76', '本 31/49', '笼 9/51']) assert.ok(cText.includes(expected), `summary shows ${expected}: ${cText}`);
+    assert.equal(collapsed.rowGap, '6px', 'R160 r2 four equal host columns use one consistent 6px gap');
+    assert.equal(collapsed.rowDirection, 'row');
+    assert.equal(collapsed.rowAlign, 'center');
     assert.equal(collapsed.barText.includes('●'), false, 'no glaring status dot anywhere in the bar');
     assert.ok(collapsed.bar.height >= 36 && collapsed.bar.height <= 39, `R160 collapsed bar stays ~36px plus hairline, not bulky: ${collapsed.bar.height}`);
+    assert.equal(collapsed.detailsCount, 0, 'R160 r2 never renders an intermediate expanded list');
+    assert.equal(collapsed.oldRowCount, 0, 'no legacy host-resource-row-* nodes');
+    assert.equal(collapsed.ringCount, 0, 'default bars style renders no ring nodes');
+    const expectedMeters = {
+      h1: { name: '公', cpu: '38', mem: '59', aliasColor: rgb(T.foregroundMuted), cpuColor: rgb(T.foreground), memColor: rgb(T.foregroundMuted) },
+      h2: { name: '家', cpu: '34', mem: '76', aliasColor: rgb(T.statusWarning), cpuColor: rgb(T.foreground), memColor: rgb(T.statusWarning) },
+      h3: { name: '本', cpu: '31', mem: '49', aliasColor: rgb(T.foregroundMuted), cpuColor: rgb(T.foreground), memColor: rgb(T.foregroundMuted) },
+      h4: { name: '笼', cpu: '9', mem: '51', aliasColor: rgb(T.foregroundMuted), cpuColor: rgb(T.foreground), memColor: rgb(T.foregroundMuted) },
+    };
     for (const sid of ['h1', 'h2', 'h3', 'h4']) {
-      const chip = collapsed.chipsReport[sid];
-      assert.ok(chip.rect, `${sid} chip painted`);
-      assert.ok(chip.rect.left >= collapsed.summary.left && chip.rect.right <= collapsed.summary.right + 0.5, `${sid} chip inside summary`);
-      assert.ok(chip.rect.top >= collapsed.summary.top && chip.rect.bottom <= collapsed.summary.bottom + 0.5, `${sid} chip on the single summary line`);
-      assert.equal(chip.name.color, rgb(T.foregroundMuted), `${sid} short alias muted`);
-      assert.equal(chip.name.fontSize, '14px', 'R160 alias matches the native quota row at 14px');
-      assert.equal(chip.name.fontWeight, '400');
-      const expectedValueColor = sid === 'h2' ? rgb(T.statusWarning) : rgb(T.foreground);
-      assert.equal(chip.value.color, expectedValueColor, `${sid} numerals use restrained foreground, amber only for the ≥65% host`);
-      assert.equal(chip.value.fontSize, '14px', 'R160 numerals match the native quota row at 14px');
-      assert.equal(chip.value.fontWeight, '500');
-      assert.ok(chip.value.fontVariantNumeric.includes('tabular-nums'), `${sid} tabular numerals`);
-      assert.equal(chip.slash.color, rgb(T.foregroundMuted), `${sid} slash muted`);
-      assert.equal(chip.slash.fontWeight, '400');
+      const meter = collapsed.resources[sid];
+      const want = expectedMeters[sid];
+      assert.ok(meter.rect, `${sid} graphical host item painted`);
+      assert.ok(meter.rect.left >= collapsed.summary.left && meter.rect.right <= collapsed.summary.right + 0.5, `${sid} item inside summary`);
+      assert.ok(meter.rect.top >= collapsed.summary.top && meter.rect.bottom <= collapsed.summary.bottom + 0.5, `${sid} item on the single summary line`);
+      assert.equal(meter.flexGrow, '1', `${sid} flex:1 equal host column`);
+      assert.equal(meter.text.includes('●'), false);
+      assert.equal(meter.name.text, want.name, `${sid} short alias`);
+      assert.equal(meter.name.color, want.aliasColor, `${sid} alias follows high-load peak: warning only when CPU/memory ≥65`);
+      assert.equal(meter.name.fontSize, '14px');
+      assert.equal(meter.name.fontWeight, '400');
+      assert.equal(meter.cpu.text, want.cpu, `${sid} CPU top stacked value`);
+      assert.equal(meter.mem.text, want.mem, `${sid} memory bottom stacked value`);
+      for (const value of [meter.cpu, meter.mem]) {
+        assert.equal(value.fontSize, '11px', 'R160 r2 right stacked tabular values 11px');
+        assert.equal(value.fontWeight, '500');
+        assert.ok(value.fontVariantNumeric.includes('tabular-nums'));
+        assert.ok(Math.abs(value.rect.left - meter.cpu.rect.left) <= 0.5 && Math.abs(value.rect.width - meter.cpu.rect.width) <= 0.5, `${sid} CPU/MEM share one left-aligned value column`);
+      }
+      assert.equal(meter.cpu.color, want.cpuColor, `${sid} CPU value color`);
+      assert.equal(meter.mem.color, want.memColor, `${sid} memory value color uses muted normal or threshold warning`);
+      assert.ok(meter.cpu.rect.top < meter.mem.rect.top && meter.cpu.rect.bottom <= meter.mem.rect.top + 0.5, `${sid} CPU numeric row above memory numeric row`);
+      assert.ok(meter.bars, `${sid} dual equalizer bars drawn`);
+      assert.ok(meter.name.rect.right <= meter.cpuMeter.track.rect.left + 0.5, `${sid} alias left of tracks`);
+      assert.ok(meter.cpuMeter.track.rect.right <= meter.memMeter.track.rect.left + 0.5, `${sid} CPU column left of memory column`);
+      assert.ok(meter.memMeter.track.rect.right <= meter.cpu.rect.left + 0.5, `${sid} values right of tracks`);
+      for (const [kind, expectedColor, pct] of [['cpuMeter', want.cpuColor, Number(want.cpu)], ['memMeter', want.memColor, Number(want.mem)]]) {
+        const part = meter[kind];
+        const track = part.track; const fill = part.fill;
+        assert.ok(Math.abs(track.rect.width - 5) <= 0.6 && Math.abs(track.rect.height - 18) <= 0.6, `${sid} ${kind} track ~5×18px: ${track.rect.width}×${track.rect.height}`);
+        assert.ok(Math.abs(parseFloat(track.radius) - 2.5) <= 0.1, `${sid} ${kind} track radius 2.5px`);
+        if (!dark) assert.equal(track.bg, rgb('#dedee3'), `${sid} ${kind} approved light track #dedee3`);
+        else assert.match(track.bg, /^rgba\(/, `${sid} ${kind} dark track adapts to semi-transparent border token: ${track.bg}`);
+        if (dark) assert.notEqual(track.bg, rgb('#dedee3'), 'light track is not reused in dark theme');
+        assert.ok(fill, `${sid} ${kind} fill exists for a ready percentage`);
+        const expectedFillHeight = track.rect.height * pct / 100;
+        assert.ok(Math.abs(fill.rect.height - expectedFillHeight) <= 0.75, `${sid} ${kind} fill height = true ${pct}% of track (${fill.rect.height} vs ${expectedFillHeight})`);
+        assert.ok(Math.abs(fill.rect.width - track.rect.width) <= 0.6, `${sid} ${kind} fill spans the column`);
+        assert.ok(Math.abs(fill.rect.bottom - track.rect.bottom) <= 0.6, `${sid} ${kind} fill grows upward from the bottom`);
+        assert.ok(Math.abs(parseFloat(fill.radius) - 2.5) <= 0.1, `${sid} ${kind} fill keeps rounded 2.5px corners`);
+        const expectedFillBg = kind === 'cpuMeter' ? rgb(T.foreground) : want.memColor;
+        assert.equal(fill.bg, expectedFillBg, `${sid} ${kind} bar fill uses restrained metric color`);
+      }
     }
-    assert.equal(new Set(['h1', 'h2', 'h3', 'h4'].map((sid) => Math.round(collapsed.chipsReport[sid].rect.top))).size, 1, 'all four typographic chips share one baseline line');
+    const equalWidths = ['h1', 'h2', 'h3', 'h4'].map((sid) => collapsed.resources[sid].rect.width);
+    assert.ok(Math.max(...equalWidths) - Math.min(...equalWidths) <= 0.75, `four hosts share equal flex:1 widths (${JSON.stringify(equalWidths)})`);
+    const hostGaps = [1, 2, 3].map((index) => collapsed.resources[`h${index + 1}`].rect.left - collapsed.resources[`h${index}`].rect.right);
+    assert.ok(hostGaps.every((gap) => gap > 0 && gap <= 6.75) && Math.max(...hostGaps) - Math.min(...hostGaps) <= 0.75, `four equal columns separated by identical 6px gaps (${JSON.stringify(hostGaps)})`);
+    assert.ok(Math.abs(collapsed.resources.h1.rect.left - (collapsed.summary.left + 16)) <= 0.75 && Math.abs(collapsed.summary.right - 16 - collapsed.resources.h4.rect.right) <= 0.75, 'four host columns fill the whole 16px-inset row');
     assert.equal(collapsed.searchCount, 0, 'search input is completely absent by default');
     // Toolbar: compact 26px chips + collapse-all on one line, no visual 44px stretching.
     assert.equal(collapsed.toolbar.height, 26, `toolbar is exactly one compact 26px row: ${collapsed.toolbar.height}`);
@@ -467,55 +495,19 @@ for (const themeName of ['light', 'dark']) {
     assert.equal(await page.evaluate(() => window.fixture.toasts.length), 0);
     await shot(page, `r153-390-${themeName}-collapsed.png`);
 
-    // Real click expands the same gray block into four compact single-line rows.
+    // R160 r2: one real press anywhere on the top summary opens the detail drawer directly. No intermediate list exists.
     await page.locator('[data-testid="host-resource-summary"]').click();
-    await page.locator('[data-testid="host-resource-details"]').waitFor({ state: 'visible' });
-    assert.equal(await page.locator('[data-testid="host-resource-summary"]').getAttribute('aria-expanded'), 'true');
-    const expanded = await inspectExpanded(page);
-    assert.equal(expanded.barBg, rgb(T.surface2), 'R160 expanded list remains inside the same surface2 gray block');
-    assert.equal(expanded.detailsRole, 'button');
-    assert.equal(expanded.detailsPaddingLeft, '16px');
-    assert.equal(expanded.detailsPaddingRight, '16px');
-    assert.equal(expanded.rows.length, 4);
-    assert.equal(expanded.progressBarCount, 0, 'no bulky progress bars in the expanded list');
-    assert.equal(expanded.expandedText.includes('●'), false, 'no green dots in expanded list');
-    const expectedRows = {
-      h1: { name: '公司-pc', cpu: '38%', mem: '59%', cpuColor: rgb(T.foreground), memColor: rgb(T.foreground) },
-      h2: { name: '家-PC', cpu: '34%', mem: '76%', cpuColor: rgb(T.foreground), memColor: rgb(T.statusWarning) },
-      h3: { name: '公司-笔记本', cpu: '31%', mem: '49%', cpuColor: rgb(T.foreground), memColor: rgb(T.foreground) },
-      h4: { name: '公司-pc-cage', cpu: '9%', mem: '51%', cpuColor: rgb(T.foreground), memColor: rgb(T.foreground) },
-    };
-    for (const row of expanded.rows) {
-      const want = expectedRows[row.id];
-      assert.ok(Math.abs(row.rect.height - 28) <= 0.6, `${row.id} compact single-line row ~28px: ${row.rect.height}`);
-      assert.ok(row.rect.left >= expanded.bar.left && row.rect.right <= expanded.bar.right + 0.5, `${row.id} inside full-width gray block`);
-      assert.ok(row.scrollWidth <= row.clientWidth + 1, `${row.id} no horizontal clipping`);
-      assert.equal(row.name.text, want.name);
-      assert.equal(row.name.fontSize, '13px');
-      assert.equal(row.name.fontWeight, '500');
-      assert.equal(row.name.color, rgb(T.foreground));
-      assert.equal(row.name.overflow, 'hidden');
-      assert.equal(row.name.textOverflow, 'ellipsis');
-      assert.equal(row.name.flexShrink, '1');
-      assert.equal(row.name.minWidth, '0px');
-      assert.equal(row.metrics.flexShrink, '0', `${row.id} right metrics never shrink`);
-      assert.equal(row.cpu.text, want.cpu);
-      assert.equal(row.mem.text, want.mem);
-      assert.equal(row.cpu.color, want.cpuColor, `${row.id} CPU value color`);
-      assert.equal(row.mem.color, want.memColor, `${row.id} memory value color`);
-      const rt = norm(row.text);
-      assert.ok(rt.includes('CPU') && rt.includes(want.cpu) && rt.includes('内存') && rt.includes(want.mem) && rt.includes('›'), `${row.id} row copy: ${rt}`);
-      assert.ok(row.metrics.rect.right <= row.rect.right + 0.5 && row.metrics.rect.left >= row.name.rect.right - 0.5, `${row.id} name and metrics do not overlap`);
-    }
-    assert.ok(expanded.docScrollWidth <= 390 && expanded.bodyScrollWidth <= 390 && expanded.frameScrollWidth <= expanded.frameClientWidth + 1 && expanded.barScrollWidth <= expanded.barClientWidth + 1, 'zero horizontal overflow expanded');
-    await shot(page, `r153-390-${themeName}-expanded.png`);
-
-    // Tap anywhere in a row -> redesigned full drawer.
-    await page.locator('[data-testid="host-resource-row-h2"]').click();
     const drawerLoc = page.locator('[data-testid="host-resource-drawer"]');
     await drawerLoc.waitFor({ state: 'visible' });
     await page.waitForFunction(() => document.querySelector('[data-testid="host-resource-scheduler-summary"]')?.innerText.includes('1 项任务'));
-    const d = await inspectDrawer(page);
+    const afterDirectPress = await page.evaluate(() => ({
+      details: document.querySelectorAll('[data-testid="host-resource-details"]').length,
+      oldRows: document.querySelectorAll('[data-testid^="host-resource-row-"]').length,
+      ariaExpanded: document.querySelector('[data-testid="host-resource-summary"]').getAttribute('aria-expanded'),
+      state: document.querySelector('[data-testid="host-resource-summary"]').getAttribute('data-accessibility-state'),
+      barBg: getComputedStyle(document.querySelector('[data-testid="host-resource-bar"]')).backgroundColor,
+    }));
+    assert.deepEqual(afterDirectPress, { details: 0, oldRows: 0, ariaExpanded: null, state: null, barBg: rgb(T.surface2) }, 'direct drawer open keeps the same surface2 bar and never mounts intermediate rows');    const d = await inspectDrawer(page);
     assert.ok(Math.abs(d.rect.width - 390) <= 1, `drawer spans full phone width: ${d.rect.width}`);
     assert.ok(Math.abs(d.rect.bottom - 844) <= 0.5, `drawer anchored to bottom: ${d.rect.bottom}`);
     assert.ok(d.rect.top >= 120 && d.rect.top < 360, `drawer content fits comfortably without pushing offscreen: top=${d.rect.top}`);
@@ -700,8 +692,7 @@ for (const themeName of ['light', 'dark']) {
     const degraded = await openPage({ dark });
     await mount(degraded.page, degradedResources);
     await degraded.page.locator('[data-testid="host-resource-summary"]').click();
-    await degraded.page.locator('[data-testid="host-resource-details"]').waitFor({ state: 'visible' });
-    await degraded.page.locator('[data-testid="host-resource-details"]').click();
+    assert.equal(await degraded.page.locator('[data-testid="host-resource-details"]').count(), 0, 'R160 r2: degraded old-CHO summary also opens the drawer directly without intermediate rows');
     await degraded.page.locator('[data-testid="host-resource-drawer"]').waitFor({ state: 'visible' });
     const gd = await inspectDrawer(degraded.page);
     assert.equal(gd.title.text, '主机资源详情', 'degraded title differs from full scheduler title');

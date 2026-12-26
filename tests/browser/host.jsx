@@ -842,6 +842,9 @@ export function useToast() {
 }
 export function Loading() { return <span data-loading="true" role="progressbar" />; }
 export function SettingsSection({ title, children }) { return <div data-settings-section={title}>{children}</div>; }
+export function SettingsRow({ label, hint, children, disabled, testID }) {
+  return <div data-testid={testID ?? "settings-row"} role="group" aria-label={label} aria-disabled={disabled || undefined}><span>{label}</span>{hint ? <span>{hint}</span> : null}{children}</div>;
+}
 export function SettingsSwitch({ label, value, onValueChange, disabled }) {
   return <div role="switch" aria-label={label} aria-checked={Boolean(value)} aria-disabled={disabled || undefined} onClick={disabled ? undefined : () => onValueChange?.(!value)}>{label}</div>;
 }
