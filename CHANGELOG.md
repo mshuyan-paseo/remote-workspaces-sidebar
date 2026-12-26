@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.13.2（2026-12-26）
 
 ### R160 r3 跨机终审修复：Y1 测试夹具彻底移除未声明 `react-native-web` 改仓库自包含 React DOM 轻垫片 + Z1 右列三位数固定最小宽 22px（2026-12-26，基于 r2 `58679aae95cc75beec6c12917bc41a5ba72f4f16` 同分支追加，版本仍 `0.13.1`，不发版/不更新插件/不重启 Paseo，仅推功能分支）
 
