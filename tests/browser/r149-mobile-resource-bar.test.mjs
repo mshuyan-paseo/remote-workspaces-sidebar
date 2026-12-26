@@ -212,6 +212,7 @@ test('R149 Edge: 390px mobile light Style A collapsed — same surface, frameles
   assert.equal(r.summaryExpanded, 'false');
   const summary = norm(r.summaryText);
   for (const expected of ['●公 44/68', '●家 18/51', '●本 72/88', '●笼 --/51']) assert.ok(summary.includes(expected), `summary shows ${expected}: ${summary}`);
+  assert.equal(await page.locator('[data-testid="host-resource-overflow-badge"]').count(), 0, '4 regular hosts all render with no +K overflow badge');
   assert.ok(!summary.includes('0/51'), 'cpuReady:false never fabricates 0%');
   // One visual line and all 4 segments inside the bar.
   assert.equal(r.dots.length, 4, 'four colored status dots');
@@ -512,4 +513,208 @@ test('R149 Edge: CHO missing hides silently with zero errors/toasts; rejected+in
   assert.deepEqual(partial.errors, [], 'per-host failures caught: zero console/page errors');
   await shot(partial.page, 'r149-390-partial-degrade.png');
   await partial.page.close();
+});
+
+test('R149 Edge R148-1: 390px 5+ hosts incl CJK two-char aliases 零三/零四 fold the summary tail into a compact +K badge by measured widths with zero horizontal overflow', { timeout: 120000 }, async () => {
+  const { page, errors } = await openPage({ width: 390, height: 844 }, { dark: false, touch: true });
+  await setFrameWidth(page, 390);
+  const manyHosts = ['零一', '零二', '零三', '零四', '零五'].map((label, index) => ({ serverId: `z${index + 1}`, label, status: 'online' }));
+  const manyResources = Object.fromEntries(manyHosts.map((host, index) => [host.serverId, {
+    snapshot: snapshot(host.serverId, {
+      cpuCores: 8, cpuUsedCores: 2 + index * 0.5, cpuPercent: 41 + index, cpuReady: true,
+      totalMemMB: 32 * GB, usedMemMB: (10 + index) * GB, availMemMB: (22 - index) * GB, memPercent: 61 + index,
+    }),
+  }]));
+  await seedAndMount(page, { hosts: manyHosts, resources: manyResources });
+  await waitBar(page);
+  const folded = await page.evaluate(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const rect = (node) => { const r = node.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
+    const summary = q('host-resource-summary');
+    const badge = q('host-resource-overflow-badge');
+    const bar = q('host-resource-bar');
+    const frame = q('sidebar-view-frame');
+    const dotSpans = [...summary.querySelectorAll('span')].filter((s) => s.children.length === 0 && s.textContent === '●');
+    const chips = dotSpans.map((dot) => {
+      const outer = dot.parentElement;
+      return { text: outer.textContent, rect: rect(outer), dotColor: getComputedStyle(dot).color };
+    });
+    return {
+      frame: rect(frame), bar: rect(bar), summary: rect(summary),
+      summaryText: summary.innerText, chips,
+      badge: badge ? { text: badge.innerText.trim(), rect: rect(badge), backgroundColor: getComputedStyle(badge).backgroundColor } : null,
+      expanded: summary.getAttribute('aria-expanded'),
+      docScrollWidth: document.documentElement.scrollWidth, bodyScrollWidth: document.body.scrollWidth,
+      frameScrollWidth: frame.scrollWidth, frameClientWidth: frame.clientWidth,
+      barScrollWidth: bar.scrollWidth, barClientWidth: bar.clientWidth,
+      summaryScrollWidth: summary.scrollWidth, summaryClientWidth: summary.clientWidth,
+    };
+  });
+  const foldedText = norm(folded.summaryText);
+  assert.equal(folded.chips.length, 4, 'exactly four chips stay in the single-line summary for 5 hosts');
+  assert.deepEqual(folded.chips.map((chip) => norm(chip.text)), ['●零 41/61', '●零二 42/62', '●零三 43/63', '●零四 44/64'], 'CJK two-char collision aliases 零三/零四 are rendered with their genuinely wider measured widths');
+  assert.equal(foldedText.includes('零五'), false, 'hidden fifth host is folded out of the summary line');
+  assert.ok(folded.badge, 'compact +K overflow badge is rendered at the tail');
+  assert.equal(folded.badge.text, '+1');
+  assert.ok(folded.badge.rect.width > 0 && folded.badge.rect.width <= 36, `overflow badge is compact: ${folded.badge.rect.width}px`);
+  assert.ok(folded.badge.rect.height > 0 && folded.badge.rect.height <= 20, `overflow badge stays on the summary line: ${folded.badge.rect.height}px`);
+  assert.equal(folded.badge.backgroundColor, rgb(LIGHT.surface2));
+  assert.ok(folded.badge.rect.right <= folded.summary.right + 0.5 && folded.badge.rect.left >= folded.summary.left - 0.5, 'badge inside summary bounds');
+  assert.ok(folded.badge.rect.top >= folded.summary.top - 0.5 && folded.badge.rect.bottom <= folded.summary.bottom + 0.5, 'badge on the same line');
+  for (const chip of folded.chips) {
+    assert.ok(chip.rect.left >= folded.summary.left - 0.5 && chip.rect.right <= folded.summary.right + 0.5, `chip ${chip.text} inside summary bounds: ${JSON.stringify(chip.rect)}`);
+    assert.ok(chip.rect.right <= folded.badge.rect.left, `chip ${chip.text} stays left of the +K badge`);
+  }
+  assert.equal(folded.expanded, 'false');
+  assert.ok(folded.docScrollWidth <= 390 && folded.bodyScrollWidth <= 390, `no document overflow 5+ hosts: ${folded.docScrollWidth}/${folded.bodyScrollWidth}`);
+  assert.ok(folded.frameScrollWidth <= folded.frameClientWidth + 1, `frame no overflow: ${folded.frameScrollWidth}/${folded.frameClientWidth}`);
+  assert.ok(folded.barScrollWidth <= folded.barClientWidth + 1, `bar no overflow: ${folded.barScrollWidth}/${folded.barClientWidth}`);
+  assert.ok(folded.summaryScrollWidth <= folded.summaryClientWidth + 1, `summary no overflow/clipping: ${folded.summaryScrollWidth}/${folded.summaryClientWidth}`);
+  await shot(page, 'r149-390-5hosts-folded.png');
+
+  // Expanding still lists every host, including the folded tail.
+  await page.locator('[data-testid="host-resource-summary"]').click();
+  const details = page.locator('[data-testid="host-resource-details"]');
+  await details.waitFor({ state: 'visible' });
+  assert.equal(await page.getByTestId('host-resource-summary').getAttribute('aria-expanded'), 'true');
+  assert.equal(await page.locator('[data-testid^="host-resource-row-"]').count(), 5, 'expanded list keeps all five hosts');
+  const expandedNames = await page.locator('[data-testid^="host-resource-name-"]').allInnerTexts();
+  assert.deepEqual(expandedNames, ['零一', '零二', '零三', '零四', '零五']);
+  const expandedOverflow = await page.evaluate(() => {
+    const details = document.querySelector('[data-testid="host-resource-details"]');
+    const frame = document.querySelector('[data-testid="sidebar-view-frame"]');
+    return { details: details.scrollWidth <= details.clientWidth + 1, frame: frame.scrollWidth <= frame.clientWidth + 1, doc: document.documentElement.scrollWidth <= 390 };
+  });
+  assert.deepEqual(expandedOverflow, { details: true, frame: true, doc: true });
+  await shot(page, 'r149-390-5hosts-expanded.png');
+  assert.deepEqual(errors, [], 'zero console/page errors for 5+ host folding');
+  assert.equal(await page.evaluate(() => window.fixture.toasts.length), 0);
+  await page.close();
+});
+
+test('R149 Edge R148-2/3/4: 390px expanded unknown long CJK/English host names truncate with ellipsis shrink and never overflow; cpuReady:true with cpuUsedCores:null shows 采样中…/percent never 0.0; aria expanded/selected intact', { timeout: 150000 }, async () => {
+  const { page, errors } = await openPage({ width: 390, height: 844 }, { dark: false, touch: true });
+  await setFrameWidth(page, 390);
+  const longZh = '超长中文主机名称用于验证截断收缩边界零一二三四五六七八九十甲乙丙丁戊己庚辛壬癸';
+  const longEn = 'EXTREMELY-LONG-UNKNOWN-ENGLISH-HOSTNAME-FOR-MOBILE-OVERFLOW-BOUNDARY-abcdefghijklmnopqrstuvwxyz-0123456789';
+  const boundaryHosts = [
+    { serverId: 'lz', label: longZh, status: 'online' },
+    { serverId: 'le', label: longEn, status: 'online' },
+    { serverId: 'ln', label: '采样中主机', status: 'online' },
+    { serverId: 'lh', label: '普通主机', status: 'online' },
+  ];
+  const boundaryResources = {
+    lz: { snapshot: snapshot('lz', { cpuCores: 16, cpuUsedCores: 7, cpuPercent: 44, totalMemMB: 32 * GB, usedMemMB: 17.5 * GB, memPercent: 68, containerCapped: true }) },
+    le: { snapshot: snapshot('le', { cpuCores: 12, cpuUsedCores: 3, cpuPercent: 25, totalMemMB: 16 * GB, usedMemMB: 8 * GB, memPercent: 50 }) },
+    ln: { snapshot: snapshot('ln', { cpuCores: 16, cpuUsedCores: null, cpuPercent: 37, cpuReady: true, cpuUsageRatio: 0.37, totalMemMB: 32 * GB, usedMemMB: 17.5 * GB, memPercent: 55 }) },
+    lh: { snapshot: snapshot('lh', { cpuCores: 8, cpuUsedCores: 4, cpuPercent: 50, totalMemMB: 16 * GB, usedMemMB: 10 * GB, memPercent: 62 }) },
+  };
+  await seedAndMount(page, { hosts: boundaryHosts, resources: boundaryResources });
+  await waitBar(page);
+  const summary = page.locator('[data-testid="host-resource-summary"]');
+  const summaryText = norm(await summary.innerText());
+  for (const expected of ['●超 44/68', '●E 25/50', '●采 37/55', '●普 50/62']) assert.ok(summaryText.includes(expected), `summary keeps short aliases and honest CPU/percent for boundary hosts: ${summaryText}`);
+  assert.ok(!/0\.0\/\d+核/.test(summaryText));
+  assert.equal(await summary.getAttribute('aria-expanded'), 'false', 'summary accessibilityState.expanded=false initially');
+  await shot(page, 'r149-390-boundary-collapsed.png');
+  await summary.click();
+  const details = page.locator('[data-testid="host-resource-details"]');
+  await details.waitFor({ state: 'visible' });
+  assert.equal(await summary.getAttribute('aria-expanded'), 'true', 'summary accessibilityState.expanded=true after expanding');
+
+  const layout = await page.evaluate(() => {
+    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+    const rect = (node) => { const r = node.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
+    const frame = q('sidebar-view-frame');
+    const details = q('host-resource-details');
+    const rows = ['lz', 'le', 'ln', 'lh'].map((id) => {
+      const row = q(`host-resource-row-${id}`);
+      const name = q(`host-resource-name-${id}`);
+      const used = q(`host-resource-used-${id}`);
+      const ns = getComputedStyle(name);
+      const us = getComputedStyle(used);
+      const ps = getComputedStyle(name.parentElement);
+      return {
+        id, rowRect: rect(row), rowText: row.innerText, rowScrollWidth: row.scrollWidth, rowClientWidth: row.clientWidth,
+        name: {
+          text: name.textContent, rect: rect(name), scrollWidth: name.scrollWidth, clientWidth: name.clientWidth,
+          scrollHeight: name.scrollHeight, clientHeight: name.clientHeight,
+          flexShrink: ns.flexShrink, flexGrow: ns.flexGrow, minWidth: ns.minWidth, overflow: ns.overflow, textOverflow: ns.textOverflow,
+          webkitLineClamp: ns.getPropertyValue('-webkit-line-clamp'), display: ns.display,
+        },
+        parent: { flexDirection: ps.flexDirection, minWidth: ps.minWidth },
+        used: { text: used.textContent, rect: rect(used), scrollWidth: used.scrollWidth, clientWidth: used.clientWidth, flexShrink: us.flexShrink },
+      };
+    });
+    return {
+      frame: rect(frame), details: rect(details), rows,
+      detailsScrollWidth: details.scrollWidth, detailsClientWidth: details.clientWidth, detailsText: details.innerText,
+      docScrollWidth: document.documentElement.scrollWidth, bodyScrollWidth: document.body.scrollWidth,
+      frameScrollWidth: frame.scrollWidth, frameClientWidth: frame.clientWidth,
+    };
+  });
+  const expectedFullNames = { lz: longZh, le: longEn, ln: '采样中主机', lh: '普通主机' };
+  for (const row of layout.rows) {
+    assert.equal(row.name.text, expectedFullNames[row.id], `${row.id}: full host name text is preserved (not sliced in data)`);
+    assert.equal(row.name.flexShrink, '1', `${row.id}: name flexShrink 1`);
+    assert.equal(row.name.minWidth, '0px', `${row.id}: name minWidth 0`);
+    assert.equal(row.name.overflow, 'hidden', `${row.id}: name overflow hidden`);
+    assert.equal(row.name.textOverflow, 'ellipsis', `${row.id}: name tail ellipsis`);
+    assert.equal(row.name.webkitLineClamp, '1', `${row.id}: name clamps to exactly one line`);
+    assert.equal(row.parent.flexDirection, 'row');
+    assert.equal(row.parent.minWidth, '0px', `${row.id}: parent row minWidth 0`);
+    assert.equal(row.used.flexShrink, '0', `${row.id}: right-side used/total metric flexShrink 0`);
+    assert.ok(row.used.scrollWidth <= row.used.clientWidth + 1, `${row.id}: right metric never truncated (${row.used.scrollWidth}/${row.used.clientWidth})`);
+    assert.ok(row.used.rect.right <= layout.frame.right + 0.5 && row.used.rect.left >= layout.frame.left - 0.5, `${row.id}: right metric inside frame`);
+    assert.ok(row.name.rect.left >= row.rowRect.left - 0.5 && row.name.rect.right <= layout.frame.right + 0.5, `${row.id}: name box inside frame`);
+    assert.ok(row.name.rect.right <= row.used.rect.left + 0.5, `${row.id}: name box ends before right metric (${row.name.rect.right} <= ${row.used.rect.left})`);
+    assert.ok(row.rowRect.right <= layout.frame.right + 0.5, `${row.id}: row inside 390 frame`);
+    assert.ok(row.rowScrollWidth <= row.rowClientWidth + 1, `${row.id}: row has zero horizontal overflow (${row.rowScrollWidth}/${row.rowClientWidth})`);
+  }
+  const [zhRow, enRow, nullRow, normalRow] = ['lz', 'le', 'ln', 'lh'].map((id) => layout.rows.find((row) => row.id === id));
+  assert.ok(zhRow.name.scrollWidth > zhRow.name.clientWidth + 20 || zhRow.name.scrollHeight > zhRow.name.clientHeight + 5, `long CJK unknown name is actively truncated (w ${zhRow.name.scrollWidth}/${zhRow.name.clientWidth}, h ${zhRow.name.scrollHeight}/${zhRow.name.clientHeight}, box ${JSON.stringify(zhRow.name.rect)})`);
+  assert.ok(enRow.name.scrollWidth > enRow.name.clientWidth + 20 || enRow.name.scrollHeight > enRow.name.clientHeight + 5, `long English unknown name is actively truncated (w ${enRow.name.scrollWidth}/${enRow.name.clientWidth}, h ${enRow.name.scrollHeight}/${enRow.name.clientHeight}, box ${JSON.stringify(enRow.name.rect)})`);
+  assert.ok(normalRow.name.scrollWidth <= normalRow.name.clientWidth + 1, 'short normal name fits without clipping');
+  // R148 reminder 3: ready CPU but null used cores → sampling fallback/percent, never a fabricated 0.0/16核.
+  assert.equal(nullRow.name.text, '采样中主机');
+  assert.ok(nullRow.rowText.includes('采样中…'), `null cpuUsedCores row falls back to 采样中…: ${nullRow.rowText}`);
+  assert.ok(nullRow.rowText.includes('37%'), `ready CPU percent remains visible: ${nullRow.rowText}`);
+  assert.equal(/0\.0\/\d+核/.test(nullRow.rowText), false, 'never fabricates 0.0/16核 when cpuUsedCores is null even if cpuReady true');
+  assert.equal(nullRow.rowText.includes('0.0/16核'), false);
+  assert.ok(normalRow.used.text.includes('4.0/8核'), 'genuine numeric used cores still display');
+  assert.ok(zhRow.used.text.includes('7.0/16核 · 17.5/32G'));
+  assert.ok(layout.docScrollWidth <= 390 && layout.bodyScrollWidth <= 390, `no document overflow long names: ${layout.docScrollWidth}/${layout.bodyScrollWidth}`);
+  assert.ok(layout.frameScrollWidth <= layout.frameClientWidth + 1 && layout.detailsScrollWidth <= layout.detailsClientWidth + 1, 'no frame/details horizontal overflow long names');
+  await shot(page, 'r149-390-boundary-expanded.png');
+
+  // Real click on the clipped long-name cell still bubbles to the anywhere-in-expanded-area target.
+  await page.locator('[data-testid="host-resource-name-lz"]').click();
+  const drawer = page.locator('[data-testid="host-resource-drawer"]');
+  await drawer.waitFor({ state: 'visible' });
+  const drawerInfo = await page.evaluate(() => {
+    const d = document.querySelector('[data-testid="host-resource-drawer"]');
+    return { text: d.innerText, scrollWidth: d.scrollWidth, clientWidth: d.clientWidth, doc: document.documentElement.scrollWidth };
+  });
+  const drawerText = norm(drawerInfo.text);
+  assert.ok(drawerText.includes(longZh), 'drawer still shows the full long CJK host name');
+  assert.ok(drawerText.includes(longEn), 'drawer still shows the full long English host name');
+  assert.ok(drawerText.includes('CPU：采样中… · 37%'), 'drawer shows sampling fallback + real percent for ready CPU with null used cores');
+  assert.equal(/0\.0\/\d+核/.test(drawerText), false, 'drawer never fabricates 0.0 cores from cpuUsedCores:null');
+  assert.ok(drawerInfo.scrollWidth <= drawerInfo.clientWidth + 1 && drawerInfo.doc <= 390, 'drawer has zero horizontal overflow with long names');
+  // R148 reminder 4 / accessibilityState.selected on interval controls (real clicks).
+  assert.equal(await page.locator('[data-testid="host-resource-interval-10"]').getAttribute('aria-selected'), 'true');
+  for (const sec of [5, 15, 30]) assert.equal(await page.locator(`[data-testid="host-resource-interval-${sec}"]`).getAttribute('aria-selected'), 'false');
+  await page.locator('[data-testid="host-resource-interval-15"]').click();
+  assert.equal(await page.locator('[data-testid="host-resource-interval-15"]').getAttribute('aria-selected'), 'true');
+  assert.equal(await page.locator('[data-testid="host-resource-interval-10"]').getAttribute('aria-selected'), 'false');
+  await page.locator('[data-testid="host-resource-interval-10"]').click();
+  assert.equal(await page.locator('[data-testid="host-resource-interval-10"]').getAttribute('aria-selected'), 'true');
+  await shot(page, 'r149-390-boundary-drawer.png');
+  await page.locator('[data-testid="host-resource-close"]').click();
+  await drawer.waitFor({ state: 'detached' });
+  await summary.click();
+  assert.equal(await summary.getAttribute('aria-expanded'), 'false', 'summary expanded state returns to false after collapse');
+  assert.deepEqual(errors, [], 'zero console/page errors for boundary names/cpu null');
+  assert.equal(await page.evaluate(() => window.fixture.toasts.length), 0);
+  await page.close();
 });

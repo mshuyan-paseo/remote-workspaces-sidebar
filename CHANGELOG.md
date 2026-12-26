@@ -21,10 +21,11 @@
 - **默认收起单行摘要**：`●公 44/68 ●家 18/51 ●本 72/88 ●笼 --/51` 四机单行；`公司-pc→公`、`家-pc→家`、`公司-笔记本→本`、`cage/公司-pc-cage→笼`，未知主机取前 1-2 字且冲突升级保持唯一；彩色状态圆点按当前 CPU/内存峰值着色（绿/橙/红取宿主 `statusSuccess/statusWarning/statusError`，Paseo 主题无 `statusError` 时取 `statusDanger`）；`cpuReady===false` 显示 `--/内存%` 绝不伪造 `0%`。
 - **零误触交互**：点击顶部摘要行展开/收起实时明细（内存态记忆偏好）；展开区无单独「详情」按钮行，整块为同一可按区域，点击任意位置弹出底部详情抽屉/弹层（显示各机完整核数/内存已用与总量 `7.0/16核 · 17.5/32G`、`容器限额：是/否`、5s/10s/15s/30s 刷新周期切换、手动刷新与关闭）；移动端所有触控目标 ≥44px，390px 下零横向溢出零裁切。
 - **轮询生命周期**：默认前台 10s，可切换 5s/10s/15s/30s 并记忆；仅组件挂载、移动端生效且页面可见时轮询，组件卸载/页面隐藏立即清定时器并取消代际，迟到响应/超时后迟到结果永不发布；偏好严格内存态，零磁盘/日志写入。
+- **R148 审查 4 条 UI 防坑并入（2026-12-26）**：① 顶部单行摘要按容器实测宽度（内层行 `onLayout`）与每个芯片真实视觉宽度（浏览器 Canvas 2D `measureText` 继承宿主字体 + 原生确定性逐码点估算，含 CJK 两字冲突短名 `零三/零四`）做容量预算，最多 4 枚，4 台常规全展示，5+ 台或超宽短名尾部折叠为紧凑 `+K` 徽标（不在摘要渲染被折叠主机），390px 零横向溢出；冲突短名优先 CJK 两字 token，避免落入 `p/pc` 等泛化 ASCII 尾段。② 展开行主机名 `<Text>` 强制 `flexShrink:1,minWidth:0,numberOfLines:1,ellipsizeMode:"tail"`，父行 `minWidth:0`，右侧已用/总量指标 `flexShrink:0`，未知超长中英文名尾部省略零溢出。③ `formatCpuUsedTotal` 对 `cpuUsedCores===null`（即使 `cpuReady===true`）绝不拼出 `0.0/16核`：就绪时回退「采样中…」并保留真实 CPU 百分比（抽屉 `CPU：采样中… · 37%`），未就绪保持 `--/N核`；真实 `0` 仍显示 `0.0/N核`。④ 摘要切换行 `accessibilityState={{expanded}}`、周期按钮 `accessibilityState={{selected}}` 继续由真实 Edge `aria-expanded`/`aria-selected` 断言覆盖。
 
 ### 验证（2026-12-26）
 
-- 先红后绿：新增 `tests/r147-workbench-qa.test.mjs`（13 条）、`tests/r149-host-resources.test.mjs`（9 条）、`tests/ui-structure/r149-mobile-resource-bar.test.ts`（5 条）、`tests/browser/r149-mobile-resource-bar.test.mjs`（真实 Edge 5 条），在未改生产代码的 `e53a6093` 上先跑红基线（仓外 `artifacts/work-242-rws-r147-r149/logs/red-baseline.log`），实现后全绿；证据日志与真实 Edge 390px 截图均在仓外同目录（不入 Git）。
+- 先红后绿：首轮新增 `tests/r147-workbench-qa.test.mjs`（13 条）、`tests/r149-host-resources.test.mjs`（9 条）、`tests/ui-structure/r149-mobile-resource-bar.test.ts`（5 条）、`tests/browser/r149-mobile-resource-bar.test.mjs`（真实 Edge 5 条），在未改生产代码的 `e53a6093` 上先跑红基线（仓外 `artifacts/work-242-rws-r147-r149/logs/red-baseline.log`）。R148 4 条 UI 防坑并入时先追加边界用例：`tests/r149-host-resources.test.mjs` 增至 10 条（短名 CJK 冲突、实测宽预算 4/5+/超宽 `+K`、null used cores 采样中回退）、UI 结构增至 6 条（5 机折叠 + 展开截断属性）、真实 Edge 增至 7 条（390px 5 机折叠含 `零三/零四`、超长中英文名尾部省略 + `cpuReady:true && cpuUsedCores:null` + `aria-expanded/aria-selected`），在实现前落盘红基线 `logs/red-baseline-r148-reminders.log`（单元 7/10、UI 结构 4/6、Edge 0/2），实现后全部转绿；证据日志与真实 Edge 390px 截图（含 `r149-390-5hosts-folded.png`、`r149-390-boundary-expanded.png`、`r149-390-boundary-drawer.png` 等）均在仓外同目录（不入 Git）。
 
 ## v0.12.10（2026-12-26）
 

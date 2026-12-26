@@ -161,7 +161,40 @@ test("R149 short names: 公/家/本/笼 fleet aliases incl cage, unknown first 1
   const duplicates = res.shortHostNames(["alpha", "alpha"]);
   assert.equal(new Set(duplicates).size, 2);
   for (const short of duplicates) assert.ok([...short].length <= 2, `duplicate alias stays within 1-2 chars: ${short}`);
+  // R148 reminder 1: colliding CJK prefixes escalate to two-character CJK short names (零三/零四) before generic ASCII tails.
+  assert.deepEqual(
+    res.shortHostNames(["零一-pc", "零二-pc", "零三-pc", "零四-pc", "零五-pc"]),
+    ["零", "零二", "零三", "零四", "零五"],
+  );
+  assert.deepEqual(res.shortHostNames(["零一主机", "零二主机", "零三主机", "零四主机"]), ["零", "零二", "零三", "零四"]);
   assert.deepEqual(res.shortHostNames([]), []);
+});
+
+test("R149 summary budget: 4 regular chips fit; 5+ hosts or overwide CJK two-char chips fold the tail into a compact +K badge from measured widths without overflow", () => {
+  assert.equal(res.HOST_RESOURCE_SUMMARY_MAX_CHIPS, 4);
+  assert.equal(res.HOST_RESOURCE_SUMMARY_CHIP_GAP, 8);
+  const badgeWidth = (hidden) => 24 + (String(hidden).length > 1 ? 5 : 0);
+  const plan = (availableWidth, chipWidths) => ({ ...res.planHostResourceSummaryChips({ availableWidth, chipWidths, badgeWidth }) });
+
+  // 4 regular fleet chips all visible, no badge.
+  assert.deepEqual(plan(369, [61, 72, 72, 72]), { visibleCount: 4, hiddenCount: 0, showBadge: false });
+  // 5 hosts → first 4 + compact +1 even when everything would mathematically fit wider.
+  assert.deepEqual(plan(369, [61, 72, 72, 72, 72]), { visibleCount: 4, hiddenCount: 1, showBadge: true });
+  assert.deepEqual(plan(1000, [61, 72, 72, 72, 72]), { visibleCount: 4, hiddenCount: 1, showBadge: true });
+  // Same 5 chips at a tighter measured width collapse further: 3 chips + +2.
+  assert.deepEqual(plan(300, [61, 72, 72, 72, 72]), { visibleCount: 3, hiddenCount: 2, showBadge: true });
+  // 4 overwide two-char CJK chips budget by real widths: only 2 fit before the +2 badge.
+  assert.deepEqual(plan(369, [110, 110, 110, 110]), { visibleCount: 2, hiddenCount: 2, showBadge: true });
+  // Even the first chip too wide never overflows: only the compact badge remains.
+  assert.deepEqual(plan(100, [400]), { visibleCount: 0, hiddenCount: 1, showBadge: true });
+  assert.deepEqual(plan(369, []), { visibleCount: 0, hiddenCount: 0, showBadge: false });
+
+  // Measured/estimated text widths account for real CJK two-character short names (wider than single-char aliases).
+  const single = res.measureHostResourceSummaryTextWidth("●零 44/68", 11, 500);
+  const cjkTwo = res.measureHostResourceSummaryTextWidth("●零三 44/68", 11, 500);
+  assert.ok(single > 0 && cjkTwo > single + 5, `CJK two-char chip is genuinely wider (${single} vs ${cjkTwo})`);
+  const measured = ["●零 41/61", "●零二 42/62", "●零三 43/63", "●零四 44/64", "●零五 45/65"].map((text) => res.measureHostResourceSummaryTextWidth(text, 11, 500) + 0.8);
+  assert.deepEqual(plan(369, measured), { visibleCount: 4, hiddenCount: 1, showBadge: true });
 });
 
 test("R149 formatting: honest -- for unready CPU, genuine 0% kept, three-tier severity by peak, exact used/total values, host semantic colors", () => {
@@ -202,9 +235,15 @@ test("R149 formatting: honest -- for unready CPU, genuine 0% kept, three-tier se
   assert.equal(res.formatMemoryTotalG(51 * 1024), "51G");
   assert.equal(res.formatMemoryTotalG(16384), "16G");
   assert.equal(res.formatCpuUsedTotal(snapshot("h1", { cpuCores: 16, cpuUsedCores: 7 })), "7.0/16核");
-  assert.equal(res.formatCpuUsedTotal(snapshot("h1", { cpuCores: 16, cpuUsedCores: null })), "--/16核");
+  assert.equal(res.formatCpuUsedTotal(snapshot("h1", { cpuCores: 16, cpuUsedCores: null, cpuReady: false })), "--/16核");
   assert.equal(res.formatMemUsedTotal(snapshot("h1", { totalMemMB: 32 * 1024, usedMemMB: 17.5 * 1024 })), "17.5/32G");
   assert.equal(res.formatMemUsedTotal(snapshot("h1", { totalMemMB: 51 * 1024, usedMemMB: 18 * 1024 })), "18.0/51G");
+  // R148 reminder 3: a ready CPU sample with null used-cores never fabricates 0.0/16核; it falls back to sampling/percent.
+  const nullUsedReady = snapshot("h1", { cpuReady: true, cpuUsedCores: null, cpuPercent: 37 });
+  assert.equal(res.formatCpuUsedTotal(nullUsedReady), "采样中…");
+  assert.ok(!res.formatCpuUsedTotal(nullUsedReady).includes("0.0/16核"));
+  assert.equal(res.formatCpuUsedTotal({ ...nullUsedReady, cpuReady: false, cpuPercent: null }), "--/16核", "unready CPU keeps the explicit unknown placeholder");
+  assert.equal(res.formatCpuUsedTotal(snapshot("h1", { cpuReady: true, cpuUsedCores: 0 })), "0.0/16核", "a genuine zero used-cores sample stays 0.0");
 });
 
 test("R149 display boundary: only native mobile / compact / narrow viewport renders in RWS; PC wide desktop never renders", () => {

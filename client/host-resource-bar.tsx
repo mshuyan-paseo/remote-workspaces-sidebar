@@ -26,6 +26,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_HOST_RESOURCE_REFRESH_SEC,
   HOST_RESOURCE_REFRESH_OPTIONS_SEC,
+  HOST_RESOURCE_SUMMARY_BADGE_PADDING,
+  HOST_RESOURCE_SUMMARY_CHIP_GAP,
   HostResourceMonitor,
   type HostMetricSeverity,
   type HostResourceMonitorState,
@@ -38,7 +40,9 @@ import {
   formatMemUsedTotal,
   hostResourceColor,
   hostResourceSeverity,
+  measureHostResourceSummaryTextWidth,
   metricSeverity,
+  planHostResourceSummaryChips,
   readHostResourcePreferences,
   readyCpuPercent,
   readyMemPercent,
@@ -170,7 +174,10 @@ function ResourceDrawerHost({ sample, theme }: { sample: HostResourceSample; the
     <View testID={`host-resource-detail-${sample.serverId}`} style={{ gap: 2, paddingVertical: 4 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Text style={{ fontSize: 11, lineHeight: 16, color: dotColor }}>●</Text>
-        <Text style={{ flexShrink: 1, fontSize: 13, lineHeight: 18, fontWeight: "600", color: colors.foreground }}>
+        <Text
+          testID={`host-resource-detail-name-${sample.serverId}`}
+          style={{ flexShrink: 1, minWidth: 0, fontSize: 13, lineHeight: 18, fontWeight: "600", color: colors.foreground }}
+        >
           {sample.label}
         </Text>
       </View>
@@ -317,7 +324,7 @@ function ResourceDetailDrawer({
               }}
             >
               <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>
-                {loading ? "手动刷新" : "手动刷新"}
+                {loading ? "刷新中…" : "手动刷新"}
               </Text>
             </Pressable>
           </View>
@@ -343,7 +350,14 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
   const [appVisible, setAppVisible] = useState<boolean>(() => appStateVisible(currentAppState()));
   const [docVisible, setDocVisible] = useState<boolean>(() => documentVisible());
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [measuredSummaryWidth, setMeasuredSummaryWidth] = useState<number | null>(null);
   const monitorRef = useRef<HostResourceMonitor | null>(null);
+  const handleSummaryLayout = useCallback((event: { nativeEvent?: { layout?: { width?: number } } }) => {
+    const width = event?.nativeEvent?.layout?.width;
+    if (typeof width !== "number" || !Number.isFinite(width) || width <= 0) return;
+    const rounded = Math.round(width * 10) / 10;
+    setMeasuredSummaryWidth((previous) => (previous !== null && Math.abs(previous - rounded) < 0.5 ? previous : rounded));
+  }, []);
 
   useEffect(() => {
     const monitor = new HostResourceMonitor({ onChange: (state) => setMonitorState(state) });
@@ -401,6 +415,23 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
   }, [mobile, samples.length]);
 
   const shortNames = useMemo(() => shortHostNames(samples.map((sample) => sample.label)), [samples]);
+  // R148 reminder 1: budget the one-line summary against the measured row width and each
+  // chip's real visual width (canvas measureText in browsers; deterministic estimate native).
+  const summaryChipTexts = useMemo(() => samples.map((sample, index) => {
+    const cpuPercent = readyCpuPercent(sample.snapshot);
+    const memPercent = readyMemPercent(sample.snapshot);
+    return `●${shortNames[index] ?? "?"} ${formatCpuMemPair(cpuPercent, memPercent)}`;
+  }), [samples, shortNames]);
+  const summaryPlan = useMemo(() => {
+    const chipWidths = summaryChipTexts.map((text) => measureHostResourceSummaryTextWidth(text, 11, 500) + 0.8);
+    const fallbackWidth = viewportWidth !== null && Number.isFinite(viewportWidth) && viewportWidth > 0 ? Math.max(0, viewportWidth - 20) : 0;
+    const availableWidth = measuredSummaryWidth ?? fallbackWidth;
+    return planHostResourceSummaryChips({
+      availableWidth,
+      chipWidths,
+      badgeWidth: (hiddenCount) => measureHostResourceSummaryTextWidth(`+${hiddenCount}`, 10, 600) + HOST_RESOURCE_SUMMARY_BADGE_PADDING + 0.8,
+    });
+  }, [summaryChipTexts, measuredSummaryWidth, viewportWidth]);
 
   const toggleCollapsed = useCallback(() => {
     setPrefs((previous) => writeHostResourcePreferences({ collapsed: !previous.collapsed }));
@@ -437,22 +468,46 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
           gap: 8,
         }}
       >
-        {samples.map((sample, index) => {
-          const cpuPercent = readyCpuPercent(sample.snapshot);
-          const memPercent = readyMemPercent(sample.snapshot);
-          const severity = hostResourceSeverity(sample.snapshot);
-          const dotColor = hostResourceColor(colors, severity);
-          const shortName = shortNames[index] ?? "?";
-          return (
-            <Text
-              key={sample.serverId}
-              style={{ fontSize: 11, lineHeight: 16, fontWeight: "500", color: colors.foreground }}
+        <View
+          testID="host-resource-summary-row"
+          onLayout={handleSummaryLayout}
+          style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "center", gap: HOST_RESOURCE_SUMMARY_CHIP_GAP }}
+        >
+          {samples.slice(0, summaryPlan.visibleCount).map((sample, index) => {
+            const cpuPercent = readyCpuPercent(sample.snapshot);
+            const memPercent = readyMemPercent(sample.snapshot);
+            const severity = hostResourceSeverity(sample.snapshot);
+            const dotColor = hostResourceColor(colors, severity);
+            const shortName = shortNames[index] ?? "?";
+            return (
+              <Text
+                key={sample.serverId}
+                style={{ fontSize: 11, lineHeight: 16, fontWeight: "500", color: colors.foreground }}
+              >
+                <Text style={{ color: dotColor }}>●</Text>
+                {`${shortName} ${formatCpuMemPair(cpuPercent, memPercent)}`}
+              </Text>
+            );
+          })}
+          {summaryPlan.showBadge ? (
+            <View
+              testID="host-resource-overflow-badge"
+              style={{
+                height: 16,
+                paddingHorizontal: HOST_RESOURCE_SUMMARY_BADGE_PADDING / 2,
+                borderRadius: 999,
+                backgroundColor: colors.surface2,
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
             >
-              <Text style={{ color: dotColor }}>●</Text>
-              {`${shortName} ${formatCpuMemPair(cpuPercent, memPercent)}`}
-            </Text>
-          );
-        })}
+              <Text style={{ fontSize: 10, lineHeight: 14, fontWeight: "600", color: colors.foregroundMuted }}>
+                {`+${summaryPlan.hiddenCount}`}
+              </Text>
+            </View>
+          ) : null}
+        </View>
       </Pressable>
       {!collapsed ? (
         <Pressable
@@ -470,17 +525,31 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
               <View
                 key={sample.serverId}
                 testID={`host-resource-row-${sample.serverId}`}
-                style={{ minHeight: TOUCH_TARGET_SIZE, paddingVertical: 6, gap: 3, justifyContent: "center" }}
+                style={{ minHeight: TOUCH_TARGET_SIZE, minWidth: 0, paddingVertical: 6, gap: 3, justifyContent: "center" }}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Text style={{ fontSize: 11, lineHeight: 16, color: dotColor }}>●</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <Text style={{ flexShrink: 0, fontSize: 11, lineHeight: 16, color: dotColor }}>●</Text>
                   <Text
                     testID={`host-resource-name-${sample.serverId}`}
-                    style={{ flex: 1, minWidth: 0, fontSize: 12, lineHeight: 16, fontWeight: "600", color: colors.foreground }}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={{
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexBasis: 0,
+                      minWidth: 0,
+                      fontSize: 12,
+                      lineHeight: 16,
+                      fontWeight: "600",
+                      color: colors.foreground,
+                    }}
                   >
                     {sample.label}
                   </Text>
-                  <Text style={{ flexShrink: 0, fontSize: 10, lineHeight: 14, color: colors.foregroundMuted }}>
+                  <Text
+                    testID={`host-resource-used-${sample.serverId}`}
+                    style={{ flexShrink: 0, fontSize: 10, lineHeight: 14, color: colors.foregroundMuted }}
+                  >
                     {`${formatCpuUsedTotal(snapshot)} · ${formatMemUsedTotal(snapshot)}`}
                   </Text>
                 </View>

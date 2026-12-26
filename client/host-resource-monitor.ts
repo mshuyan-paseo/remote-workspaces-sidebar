@@ -349,10 +349,15 @@ export function formatMemoryTotalG(totalMemMB: number): string {
 export function formatCpuUsedTotal(
   snapshot: Pick<HostResourceSnapshot, "cpuCores" | "cpuUsedCores" | "cpuReady">,
 ): string {
-  const used = typeof snapshot.cpuUsedCores === "number" && Number.isFinite(snapshot.cpuUsedCores)
-    ? Math.max(0, snapshot.cpuUsedCores).toFixed(1)
-    : "--";
-  return `${used}/${formatCoresTotal(snapshot.cpuCores)}核`;
+  // R148 reminder 3: even when cpuReady===true, null cpuUsedCores must never
+  // be coerced into `0.0/16核`. Fall back to an explicit sampling label (the
+  // CPU percent row still shows the real ready percentage when available).
+  if (typeof snapshot.cpuUsedCores === "number" && Number.isFinite(snapshot.cpuUsedCores)) {
+    const used = Math.max(0, snapshot.cpuUsedCores).toFixed(1);
+    return `${used}/${formatCoresTotal(snapshot.cpuCores)}核`;
+  }
+  if (snapshot.cpuReady === true) return "采样中…";
+  return `--/${formatCoresTotal(snapshot.cpuCores)}核`;
 }
 
 export function formatMemUsedTotal(snapshot: Pick<HostResourceSnapshot, "usedMemMB" | "totalMemMB">): string {
@@ -386,14 +391,33 @@ function shortNameCandidates(label: string): string[] {
     if (trimmedValue.length > 0 && !candidates.includes(trimmedValue)) candidates.push(trimmedValue);
   };
   const segments = trimmed.split(/[\s\-_./·|:：()（）\[\]{}]+/u).filter((segment) => segment.length > 0);
-  for (const segment of [...segments].reverse()) {
+  const reversed = [...segments].reverse();
+  const hasNonAscii = (segment: string) => /[^\x00-\x7F]/.test(segment);
+  // R148 reminder 1: when the shared preferred prefix collides (e.g. 零一-pc/零二-pc/零三-pc),
+  // prefer distinctive two-character CJK tokens (零三/零四) before generic ASCII tail tokens like "p"/"pc".
+  for (const segment of reversed) {
+    if (!hasNonAscii(segment)) continue;
     const chars = [...segment];
     push(chars[0] ?? "");
     if (chars.length > 1) push(chars.slice(0, 2).join(""));
   }
   for (const segment of segments) {
+    if (!hasNonAscii(segment)) continue;
     const chars = [...segment];
     if (chars.length > 1) push(chars.slice(0, 2).join(""));
+    push(chars[0] ?? "");
+  }
+  for (const segment of reversed) {
+    if (hasNonAscii(segment)) continue;
+    const chars = [...segment];
+    push(chars[0] ?? "");
+    if (chars.length > 1) push(chars.slice(0, 2).join(""));
+  }
+  for (const segment of segments) {
+    if (hasNonAscii(segment)) continue;
+    const chars = [...segment];
+    if (chars.length > 1) push(chars.slice(0, 2).join(""));
+    push(chars[0] ?? "");
   }
   const compact = segments.join("");
   for (let length = 2; length <= Math.min(4, compact.length); length += 1) push([...compact].slice(0, length).join(""));
@@ -441,6 +465,142 @@ export function shortHostNames(labels: readonly string[]): string[] {
     used.add(chosen);
   }
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Summary-line width budget (R148 reminder 1)
+// ---------------------------------------------------------------------------
+export const HOST_RESOURCE_SUMMARY_MAX_CHIPS = 4;
+export const HOST_RESOURCE_SUMMARY_CHIP_GAP = 8;
+export const HOST_RESOURCE_SUMMARY_BADGE_PADDING = 10;
+
+/**
+ * Deterministic per-code-point width estimate used when no canvas is available
+ * (React Native native runtime / plain Node). Real browsers use canvas
+ * `measureText` below with the rendered font family/weight/size.
+ */
+export function estimateHostResourceSummaryTextWidth(text: string, fontSize = 11): number {
+  let width = 0;
+  for (const ch of Array.from(String(text ?? ""))) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (ch === "●") width += fontSize * 0.82;
+    else if (/\s/.test(ch)) width += fontSize * 0.32;
+    else if (code >= 0x2e80) width += fontSize;
+    else if (/[0-9]/.test(ch)) width += fontSize * 0.58;
+    else if (/[A-Z]/.test(ch)) width += fontSize * 0.68;
+    else if (/[a-z]/.test(ch)) width += fontSize * 0.55;
+    else if (/[\/.,:+\-]/.test(ch)) width += fontSize * 0.42;
+    else width += fontSize * 0.6;
+  }
+  return width;
+}
+
+/**
+ * Measure the real visual width of a rendered summary text run. Browser:
+ * canvas 2D `measureText` with the inherited host font family and the exact
+ * weight/size used by the summary row. Native/Node: deterministic estimate.
+ */
+export function measureHostResourceSummaryTextWidth(text: string, fontSize = 11, fontWeight = 500): number {
+  const value = String(text ?? "");
+  try {
+    const runtime = globalThis as unknown as {
+      document?: {
+        body?: unknown;
+        documentElement?: unknown;
+        createElement?: (tagName: string) => unknown;
+      };
+      getComputedStyle?: (element: unknown) => { fontFamily?: string };
+    };
+    const doc = runtime.document;
+    if (doc && typeof doc.createElement === "function") {
+      const canvas = doc.createElement("canvas") as {
+        getContext?: (kind: string) => { font?: string; measureText?: (value: string) => { width?: number } } | null;
+      };
+      const context = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+      if (context && typeof context.measureText === "function") {
+        let family = "system-ui, sans-serif";
+        try {
+          const view = runtime.getComputedStyle;
+          if (typeof view === "function") {
+            const candidate = (doc.body ? view(doc.body).fontFamily : "") || (doc.documentElement ? view(doc.documentElement).fontFamily : "");
+            if (typeof candidate === "string" && candidate.length > 0) family = candidate;
+          }
+        } catch {
+          // Fall back to the generic font stack; canvas still measures far better than estimates.
+        }
+        context.font = `${fontWeight} ${fontSize}px ${family}`;
+        const metrics = context.measureText(value);
+        if (metrics && typeof metrics.width === "number" && Number.isFinite(metrics.width) && metrics.width > 0) {
+          return Math.ceil(metrics.width * 10) / 10;
+        }
+      }
+    }
+  } catch {
+    // Any DOM/canvas restriction degrades to the deterministic estimate.
+  }
+  return estimateHostResourceSummaryTextWidth(value, fontSize) * (fontWeight >= 600 ? 1.04 : 1);
+}
+
+export interface HostResourceSummaryChipPlan {
+  readonly visibleCount: number;
+  readonly hiddenCount: number;
+  readonly showBadge: boolean;
+}
+
+export interface HostResourceSummaryChipBudgetInput {
+  readonly availableWidth: number;
+  readonly chipWidths: readonly number[];
+  readonly badgeWidth: (hiddenCount: number) => number;
+  readonly maxChips?: number;
+  readonly gap?: number;
+}
+
+/**
+ * Greedy measured-width capacity budget for the one-line summary.
+ *  - at most `maxChips` (default 4) real chips are shown; 5+ hosts therefore
+ *    always fold the tail into one compact `+K` badge;
+ *  - 4 regular chips all show when their measured total fits;
+ *  - overwide CJK two-character chips or narrower containers reduce the shown
+ *    prefix until prefix widths + gaps + `+K` badge fit the measured width;
+ *  - never returns a plan whose rendered items exceed availableWidth.
+ */
+export function planHostResourceSummaryChips(input: HostResourceSummaryChipBudgetInput): HostResourceSummaryChipPlan {
+  const widths = Array.isArray(input?.chipWidths)
+    ? input.chipWidths.map((width) => (typeof width === "number" && Number.isFinite(width) && width > 0 ? width : 0))
+    : [];
+  const total = widths.length;
+  if (total === 0) return Object.freeze({ visibleCount: 0, hiddenCount: 0, showBadge: false });
+  const available = typeof input.availableWidth === "number" && Number.isFinite(input.availableWidth) && input.availableWidth > 0
+    ? input.availableWidth
+    : 0;
+  const requestedMax = typeof input.maxChips === "number" && Number.isFinite(input.maxChips) ? Math.floor(input.maxChips) : HOST_RESOURCE_SUMMARY_MAX_CHIPS;
+  const maxChips = Math.max(1, Math.min(total, requestedMax > 0 ? requestedMax : HOST_RESOURCE_SUMMARY_MAX_CHIPS));
+  const gap = typeof input.gap === "number" && Number.isFinite(input.gap) && input.gap >= 0 ? input.gap : HOST_RESOURCE_SUMMARY_CHIP_GAP;
+  const badgeWidth = (hidden: number): number => {
+    if (typeof input.badgeWidth !== "function") return 0;
+    const measured = input.badgeWidth(hidden);
+    return typeof measured === "number" && Number.isFinite(measured) && measured > 0 ? measured : 0;
+  };
+  const widthFor = (visible: number): number => {
+    const hidden = total - visible;
+    const showBadge = hidden > 0;
+    let sum = 0;
+    for (let index = 0; index < visible; index += 1) sum += widths[index]!;
+    const items = visible + (showBadge ? 1 : 0);
+    const gaps = Math.max(0, items - 1) * gap;
+    return sum + gaps + (showBadge ? badgeWidth(hidden) : 0);
+  };
+  if (total <= maxChips && widthFor(total) <= available) {
+    return Object.freeze({ visibleCount: total, hiddenCount: 0, showBadge: false });
+  }
+  for (let visible = maxChips; visible >= 0; visible -= 1) {
+    if (visible === total) continue;
+    const hidden = total - visible;
+    if (hidden <= 0) continue;
+    if (widthFor(visible) <= available) return Object.freeze({ visibleCount: visible, hiddenCount: hidden, showBadge: true });
+  }
+  // Extreme narrow/zero measured width: only the compact +N badge remains (still one small item).
+  return Object.freeze({ visibleCount: 0, hiddenCount: total, showBadge: true });
 }
 
 // ---------------------------------------------------------------------------

@@ -155,6 +155,7 @@ test("R149 ui-structure: compact/mobile bar is same-surface frameless Style A �
   }
   assert.ok(!summaryText.includes("0/51"), "unready CPU never fabricates 0%");
   assert.ok(summaryText.includes("●笼 --/51"), "cpuReady:false shows --/memory%");
+  assert.equal(byTestId(renderer, "host-resource-overflow-badge"), null, "4 regular hosts show all four chips with no +K badge");
   const dots = summary!.findAll((node) => String(node.type) === "Text" && textOf(node) === "●");
   const colorCounts = new Map<string, number>();
   for (const dot of dots) {
@@ -200,6 +201,18 @@ test("R149 ui-structure: summary click expands/collapses and remembers the prefe
     const cpuBar = byTestId(renderer, `host-resource-cpu-bar-${serverId}`);
     const memBar = byTestId(renderer, `host-resource-mem-bar-${serverId}`);
     assert.ok(cpuBar && memBar, `progress bars for ${serverId}`);
+    // R148 reminders 1/2: expanded host name truncates/shrinks inside a minWidth:0 row; right metrics never shrink.
+    const name = byTestId(renderer, `host-resource-name-${serverId}`);
+    const used = byTestId(renderer, `host-resource-used-${serverId}`);
+    assert.ok(name && used, `name and used/total metric nodes for ${serverId}`);
+    assert.equal(name!.props.numberOfLines, 1);
+    assert.equal(name!.props.ellipsizeMode, "tail");
+    const nameStyle = flat(name!.props.style);
+    assert.equal(nameStyle.flexShrink, 1);
+    assert.equal(nameStyle.minWidth, 0);
+    assert.ok(nameStyle.flexGrow === 1 || nameStyle.flex === 1, "name takes remaining width while shrinking");
+    assert.equal(flat(used!.props.style).flexShrink, 0, "right-side used/total metric never shrinks");
+    assert.equal(flat(row!.props.style).minWidth, 0, "expanded row content container has minWidth:0");
   }
   const h1MemFill = renderer.root.findAll((n) => typeof n.type === "string" && n.props.testID === "host-resource-mem-fill-h1")[0];
   assert.equal(flat(h1MemFill.props.style).width, "68%", "memory fill width follows percent");
@@ -228,6 +241,31 @@ test("R149 ui-structure: summary click expands/collapses and remembers the prefe
   const bar = byTestId(second, "host-resource-bar")!;
   assert.equal(flat(bar.props.style).backgroundColor, darkTheme.colors.surface0, "dark theme uses host surface0");
   await unmountStructure(second);
+  clearPool();
+});
+
+test("R149 ui-structure: 5+ hosts fold the summary tail into a compact +K badge (CJK two-char aliases 零三/零四 still visible) while the expanded list keeps every host", async () => {
+  clearPool();
+  const zHosts = ["零一", "零二", "零三", "零四", "零五"].map((label, index) => ({ serverId: `z${index + 1}`, label, status: "online" }));
+  const zSnapshots = Object.fromEntries(zHosts.map((host, index) => [host.serverId, snapshot(host.serverId, { cpuPercent: 41 + index, memPercent: 61 + index })]));
+  installPool(zSnapshots as any);
+  const renderer = await renderStructure(h(MobileHostResourceBar, barProps({ hosts: zHosts })));
+  await flushUi();
+  const summary = byTestId(renderer, "host-resource-summary")!;
+  const text = textOf(summary);
+  for (const visible of ["●零 41/61", "●零二 42/62", "●零三 43/63", "●零四 44/64"]) assert.ok(text.includes(visible), `summary shows ${visible}: ${text}`);
+  assert.equal(text.includes("零五"), false, "hidden fifth host chip is folded away from the one-line summary");
+  const badge = byTestId(renderer, "host-resource-overflow-badge");
+  assert.ok(badge, "5th host folds tail into a compact +K badge");
+  assert.equal(textOf(badge!), "+1");
+  assert.equal(summary.findAll((node) => String(node.type) === "Text" && textOf(node) === "●").length, 4, "only four chips render in the summary");
+  assert.equal(summary.props.accessibilityState?.expanded, false);
+  await press(summary);
+  assert.equal(byTestId(renderer, "host-resource-summary")!.props.accessibilityState?.expanded, true, "summary accessibilityState.expanded toggles");
+  const detailsText = textOf(byTestId(renderer, "host-resource-details")!);
+  for (const host of zHosts) assert.ok(detailsText.includes(host.label), `expanded detail still lists folded host ${host.label}`);
+  assert.equal((renderer.root.findAll((n) => typeof n.type === "string" && typeof n.props.testID === "string" && n.props.testID.startsWith("host-resource-row-"))).length, 5);
+  await unmountStructure(renderer);
   clearPool();
 });
 
