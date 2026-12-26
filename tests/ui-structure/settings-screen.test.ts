@@ -70,7 +70,7 @@ test("ui-structure: ready with default values (empty state) keeps both rows dire
   assertCleanStructure(renderer.toJSON());
   const stats = structureStats(renderer.toJSON());
   assert.equal(stats.sections, 1);
-  assert.equal(stats.rows, 3);
+  assert.equal(stats.rows, 4);
   assert.equal(stats.cards, 0);
   const switchRow = renderer.root.findByProps({ label: "显示后台工作区" });
   assert.equal(switchRow.props.value, false);
@@ -78,6 +78,10 @@ test("ui-structure: ready with default values (empty state) keeps both rows dire
   const sessionSwitchRow = renderer.root.findByProps({ label: "显示后台会话" });
   assert.equal(sessionSwitchRow.props.value, false);
   assert.equal(sessionSwitchRow.props.disabled, false);
+  const searchSwitchRow = renderer.root.findByProps({ label: "显示顶部搜索框" });
+  assert.equal(searchSwitchRow.props.value, false, "R153: search bar switch defaults off");
+  assert.equal(searchSwitchRow.props.disabled, false);
+  assert.equal(searchSwitchRow.props.hint, "默认隐藏侧边栏顶部搜索框以节省空间；开启后恢复显示");
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.value, "auto");
   assert.equal(selectRow.props.disabled, false);
@@ -122,9 +126,10 @@ test("ui-structure: ready with full customized values is clean and reflects the 
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(false)));
   assertCleanStructure(renderer.toJSON());
   const stats = structureStats(renderer.toJSON());
-  assert.equal(stats.rows, 3);
+  assert.equal(stats.rows, 4);
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.value, true);
   assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.value, true);
+  assert.equal(renderer.root.findByProps({ label: "显示顶部搜索框" }).props.value, false);
   assert.equal(renderer.root.findByProps({ label: "文字大小" }).props.value, "large");
   await unmountStructure(renderer);
 });
@@ -139,6 +144,8 @@ test("ui-structure: error state disables both rows and the select carries the er
   assert.equal(switchRow.props.value, false);
   assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.disabled, true);
   assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.value, false);
+  assert.equal(renderer.root.findByProps({ label: "显示顶部搜索框" }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ label: "显示顶部搜索框" }).props.value, false);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.disabled, true);
   // Dispatch 139 REQ-06: the host error text is funneled for display (Chinese explanation).
@@ -153,6 +160,7 @@ test("ui-structure: invalid state disables both rows and the select carries the 
   assertCleanStructure(renderer.toJSON());
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.disabled, true);
   assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ label: "显示顶部搜索框" }).props.disabled, true);
   const selectRow = renderer.root.findByProps({ label: "文字大小" });
   assert.equal(selectRow.props.disabled, true);
   assert.equal(selectRow.props.error, "操作失败：document invalid");
@@ -176,6 +184,7 @@ test("ui-structure: saving (busy) locks both rows via disabled", async () => {
   assertCleanStructure(renderer.toJSON());
   assert.equal(renderer.root.findByProps({ label: "显示后台工作区" }).props.disabled, true);
   assert.equal(renderer.root.findByProps({ label: "显示后台会话" }).props.disabled, true);
+  assert.equal(renderer.root.findByProps({ label: "显示顶部搜索框" }).props.disabled, true);
   assert.equal(renderer.root.findByProps({ label: "文字大小" }).props.disabled, true);
   await unmountStructure(renderer);
 });
@@ -220,7 +229,7 @@ test("ui-structure: compact smoke — the screen does not read layout and stays 
   readyHarness();
   const renderer = await renderStructure(h(HostTreeSettingsScreen, surfaceProps(true)));
   assertCleanStructure(renderer.toJSON());
-  assert.equal(structureStats(renderer.toJSON()).rows, 3);
+  assert.equal(structureStats(renderer.toJSON()).rows, 4);
   await unmountStructure(renderer);
 });
 

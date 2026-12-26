@@ -119,23 +119,55 @@ window.fixture.updateAnchorMenu = window.fixture.mountAnchorMenu;
  */
 window.fixture.hostResourceSpecs = {};
 window.fixture.hostResourceCalls = [];
+window.fixture.hostResourceViewCalls = [];
+window.fixture.hostResourceControlCalls = [];
 window.fixture.installHostResources = (specs) => {
   window.fixture.hostResourceSpecs = specs ?? {};
   window.fixture.hostResourceCalls = [];
+  window.fixture.hostResourceViewCalls = [];
+  window.fixture.hostResourceControlCalls = [];
   const pool = new Map();
   for (const serverId of Object.keys(window.fixture.hostResourceSpecs)) {
-    pool.set(Symbol(serverId), {
+    const spec = window.fixture.hostResourceSpecs[serverId];
+    const entry = {
       serverId,
       invoke: async () => {
         window.fixture.hostResourceCalls.push({ serverId });
-        const spec = window.fixture.hostResourceSpecs[serverId];
-        if (!spec) throw new Error('cross-host-orchestrator unavailable');
-        if (spec.delayMs) await new Promise((resolve) => setTimeout(resolve, spec.delayMs));
-        if (spec.reject) throw new Error(spec.reject);
-        const value = spec.snapshot !== undefined ? spec.snapshot : spec;
+        const live = window.fixture.hostResourceSpecs[serverId];
+        if (!live) throw new Error('cross-host-orchestrator unavailable');
+        if (live.delayMs) await new Promise((resolve) => setTimeout(resolve, live.delayMs));
+        if (live.reject) throw new Error(live.reject);
+        const value = live.snapshot !== undefined ? live.snapshot : live;
         return JSON.parse(JSON.stringify(value));
       },
-    });
+    };
+    // R151: upgraded CHO entries also expose the read-only view and controller-only
+    // control RPCs on the SAME pool entry. Old CHO entries simply omit both.
+    if (spec && ('view' in spec || 'viewReject' in spec || 'supportsView' in spec)) {
+      entry.invokeView = async () => {
+        window.fixture.hostResourceViewCalls.push({ serverId });
+        const live = window.fixture.hostResourceSpecs[serverId];
+        if (!live) throw new Error('cross-host-orchestrator unavailable');
+        if (live.viewDelayMs) await new Promise((resolve) => setTimeout(resolve, live.viewDelayMs));
+        if (live.viewReject) throw new Error(live.viewReject);
+        if (live.view === undefined) throw new Error('plugin RPC cross-host-orchestrator.get-orchestrator-view not found');
+        const value = typeof live.view === 'function' ? await live.view() : live.view;
+        return JSON.parse(JSON.stringify(value));
+      };
+    }
+    if (spec && ('control' in spec || 'controlReject' in spec || 'supportsControl' in spec)) {
+      entry.invokeControl = async (input) => {
+        window.fixture.hostResourceControlCalls.push({ serverId, input: JSON.parse(JSON.stringify(input)) });
+        const live = window.fixture.hostResourceSpecs[serverId];
+        if (!live) throw new Error('cross-host-orchestrator unavailable');
+        if (live.controlDelayMs) await new Promise((resolve) => setTimeout(resolve, live.controlDelayMs));
+        if (live.controlReject) throw new Error(live.controlReject);
+        if (typeof live.control !== 'function') throw new Error('plugin RPC cross-host-orchestrator.set-scheduler-control not found');
+        const value = await live.control(input);
+        return JSON.parse(JSON.stringify(value));
+      };
+    }
+    pool.set(Symbol(serverId), entry);
   }
   globalThis[HOST_RESOURCES_POOL_KEY] = pool;
 };
@@ -143,4 +175,6 @@ window.fixture.clearHostResources = () => {
   delete globalThis[HOST_RESOURCES_POOL_KEY];
   window.fixture.hostResourceSpecs = {};
   window.fixture.hostResourceCalls = [];
+  window.fixture.hostResourceViewCalls = [];
+  window.fixture.hostResourceControlCalls = [];
 };

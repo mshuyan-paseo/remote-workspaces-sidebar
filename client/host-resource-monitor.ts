@@ -21,6 +21,10 @@
  */
 
 export const HOST_RESOURCES_RPC_NAME = "cross-host-orchestrator.get-host-resources";
+/** R151: read-only authoritative scheduler view exposed by every upgraded host installation. */
+export const ORCHESTRATOR_VIEW_RPC_NAME = "cross-host-orchestrator.get-orchestrator-view";
+/** R151: pause/resume + owner-scoped doorbell cancel, answered with the updated authoritative view. */
+export const SCHEDULER_CONTROL_RPC_NAME = "cross-host-orchestrator.set-scheduler-control";
 export const HOST_RESOURCES_POOL_KEY: symbol = Symbol.for(
   "paseo.plugin.cross-host-orchestrator.host-resources-pool.v1",
 );
@@ -34,6 +38,89 @@ export const HOST_RESOURCE_DANGER_THRESHOLD = 85;
 export const MOBILE_RESOURCE_BAR_MAX_VIEWPORT_WIDTH = 640;
 
 export type HostResourceCapacityState = "open" | "cruise" | "full" | "paused" | "controller" | "unknown";
+
+// ---------------------------------------------------------------------------
+// R151 authoritative scheduler view + control contracts
+// Mirrors cross-host-orchestrator shared/scheduler.ts @ d413f0e (v0.11.0 R151):
+// strict objects, enums, integer / finite bounds, nullable metrics, trims.
+// ---------------------------------------------------------------------------
+export const ORCHESTRATOR_VIEW_VERSION = 1 as const;
+export const ORCHESTRATOR_HOST_STATUS_TONES = Object.freeze(["ok", "cool", "busy", "warn", "offline", "controller"] as const);
+export type OrchestratorHostStatusTone = (typeof ORCHESTRATOR_HOST_STATUS_TONES)[number];
+export type OrchestratorRole = "controller" | "worker";
+
+export interface OrchestratorHostView {
+  readonly serverId: string;
+  readonly label: string;
+  readonly isLocal: boolean;
+  readonly isController: boolean;
+  readonly online: boolean;
+  readonly cpuReady: boolean;
+  readonly cpuPercent: number | null;
+  readonly cpuAvg60s: number | null;
+  readonly cpuCores: number | null;
+  readonly cpuUsedCores: number | null;
+  readonly memPercent: number | null;
+  readonly memUsedGB: number | null;
+  readonly memTotalGB: number | null;
+  readonly availMemMB: number | null;
+  readonly runningCount: number | null;
+  readonly dshRunningCount: number | null;
+  readonly stale: boolean;
+  readonly error: string | null;
+  readonly statusText: string;
+  readonly statusTone: OrchestratorHostStatusTone;
+}
+
+export interface OrchestratorDoorbellView {
+  readonly waitKey: string;
+  readonly controllerAgentId: string;
+  readonly controllerTitle: string;
+  readonly label: string;
+  readonly filterSummary: string;
+  readonly armedAt: number;
+}
+
+export interface OrchestratorView {
+  readonly version: typeof ORCHESTRATOR_VIEW_VERSION;
+  readonly role: OrchestratorRole;
+  readonly generatedAt: string;
+  readonly doorbellPaused: boolean;
+  readonly summaryLine: string;
+  readonly hosts: readonly OrchestratorHostView[];
+  readonly doorbells: readonly OrchestratorDoorbellView[];
+}
+
+export interface SchedulerControlSetPausedInput {
+  readonly action: "set_paused";
+  readonly paused: boolean;
+}
+
+export interface SchedulerControlCancelDoorbellInput {
+  readonly action: "cancel_doorbell";
+  readonly controllerAgentId: string;
+  readonly waitKey: string;
+}
+
+export type SetSchedulerControlInput = SchedulerControlSetPausedInput | SchedulerControlCancelDoorbellInput;
+
+export type SchedulerControlFailureReason =
+  | "invalid_input"
+  | "busy"
+  | "unavailable"
+  | "timeout"
+  | "rejected"
+  | "invalid_response"
+  | "disposed";
+
+export interface SchedulerControlResult {
+  readonly ok: boolean;
+  readonly reason: "ok" | SchedulerControlFailureReason;
+  /** Last authoritative view (the new one on success, the previous one on failure). */
+  readonly view: OrchestratorView | null;
+  /** Fixed, sanitized Chinese hint safe to render verbatim; null on success. */
+  readonly message: string | null;
+}
 
 /** Strict read-only output of `cross-host-orchestrator.get-host-resources`. */
 export interface HostResourceSnapshot {
@@ -81,11 +168,23 @@ export interface HostResourceMonitorState {
   readonly samples: readonly HostResourceSample[];
   readonly loading: boolean;
   readonly lastUpdatedAt: number | null;
+  /** R151: authoritative controller view; null means old CHO / no controller → degraded layout. */
+  readonly orchestratorView: OrchestratorView | null;
+  /** serverId of the deterministically chosen controller installation; control RPCs go only here. */
+  readonly orchestratorControllerServerId: string | null;
+  /** True while one set-scheduler-control call is in flight (prevents re-entry). */
+  readonly controlPending: boolean;
+  /** Fixed, already-sanitized Chinese failure hint, or null. Never contains raw RPC errors. */
+  readonly controlError: string | null;
 }
 
 export interface HostResourceExecutor {
   readonly serverId: string;
   readonly invoke: () => unknown;
+  /** R151 optional read-only view executor; absent on old CHO v0.10.x entries. */
+  readonly invokeView?: () => unknown;
+  /** R151 optional control executor; only the discovered controller is ever invoked. */
+  readonly invokeControl?: (input: SetSchedulerControlInput) => unknown;
 }
 
 export interface HostResourceMonitorScheduler {
@@ -218,6 +317,184 @@ export function parseHostResourceSnapshot(raw: unknown, expectedServerId?: strin
 }
 
 // ---------------------------------------------------------------------------
+// R151 strict local mirrors of cross-host-orchestrator shared/scheduler.ts
+// ---------------------------------------------------------------------------
+const ORCHESTRATOR_VIEW_KEYS: ReadonlySet<string> = new Set([
+  "version", "role", "generatedAt", "doorbellPaused", "summaryLine", "hosts", "doorbells",
+]);
+const ORCHESTRATOR_HOST_KEYS: ReadonlySet<string> = new Set([
+  "serverId", "label", "isLocal", "isController", "online", "cpuReady", "cpuPercent", "cpuAvg60s",
+  "cpuCores", "cpuUsedCores", "memPercent", "memUsedGB", "memTotalGB", "availMemMB", "runningCount",
+  "dshRunningCount", "stale", "error", "statusText", "statusTone",
+]);
+const ORCHESTRATOR_DOORBELL_KEYS: ReadonlySet<string> = new Set([
+  "waitKey", "controllerAgentId", "controllerTitle", "label", "filterSummary", "armedAt",
+]);
+const ORCHESTRATOR_TONES: ReadonlySet<string> = new Set(ORCHESTRATOR_HOST_STATUS_TONES);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && !isProxyValue(value);
+}
+
+function hasOnlyKeys(input: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+  for (const key in input) {
+    if (!allowed.has(key)) return false;
+  }
+  return true;
+}
+
+function rawBoundedString(value: unknown, min: number, max: number): string | null {
+  return typeof value === "string" && value.length >= min && value.length <= max ? value : null;
+}
+
+function nullableFiniteMin(value: unknown, min: number): value is number | null {
+  return value === null || (isFiniteNumber(value) && value >= min);
+}
+
+function nullableIntMin(value: unknown, min: number, max = Number.MAX_SAFE_INTEGER): value is number | null {
+  // Zod 4 `.int()` requires safe integers; mirror that bound for running counts.
+  return value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max);
+}
+
+/** Strict validator for one host entry of the R151 orchestrator view. */
+export function parseOrchestratorHostView(raw: unknown): OrchestratorHostView | null {
+  try {
+    if (!isPlainRecord(raw) || !hasOnlyKeys(raw, ORCHESTRATOR_HOST_KEYS)) return null;
+    const serverId = boundedTrimmedString(raw.serverId, 1, 200);
+    if (serverId === null) return null;
+    const label = boundedTrimmedString(raw.label, 1, 120);
+    if (label === null) return null;
+    for (const field of ["isLocal", "isController", "online", "cpuReady", "stale"] as const) {
+      if (typeof raw[field] !== "boolean") return null;
+    }
+    if (!(raw.cpuPercent === null || isIntInRange(raw.cpuPercent, 0, 100))) return null;
+    if (!(raw.cpuAvg60s === null || isFiniteInRange(raw.cpuAvg60s, 0, 1))) return null;
+    if (!nullableFiniteMin(raw.cpuCores, 0) || !nullableFiniteMin(raw.cpuUsedCores, 0)) return null;
+    if (!(raw.memPercent === null || isIntInRange(raw.memPercent, 0, 100))) return null;
+    if (!nullableFiniteMin(raw.memUsedGB, 0) || !nullableFiniteMin(raw.memTotalGB, 0) || !nullableFiniteMin(raw.availMemMB, 0)) return null;
+    if (!nullableIntMin(raw.runningCount, 0) || !nullableIntMin(raw.dshRunningCount, 0)) return null;
+    if (!(raw.error === null || typeof raw.error === "string")) return null;
+    const statusText = boundedTrimmedString(raw.statusText, 1, 120);
+    if (statusText === null) return null;
+    if (typeof raw.statusTone !== "string" || !ORCHESTRATOR_TONES.has(raw.statusTone)) return null;
+    return Object.freeze({
+      serverId,
+      label,
+      isLocal: raw.isLocal as boolean,
+      isController: raw.isController as boolean,
+      online: raw.online as boolean,
+      cpuReady: raw.cpuReady as boolean,
+      cpuPercent: raw.cpuPercent as number | null,
+      cpuAvg60s: raw.cpuAvg60s as number | null,
+      cpuCores: raw.cpuCores as number | null,
+      cpuUsedCores: raw.cpuUsedCores as number | null,
+      memPercent: raw.memPercent as number | null,
+      memUsedGB: raw.memUsedGB as number | null,
+      memTotalGB: raw.memTotalGB as number | null,
+      availMemMB: raw.availMemMB as number | null,
+      runningCount: raw.runningCount as number | null,
+      dshRunningCount: raw.dshRunningCount as number | null,
+      stale: raw.stale as boolean,
+      error: raw.error as string | null,
+      statusText,
+      statusTone: raw.statusTone as OrchestratorHostStatusTone,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Strict validator for one armed doorbell entry of the R151 orchestrator view. */
+export function parseOrchestratorDoorbellView(raw: unknown): OrchestratorDoorbellView | null {
+  try {
+    if (!isPlainRecord(raw) || !hasOnlyKeys(raw, ORCHESTRATOR_DOORBELL_KEYS)) return null;
+    const waitKey = boundedTrimmedString(raw.waitKey, 1, 64);
+    if (waitKey === null) return null;
+    const controllerAgentId = boundedTrimmedString(raw.controllerAgentId, 1, 200);
+    if (controllerAgentId === null) return null;
+    const controllerTitle = rawBoundedString(raw.controllerTitle, 0, 120);
+    if (controllerTitle === null) return null;
+    const label = rawBoundedString(raw.label, 0, 80);
+    if (label === null) return null;
+    const filterSummary = rawBoundedString(raw.filterSummary, 1, 300);
+    if (filterSummary === null) return null;
+    if (!isFiniteNumber(raw.armedAt) || raw.armedAt < 0) return null;
+    return Object.freeze({ waitKey, controllerAgentId, controllerTitle, label, filterSummary, armedAt: raw.armedAt });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strict output validator for `cross-host-orchestrator.get-orchestrator-view` and
+ * `set-scheduler-control`. Any missing/unknown/out-of-range field or Proxy fails
+ * closed to null so a malformed host can never become UI authority.
+ */
+export function parseOrchestratorView(raw: unknown): OrchestratorView | null {
+  try {
+    if (!isPlainRecord(raw) || !hasOnlyKeys(raw, ORCHESTRATOR_VIEW_KEYS)) return null;
+    if (raw.version !== ORCHESTRATOR_VIEW_VERSION) return null;
+    if (raw.role !== "controller" && raw.role !== "worker") return null;
+    if (typeof raw.generatedAt !== "string" || raw.generatedAt.length < 1) return null;
+    if (typeof raw.doorbellPaused !== "boolean") return null;
+    if (typeof raw.summaryLine !== "string" || raw.summaryLine.length < 1) return null;
+    if (!Array.isArray(raw.hosts) || isProxyValue(raw.hosts)) return null;
+    if (!Array.isArray(raw.doorbells) || isProxyValue(raw.doorbells)) return null;
+    const hosts: OrchestratorHostView[] = [];
+    for (const item of raw.hosts) {
+      const host = parseOrchestratorHostView(item);
+      if (host === null) return null;
+      hosts.push(host);
+    }
+    const doorbells: OrchestratorDoorbellView[] = [];
+    for (const item of raw.doorbells) {
+      const bell = parseOrchestratorDoorbellView(item);
+      if (bell === null) return null;
+      doorbells.push(bell);
+    }
+    return Object.freeze({
+      version: ORCHESTRATOR_VIEW_VERSION,
+      role: raw.role,
+      generatedAt: raw.generatedAt,
+      doorbellPaused: raw.doorbellPaused,
+      summaryLine: raw.summaryLine,
+      hosts: Object.freeze(hosts),
+      doorbells: Object.freeze(doorbells),
+    });
+  } catch {
+    return null;
+  }
+}
+
+const SCHEDULER_PAUSED_KEYS: ReadonlySet<string> = new Set(["action", "paused"]);
+const SCHEDULER_CANCEL_KEYS: ReadonlySet<string> = new Set(["action", "controllerAgentId", "waitKey"]);
+
+/**
+ * Strict discriminated-union input validator for `set-scheduler-control`.
+ * Returns a frozen normalized copy (strings trimmed) or null when malformed.
+ */
+export function validateSchedulerControlInput(raw: unknown): SetSchedulerControlInput | null {
+  try {
+    if (!isPlainRecord(raw)) return null;
+    if (raw.action === "set_paused") {
+      if (!hasOnlyKeys(raw, SCHEDULER_PAUSED_KEYS)) return null;
+      if (typeof raw.paused !== "boolean") return null;
+      return Object.freeze({ action: "set_paused" as const, paused: raw.paused });
+    }
+    if (raw.action === "cancel_doorbell") {
+      if (!hasOnlyKeys(raw, SCHEDULER_CANCEL_KEYS)) return null;
+      const controllerAgentId = boundedTrimmedString(raw.controllerAgentId, 1, 200);
+      const waitKey = boundedTrimmedString(raw.waitKey, 1, 64);
+      if (controllerAgentId === null || waitKey === null) return null;
+      return Object.freeze({ action: "cancel_doorbell" as const, controllerAgentId, waitKey });
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Read-only discovery of CHO's shared executor pool
 // ---------------------------------------------------------------------------
 function poolEntries(pool: unknown): readonly unknown[] | null {
@@ -269,8 +546,24 @@ export function readHostResourceExecutors(
       const serverId = serverDescriptor.value.trim();
       if (!serverId || seen.has(serverId)) continue;
       if (typeof invokeDescriptor.value !== "function") continue;
+      // R151 optional executors: read only own data-function descriptors. A
+      // missing/accessor/malformed optional field never breaks the read-only
+      // resource executor; it simply leaves that RPC unavailable on this host.
+      const optionalFunction = (key: string): ((...args: unknown[]) => unknown) | undefined => {
+        const descriptor = Object.getOwnPropertyDescriptor(entry, key);
+        if (!descriptor || !("value" in descriptor)) return undefined;
+        if (descriptor.get !== undefined || descriptor.set !== undefined) return undefined;
+        return typeof descriptor.value === "function" ? (descriptor.value as (...args: unknown[]) => unknown) : undefined;
+      };
+      const invokeView = optionalFunction("invokeView");
+      const invokeControl = optionalFunction("invokeControl");
       seen.add(serverId);
-      result.push(Object.freeze({ serverId, invoke: invokeDescriptor.value as () => unknown }));
+      result.push(Object.freeze({
+        serverId,
+        invoke: invokeDescriptor.value as () => unknown,
+        ...(invokeView ? { invokeView: invokeView as () => unknown } : {}),
+        ...(invokeControl ? { invokeControl: invokeControl as HostResourceExecutor["invokeControl"] } : {}),
+      }));
     } catch {
       // Damaged registration entries are ignored independently of healthy siblings.
     }
@@ -381,6 +674,36 @@ export function formatCpuDetailUsage(
   if (snapshot.cpuReady !== true) return "采样中…";
   if (typeof snapshot.cpuUsedCores !== "number" || !Number.isFinite(snapshot.cpuUsedCores)) return "采样中…";
   return `${Math.max(0, snapshot.cpuUsedCores).toFixed(1)}/${formatCoresTotal(snapshot.cpuCores)}核`;
+}
+
+/** R153 compact card header percentage: honest em-dash when unavailable, otherwise `N%`. */
+export function formatHostMetricPercent(percent: number | null | undefined): string {
+  const clamped = clampPercentValue(percent);
+  return clamped === null ? "—" : `${clamped}%`;
+}
+
+/**
+ * R153 compact card CPU sub-line.
+ *  - `cpuReady !== true` → 采样中… (raw used cores ignored);
+ *  - ready but `cpuUsedCores` missing/non-finite → 已用 — / 共 N 核 (never 0.0);
+ *  - ready with a finite number (including genuine 0) → `X.X / N 核`.
+ */
+export function formatHostCpuCardUsage(
+  snapshot: Pick<HostResourceSnapshot, "cpuCores" | "cpuUsedCores" | "cpuReady">,
+): string {
+  if (snapshot.cpuReady !== true) return "采样中…";
+  const total = formatCoresTotal(snapshot.cpuCores);
+  if (typeof snapshot.cpuUsedCores !== "number" || !Number.isFinite(snapshot.cpuUsedCores)) {
+    return `已用 — / 共 ${total} 核`;
+  }
+  return `${Math.max(0, snapshot.cpuUsedCores).toFixed(1)} / ${total} 核`;
+}
+
+/** R153 compact card memory sub-line: `used / total GB`, both with one decimal. */
+export function formatHostMemCardUsage(snapshot: Pick<HostResourceSnapshot, "usedMemMB" | "totalMemMB">): string {
+  const used = Number.isFinite(snapshot.usedMemMB) ? (Math.max(0, snapshot.usedMemMB) / 1024).toFixed(1) : "—";
+  const total = Number.isFinite(snapshot.totalMemMB) ? (Math.max(0, snapshot.totalMemMB) / 1024).toFixed(1) : "—";
+  return `${used} / ${total} GB`;
 }
 
 export function formatMemUsedTotal(snapshot: Pick<HostResourceSnapshot, "usedMemMB" | "totalMemMB">): string {
@@ -494,7 +817,8 @@ export function shortHostNames(labels: readonly string[]): string[] {
 // Summary-line width budget (R148 reminder 1)
 // ---------------------------------------------------------------------------
 export const HOST_RESOURCE_SUMMARY_MAX_CHIPS = 4;
-export const HOST_RESOURCE_SUMMARY_CHIP_GAP = 8;
+/** R153: preview typographic chips sit 12px apart (was 8px with the old dot chips). */
+export const HOST_RESOURCE_SUMMARY_CHIP_GAP = 12;
 export const HOST_RESOURCE_SUMMARY_BADGE_PADDING = 10;
 
 /**
@@ -788,7 +1112,28 @@ const EMPTY_MONITOR_STATE: HostResourceMonitorState = Object.freeze({
   samples: Object.freeze([]),
   loading: false,
   lastUpdatedAt: null,
+  orchestratorView: null,
+  orchestratorControllerServerId: null,
+  controlPending: false,
+  controlError: null,
 });
+
+type HostResourceMonitorStatePatch = Pick<HostResourceMonitorState, "results" | "samples" | "loading" | "lastUpdatedAt">
+  & Partial<Pick<HostResourceMonitorState, "orchestratorView" | "orchestratorControllerServerId" | "controlPending" | "controlError">>;
+
+const CONTROL_MESSAGES = Object.freeze({
+  invalid_input: "调度控制参数无效。",
+  busy: "调度操作进行中，请稍候。",
+  unavailable: "调度控制暂不可用，请稍后重试。",
+  timeout: "调度控制超时，请稍后重试。",
+  rejected: "调度控制未生效，请稍后重试。",
+  invalid_response: "调度控制返回异常，请稍后重试。",
+  disposed: "调度控制已取消。",
+});
+
+function controlFailure(reason: SchedulerControlFailureReason, view: OrchestratorView | null): SchedulerControlResult {
+  return Object.freeze({ ok: false, reason, view, message: CONTROL_MESSAGES[reason] });
+}
 
 export class HostResourceMonitor {
   private readonly scheduler: HostResourceMonitorScheduler;
@@ -804,6 +1149,10 @@ export class HostResourceMonitor {
   private intervalHandle: unknown = null;
   private generation = 0;
   private currentCancel: Cancellation | null = null;
+  private controlCancel: Cancellation | null = null;
+  private controlPending = false;
+  /** Bumped whenever a control call becomes authoritative; older refreshes must not overwrite it. */
+  private viewEpoch = 0;
   private disposed = false;
   private state: HostResourceMonitorState = EMPTY_MONITOR_STATE;
 
@@ -833,13 +1182,19 @@ export class HostResourceMonitor {
     return () => { this.listeners.delete(listener); };
   }
 
-  private publish(next: HostResourceMonitorState): void {
+  private publish(next: HostResourceMonitorStatePatch): void {
     if (this.disposed && this.active) return;
     this.state = Object.freeze({
       results: Object.freeze([...next.results]),
       samples: Object.freeze([...next.samples]),
       loading: next.loading === true,
       lastUpdatedAt: next.lastUpdatedAt,
+      orchestratorView: next.orchestratorView !== undefined ? next.orchestratorView : this.state.orchestratorView,
+      orchestratorControllerServerId: next.orchestratorControllerServerId !== undefined
+        ? next.orchestratorControllerServerId
+        : this.state.orchestratorControllerServerId,
+      controlPending: next.controlPending !== undefined ? next.controlPending === true : this.state.controlPending,
+      controlError: next.controlError !== undefined ? next.controlError : this.state.controlError,
     });
     try { this.onChange?.(this.state); } catch { /* observers must not break polling */ }
     for (const listener of [...this.listeners]) {
@@ -938,6 +1293,7 @@ export class HostResourceMonitor {
     const generation = (this.generation += 1);
     const cancel = createCancellation();
     this.currentCancel = cancel;
+    const viewEpochAtStart = this.viewEpoch;
     this.publish({ results: this.state.results, samples: this.state.samples, loading: true, lastUpdatedAt: this.state.lastUpdatedAt });
     const online = this.hosts.filter((host) => host.status === "online");
     if (online.length === 0) {
@@ -945,7 +1301,15 @@ export class HostResourceMonitor {
         this.currentCancel = null;
         let timestamp: number | null = null;
         try { timestamp = this.now(); } catch { timestamp = null; }
-        this.publish({ results: [], samples: [], loading: false, lastUpdatedAt: timestamp });
+        this.publish({
+          results: [],
+          samples: [],
+          loading: false,
+          lastUpdatedAt: timestamp,
+          ...(this.viewEpoch === viewEpochAtStart && !this.controlPending
+            ? { orchestratorView: null, orchestratorControllerServerId: null }
+            : {}),
+        });
       }
       return Promise.resolve();
     }
@@ -968,7 +1332,21 @@ export class HostResourceMonitor {
         return Object.freeze({ serverId: host.serverId, label: host.label, status: "error" });
       }
     });
-    return Promise.all(tasks).then((results) => {
+    // R151: ask every online host installation that exposes the read-only view
+    // executor; workers/old endpoints/errors/invalid payloads are ignored locally.
+    const viewTasks = online.map(async (host): Promise<{ readonly serverId: string; readonly view: OrchestratorView } | null> => {
+      const executor = executors.get(host.serverId);
+      const invokeView = executor?.invokeView;
+      if (!executor || typeof invokeView !== "function") return null;
+      try {
+        const raw = await raceWithTimeout(() => invokeView.call(executor), this.timeoutMs, cancel, this.scheduler);
+        const view = parseOrchestratorView(raw);
+        return view !== null && view.role === "controller" ? Object.freeze({ serverId: host.serverId, view }) : null;
+      } catch {
+        return null;
+      }
+    });
+    return Promise.all([Promise.all(tasks), Promise.all(viewTasks)]).then(([results, viewResults]) => {
       if (this.disposed || !this.active || cancel.aborted || generation !== this.generation) return;
       this.currentCancel = null;
       const samples: HostResourceSample[] = [];
@@ -979,7 +1357,132 @@ export class HostResourceMonitor {
       }
       let timestamp: number | null = null;
       try { timestamp = this.now(); } catch { timestamp = null; }
-      this.publish({ results, samples, loading: false, lastUpdatedAt: timestamp });
+      // Deterministic controller discovery: the lexically smallest serverId among
+      // valid role:"controller" views wins, independent of host-list order.
+      // A control call that started/finished after this refresh began invalidates
+      // this older snapshot so it can never roll back the authoritative view.
+      const canApplyView = this.viewEpoch === viewEpochAtStart && !this.controlPending;
+      let discovered: { readonly serverId: string; readonly view: OrchestratorView } | null = null;
+      if (canApplyView) {
+        const controllers = viewResults.filter((item): item is { readonly serverId: string; readonly view: OrchestratorView } => item !== null);
+        controllers.sort((a, b) => (a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0));
+        discovered = controllers[0] ?? null;
+      }
+      this.publish({
+        results,
+        samples,
+        loading: false,
+        lastUpdatedAt: timestamp,
+        ...(canApplyView
+          ? { orchestratorView: discovered?.view ?? null, orchestratorControllerServerId: discovered?.serverId ?? null }
+          : {}),
+      });
+    });
+  }
+
+  /**
+   * R151 scheduler control. Strictly validates the input, refuses re-entry while
+   * another control call is in flight, routes ONLY to the discovered controller
+   * installation, validates the returned view and publishes it authoritatively.
+   * Failures keep the previous view and expose only fixed sanitized Chinese text.
+   */
+  async controlScheduler(rawInput: unknown): Promise<SchedulerControlResult> {
+    const input = validateSchedulerControlInput(rawInput);
+    if (input === null) return controlFailure("invalid_input", this.state.orchestratorView);
+    if (this.disposed) return controlFailure("disposed", this.state.orchestratorView);
+    if (this.controlPending) return controlFailure("busy", this.state.orchestratorView);
+    const controllerServerId = this.state.orchestratorControllerServerId;
+    const executor = controllerServerId !== null
+      ? readHostResourceExecutors(this.root).find((candidate) => candidate.serverId === controllerServerId)
+      : undefined;
+    const invokeControl = executor?.invokeControl;
+    if (!executor || typeof invokeControl !== "function") {
+      const failure = controlFailure("unavailable", this.state.orchestratorView);
+      this.publish({
+        results: this.state.results,
+        samples: this.state.samples,
+        loading: this.state.loading,
+        lastUpdatedAt: this.state.lastUpdatedAt,
+        controlError: failure.message,
+      });
+      return failure;
+    }
+    const cancel = createCancellation();
+    this.controlCancel = cancel;
+    this.controlPending = true;
+    this.viewEpoch += 1;
+    this.publish({
+      results: this.state.results,
+      samples: this.state.samples,
+      loading: this.state.loading,
+      lastUpdatedAt: this.state.lastUpdatedAt,
+      controlPending: true,
+      controlError: null,
+    });
+    let result: SchedulerControlResult | null = null;
+    try {
+      const raw = await raceWithTimeout(() => invokeControl.call(executor, input), this.timeoutMs, cancel, this.scheduler);
+      if (this.disposed || cancel.aborted) {
+        result = controlFailure("disposed", this.state.orchestratorView);
+      } else {
+        const view = parseOrchestratorView(raw);
+        if (view === null) {
+          result = controlFailure("invalid_response", this.state.orchestratorView);
+        } else {
+          this.viewEpoch += 1;
+          this.controlPending = false;
+          this.controlCancel = null;
+          const previous = this.state;
+          this.publish({
+            results: previous.results,
+            samples: previous.samples,
+            loading: previous.loading,
+            lastUpdatedAt: previous.lastUpdatedAt,
+            orchestratorView: view,
+            orchestratorControllerServerId: executor.serverId,
+            controlPending: false,
+            controlError: null,
+          });
+          result = Object.freeze({ ok: true, reason: "ok", view, message: null });
+        }
+      }
+    } catch (error) {
+      const reason: SchedulerControlFailureReason = error instanceof HostResourceTimeoutError
+        ? "timeout"
+        : this.disposed
+          ? "disposed"
+          : "rejected";
+      result = controlFailure(reason, this.state.orchestratorView);
+    } finally {
+      if (this.controlCancel === cancel) this.controlCancel = null;
+      if (!this.disposed && this.controlPending) {
+        this.controlPending = false;
+        const previous = this.state;
+        this.publish({
+          results: previous.results,
+          samples: previous.samples,
+          loading: previous.loading,
+          lastUpdatedAt: previous.lastUpdatedAt,
+          controlPending: false,
+          controlError: result?.message ?? CONTROL_MESSAGES.rejected,
+        });
+      }
+    }
+    const finalResult = result ?? controlFailure("rejected", this.state.orchestratorView);
+    if (finalResult.ok) return finalResult;
+    // Keep the reported view in sync with whatever authoritative view survived.
+    return Object.freeze({ ...finalResult, view: this.state.orchestratorView });
+  }
+
+  /** Dismiss the inline failure hint (e.g. when the detail drawer closes). */
+  clearControlError(): void {
+    if (this.disposed || this.state.controlError === null) return;
+    this.publish({
+      results: this.state.results,
+      samples: this.state.samples,
+      loading: this.state.loading,
+      lastUpdatedAt: this.state.lastUpdatedAt,
+      controlError: null,
     });
   }
 
@@ -989,6 +1492,10 @@ export class HostResourceMonitor {
     this.active = false;
     this.stopInterval();
     this.abortCurrent();
+    const control = this.controlCancel;
+    this.controlCancel = null;
+    this.controlPending = false;
+    if (control) control.abort();
     this.generation += 1;
     this.listeners.clear();
   }

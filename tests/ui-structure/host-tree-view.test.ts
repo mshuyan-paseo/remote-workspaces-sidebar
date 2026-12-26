@@ -561,6 +561,8 @@ test("ui-structure: projectless workspaces are searchable by their directory", a
   harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
   harness.clientState.projects = [project];
   harness.clientState.workspaces = [normal, free];
+  // R153: the search box is hidden by default; opt in explicitly to test its matching logic.
+  readySettings({ showSearchBar: true });
 
   const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
   const search = renderer.root.findAllByProps({ accessibilityLabel: "搜索主机与工作区" })[0]!;

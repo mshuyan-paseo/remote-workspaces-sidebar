@@ -9,6 +9,8 @@ export const hostTreePreferencesSchema = z.object({
   showBackgroundWorkspaces: z.boolean().default(false),
   /** R47: background sessions (helper agents) stay hidden unless explicitly shown. */
   showBackgroundSessions: z.boolean().default(false),
+  /** R153: the sidebar search box is hidden by default to save vertical space; opt in from settings. */
+  showSearchBar: z.boolean().default(false),
   /** R47: workspace keys whose session list the user expanded; collapsed by default. */
   expandedWorkspaceSessions: z.array(z.string()).default([]),
   collapsedHosts: z.array(z.string()).default([]),
@@ -70,6 +72,7 @@ export type PreferenceChange =
   | { type: "runningFirst"; value: boolean }
   | { type: "showBackgroundWorkspaces"; value: boolean }
   | { type: "showBackgroundSessions"; value: boolean }
+  | { type: "showSearchBar"; value: boolean }
   | { type: "toggleWorkspaceSessions"; workspaceKey: string }
   | { type: "textSize"; value: TextSize }
   | { type: "toggleHost"; hostId: string }
@@ -423,6 +426,10 @@ export function applyPreferenceChange(
       return current.showBackgroundSessions === change.value
         ? current
         : { ...current, showBackgroundSessions: change.value };
+    case "showSearchBar":
+      return current.showSearchBar === change.value
+        ? current
+        : { ...current, showSearchBar: change.value };
     case "toggleWorkspaceSessions":
       return {
         ...current,

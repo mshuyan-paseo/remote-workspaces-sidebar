@@ -46,6 +46,19 @@ export function HostTreeSettingsScreen({ theme }: PluginSurfaceProps) {
           );
         }}
       />
+      <SettingsSwitch
+        label="显示顶部搜索框"
+        hint="默认隐藏侧边栏顶部搜索框以节省空间；开启后恢复显示"
+        value={ready ? settings.values.showSearchBar : false}
+        disabled={!ready || settings.saving}
+        onValueChange={(value: boolean) => {
+          if (settings.status !== "ready") return;
+          void settings.save(
+            applyPreferenceChange(settings.values, { type: "showSearchBar", value }),
+            settings.revision,
+          );
+        }}
+      />
       <SettingsSelect<TextSize>
         label="文字大小"
         hint="「主机与项目」侧边栏的文字与图标大小，仅保存在本设备。「跟随 Paseo 外观」会随 Paseo「设置 → 外观」中的基础字号缩放，其余档位为固定大小。"

@@ -1,16 +1,23 @@
 /**
- * R149 — mobile-only integrated multi-host resource bar (Style A final).
+ * R149/R153 — mobile-only integrated multi-host resource bar + scheduler drawer.
  *
  * Display boundary: native iOS/Android, compact layout, or narrow viewport
  * (≤640px). Wide PC desktop renders nothing (PC uses cross-host-orchestrator's
  * addSidebarFooterItem instead, so the two never duplicate).
  *
- * Visual: same surface as the official quota bar/sidebar (theme.colors.surface0),
- * frameless, only a 1px hairline above the search box. Default collapsed single
- * line shows every ready host with a status-colored dot; expanded rows are one
- * big press target: any click opens the detail bottom sheet. All touch targets
- * are ≥44px. Preferences are strictly in memory; polling only while mounted,
- * mobile-eligible and visible; unmount/hide cancels timers and late responses.
+ * R153 visual contract (approved 1:1 preview-mobile-v2):
+ *  - the bar lives in the official quota surface (theme.colors.surface1), frameless,
+ *    with only a 1px bottom hairline;
+ *  - collapsed: restrained typographic chips (muted short alias + 13px/500 tabular
+ *    numerals, muted slash, amber only ≥65%, soft red only ≥85%) — no green dots;
+ *  - expanded: compact 28px single-line rows inside the same gray block, CPU/memory
+ *    percentages on the right with honest "—" for unready CPU; tapping anywhere
+ *    opens the detail drawer;
+ *  - drawer: full-width balanced two-column cards, optional R151 scheduler summary
+ *    + pause/resume + owner-scoped doorbell cancel. Old CHO entries degrade to
+ *    hardware-only cards with no scheduler strip and no errors.
+ * Preferences are strictly in memory; polling only while mounted, mobile-eligible
+ * and visible; unmount/hide cancels timers and late responses.
  */
 import {
   AppState,
@@ -35,11 +42,14 @@ import {
   type HostResourceRefreshSec,
   type HostResourceSample,
   type HostResourceThemeColors,
-  formatCpuMemPair,
-  formatCpuDetailUsage,
-  formatCpuUsedTotal,
-  formatMemUsedTotal,
-  hostResourceColor,
+  type OrchestratorDoorbellView,
+  type OrchestratorHostStatusTone,
+  type OrchestratorHostView,
+  type OrchestratorView,
+  formatHostCpuCardUsage,
+  formatHostMemCardUsage,
+  formatHostMetricPercent,
+  formatResourcePercent,
   hostResourceSeverity,
   measureHostResourceSummaryTextWidth,
   metricSeverity,
@@ -60,6 +70,7 @@ export interface MobileHostResourceBarTheme {
     readonly border: string;
     readonly foreground: string;
     readonly foregroundMuted: string;
+    readonly accent?: string;
   };
 }
 
@@ -75,7 +86,7 @@ export interface MobileHostResourceBarProps {
   readonly layout?: { readonly compact?: boolean; readonly platform?: string };
 }
 
-const TOUCH_TARGET_SIZE = 44;
+type ThemeColors = MobileHostResourceBarTheme["colors"];
 
 interface DocumentLike {
   readonly visibilityState?: string;
@@ -116,81 +127,431 @@ function currentAppState(): string | null | undefined {
   }
 }
 
-function percentText(percent: number | null): string {
-  return percent === null ? "--%" : `${percent}%`;
+// ---------------------------------------------------------------------------
+// R153 restrained color system (theme tokens only, no hard-coded palette)
+// ---------------------------------------------------------------------------
+function softDangerColor(colors: ThemeColors): string {
+  return colors.statusError ?? colors.statusDanger ?? colors.statusWarning;
 }
 
-function ResourceMetricRow({
-  kind,
-  sid,
-  snapshot,
-  theme,
-}: {
-  kind: "cpu" | "mem";
-  sid: string;
-  snapshot: HostResourceSample["snapshot"];
-  theme: MobileHostResourceBarTheme;
-}) {
-  const colors = theme.colors;
-  const percent = kind === "cpu" ? readyCpuPercent(snapshot) : readyMemPercent(snapshot);
-  const severity: HostMetricSeverity = metricSeverity(percent);
-  const fillColor = percent === null ? colors.foregroundMuted : hostResourceColor(colors, severity);
-  const fillWidth: `${number}%` = percent === null ? "0%" : `${percent}%`;
+/** Metric numeric/fill color: neutral foreground normally, amber ≥65, soft red ≥85. */
+function metricColor(colors: ThemeColors, severity: HostMetricSeverity): string {
+  switch (severity) {
+    case "normal":
+      return colors.foreground;
+    case "warning":
+      return colors.statusWarning;
+    case "danger":
+      return softDangerColor(colors);
+    default:
+      return colors.foregroundMuted;
+  }
+}
+
+/** R151 statusTone → calm theme color. Controller/offline stay neutral like the approved preview. */
+export function orchestratorToneColor(colors: ThemeColors, tone: OrchestratorHostStatusTone): string {
+  switch (tone) {
+    case "ok":
+      return colors.statusSuccess;
+    case "cool":
+      return colors.accent ?? colors.foregroundMuted;
+    case "busy":
+      return colors.statusWarning;
+    case "warn":
+      return softDangerColor(colors);
+    case "offline":
+    case "controller":
+      return colors.foregroundMuted;
+    default:
+      return colors.foregroundMuted;
+  }
+}
+
+function withSoftAlpha(color: string, alphaHex: string): string | null {
+  return /^#[0-9a-fA-F]{6}$/.test(color) ? `${color}${alphaHex}` : null;
+}
+
+function toneBackground(colors: ThemeColors, tone: OrchestratorHostStatusTone): string {
+  if (tone === "offline" || tone === "controller") return colors.surface2;
+  return withSoftAlpha(orchestratorToneColor(colors, tone), "26") ?? colors.surface2;
+}
+
+function degradedDotColor(colors: ThemeColors, snapshot: HostResourceSample["snapshot"], containerCapped: boolean): string {
+  if (containerCapped) return colors.foregroundMuted;
+  const severity = hostResourceSeverity(snapshot);
+  if (severity === "normal") return colors.statusSuccess;
+  if (severity === "warning") return colors.statusWarning;
+  if (severity === "danger") return softDangerColor(colors);
+  return colors.foregroundMuted;
+}
+
+// ---------------------------------------------------------------------------
+// Collapsed typographic summary chip (pure typography, no status dots)
+// ---------------------------------------------------------------------------
+interface SummaryChipModel {
+  readonly serverId: string;
+  readonly shortName: string;
+  readonly cpuText: string;
+  readonly memText: string;
+  readonly severity: HostMetricSeverity;
+}
+
+function SummaryChip({ chip, colors }: { chip: SummaryChipModel; colors: ThemeColors }) {
+  const valueColor = metricColor(colors, chip.severity);
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <Text style={{ width: 26, fontSize: 10, lineHeight: 14, color: colors.foregroundMuted }}>
-        {kind === "cpu" ? "CPU" : "内存"}
-      </Text>
-      <View
-        testID={`host-resource-${kind}-bar-${sid}`}
-        style={{ flex: 1, height: 4, borderRadius: 999, backgroundColor: colors.surface2, overflow: "hidden" }}
-      >
-        <View
-          testID={`host-resource-${kind}-fill-${sid}`}
-          style={{ width: fillWidth, height: 4, borderRadius: 999, backgroundColor: fillColor }}
-        />
-      </View>
+    <View testID={`host-resource-chip-${chip.serverId}`} style={{ flexDirection: "row", alignItems: "baseline", flexShrink: 0 }}>
       <Text
+        testID={`host-resource-chip-name-${chip.serverId}`}
+        style={{ fontSize: 12.5, lineHeight: 17, fontWeight: "400", color: colors.foregroundMuted }}
+      >
+        {`${chip.shortName} `}
+      </Text>
+      <Text
+        testID={`host-resource-chip-value-${chip.serverId}`}
         style={{
-          width: 34,
-          textAlign: "right",
-          fontSize: 10,
-          lineHeight: 14,
-          color: percent === null ? colors.foregroundMuted : colors.foreground,
+          fontSize: 13,
+          lineHeight: 18,
+          fontWeight: "500",
+          fontVariant: ["tabular-nums"],
+          color: valueColor,
         }}
       >
-        {percentText(percent)}
+        {chip.cpuText}
+        <Text
+          testID={`host-resource-chip-slash-${chip.serverId}`}
+          style={{ color: colors.foregroundMuted, fontWeight: "400" }}
+        >
+          /
+        </Text>
+        {chip.memText}
       </Text>
     </View>
   );
 }
 
-function ResourceDrawerHost({ sample, theme }: { sample: HostResourceSample; theme: MobileHostResourceBarTheme }) {
-  const colors = theme.colors;
+// ---------------------------------------------------------------------------
+// Expanded compact single-line host row
+// ---------------------------------------------------------------------------
+function ExpandedHostRow({ sample, colors }: { sample: HostResourceSample; colors: ThemeColors }) {
   const { snapshot } = sample;
-  const dotColor = hostResourceColor(colors, hostResourceSeverity(snapshot));
   const cpuPercent = readyCpuPercent(snapshot);
   const memPercent = readyMemPercent(snapshot);
   return (
-    <View testID={`host-resource-detail-${sample.serverId}`} style={{ gap: 2, paddingVertical: 4 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text style={{ fontSize: 11, lineHeight: 16, color: dotColor }}>●</Text>
+    <View
+      testID={`host-resource-row-${sample.serverId}`}
+      style={{ height: 28, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}
+    >
+      <Text
+        testID={`host-resource-name-${sample.serverId}`}
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={{
+          flexGrow: 1,
+          flexShrink: 1,
+          flexBasis: 0,
+          minWidth: 0,
+          fontSize: 13,
+          lineHeight: 18,
+          fontWeight: "500",
+          color: colors.foreground,
+        }}
+      >
+        {sample.label}
+      </Text>
+      <View
+        testID={`host-resource-metrics-${sample.serverId}`}
+        style={{ flexDirection: "row", alignItems: "baseline", gap: 10, flexShrink: 0 }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 3 }}>
+          <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>CPU</Text>
+          <Text
+            testID={`host-resource-expanded-cpu-${sample.serverId}`}
+            style={{
+              minWidth: 30,
+              textAlign: "right",
+              fontSize: 13,
+              lineHeight: 18,
+              fontWeight: "500",
+              fontVariant: ["tabular-nums"],
+              color: metricColor(colors, metricSeverity(cpuPercent)),
+            }}
+          >
+            {formatHostMetricPercent(cpuPercent)}
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 3 }}>
+          <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>内存</Text>
+          <Text
+            testID={`host-resource-expanded-mem-${sample.serverId}`}
+            style={{
+              minWidth: 30,
+              textAlign: "right",
+              fontSize: 13,
+              lineHeight: 18,
+              fontWeight: "500",
+              fontVariant: ["tabular-nums"],
+              color: metricColor(colors, metricSeverity(memPercent)),
+            }}
+          >
+            {formatHostMetricPercent(memPercent)}
+          </Text>
+        </View>
+        <Text style={{ marginLeft: 2, fontSize: 14, lineHeight: 16, color: colors.foregroundMuted }}>›</Text>
+      </View>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Drawer: one full-width balanced card (50/50 CPU | memory columns)
+// ---------------------------------------------------------------------------
+interface HostBadgeModel {
+  readonly text: string;
+  readonly textColor: string;
+  readonly backgroundColor: string;
+}
+
+function resolveHostBadge(
+  colors: ThemeColors,
+  snapshot: HostResourceSample["snapshot"],
+  schedulerHost: OrchestratorHostView | undefined,
+): HostBadgeModel | null {
+  if (schedulerHost) {
+    return Object.freeze({
+      text: schedulerHost.statusText,
+      textColor: orchestratorToneColor(colors, schedulerHost.statusTone),
+      backgroundColor: toneBackground(colors, schedulerHost.statusTone),
+    });
+  }
+  // Degraded (old CHO): only meaningful facts earn a badge; never verbose 容器限额：否.
+  if (snapshot.containerCapped) {
+    return Object.freeze({ text: "容器限额", textColor: colors.foregroundMuted, backgroundColor: colors.surface2 });
+  }
+  return null;
+}
+
+function MetricColumn({
+  kind,
+  sid,
+  percent,
+  subText,
+  colors,
+}: {
+  kind: "cpu" | "mem";
+  sid: string;
+  percent: number | null;
+  subText: string;
+  colors: ThemeColors;
+}) {
+  const severity = metricSeverity(percent);
+  const fillColor = percent === null ? colors.foregroundMuted : metricColor(colors, severity);
+  const fillWidth: `${number}%` = percent === null ? "0%" : `${percent}%`;
+  const prefix = kind === "cpu" ? "cpu" : "mem";
+  return (
+    <View testID={`host-resource-${prefix}-col-${sid}`} style={{ flex: 1, minWidth: 0, gap: 4 }}>
+      <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between" }}>
+        <Text style={{ fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>{kind === "cpu" ? "CPU" : "内存"}</Text>
         <Text
-          testID={`host-resource-detail-name-${sample.serverId}`}
-          style={{ flexShrink: 1, minWidth: 0, fontSize: 13, lineHeight: 18, fontWeight: "600", color: colors.foreground }}
+          testID={`host-resource-${prefix}-percent-${sid}`}
+          style={{
+            fontSize: 12.5,
+            lineHeight: 17,
+            fontWeight: "600",
+            fontVariant: ["tabular-nums"],
+            color: metricColor(colors, severity),
+          }}
         >
-          {sample.label}
+          {formatHostMetricPercent(percent)}
         </Text>
       </View>
-      <Text style={{ fontSize: 11, lineHeight: 16, color: colors.foreground }}>
-        {`CPU：${formatCpuDetailUsage(snapshot)} · ${percentText(cpuPercent)}`}
+      <View
+        testID={`host-resource-${prefix}-bar-${sid}`}
+        style={{ height: 4, borderRadius: 999, backgroundColor: colors.surface2, overflow: "hidden" }}
+      >
+        <View
+          testID={`host-resource-${prefix}-fill-${sid}`}
+          style={{ width: fillWidth, height: 4, borderRadius: 999, backgroundColor: fillColor }}
+        />
+      </View>
+      <Text
+        testID={`host-resource-${prefix}-sub-${sid}`}
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={{ fontSize: 10.5, lineHeight: 15, color: colors.foregroundMuted }}
+      >
+        {subText}
       </Text>
-      <Text style={{ fontSize: 11, lineHeight: 16, color: colors.foreground }}>
-        {`内存：${formatMemUsedTotal(snapshot)} · ${percentText(memPercent)}`}
-      </Text>
-      <Text style={{ fontSize: 10, lineHeight: 14, color: colors.foregroundMuted }}>
-        {`容器限额：${snapshot.containerCapped ? "是" : "否"}`}
-      </Text>
+    </View>
+  );
+}
+
+function ResourceHostCard({
+  sample,
+  schedulerHost,
+  colors,
+}: {
+  sample: HostResourceSample;
+  schedulerHost: OrchestratorHostView | undefined;
+  colors: ThemeColors;
+}) {
+  const { snapshot } = sample;
+  const badge = resolveHostBadge(colors, snapshot, schedulerHost);
+  const cpuPercent = readyCpuPercent(snapshot);
+  const memPercent = readyMemPercent(snapshot);
+  const dotColor = schedulerHost
+    ? orchestratorToneColor(colors, schedulerHost.statusTone)
+    : degradedDotColor(colors, snapshot, snapshot.containerCapped);
+  // Container cap is surfaced once: as the neutral badge when degraded, or as a
+  // small suffix only if no status badge could be produced. Never a separate row.
+  const memSubText = `${formatHostMemCardUsage(snapshot)}${snapshot.containerCapped && badge === null ? " · 容器限额" : ""}`;
+  return (
+    <View
+      testID={`host-resource-detail-${sample.serverId}`}
+      style={{
+        backgroundColor: colors.surface0,
+        borderWidth: 1,
+        borderColor: colors.border,
+        borderRadius: 12,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        gap: 8,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 }}>
+          <View
+            testID={`host-resource-dot-${sample.serverId}`}
+            style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: dotColor, flexShrink: 0 }}
+          />
+          <Text
+            testID={`host-resource-detail-name-${sample.serverId}`}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, fontSize: 13, lineHeight: 18, fontWeight: "600", color: colors.foreground }}
+          >
+            {sample.label}
+          </Text>
+        </View>
+        {badge ? (
+          <View
+            testID={`host-resource-status-badge-${sample.serverId}`}
+            style={{
+              flexShrink: 0,
+              maxWidth: "64%",
+              paddingHorizontal: 8,
+              paddingVertical: 2,
+              borderRadius: 999,
+              backgroundColor: badge.backgroundColor,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={{ fontSize: 11, lineHeight: 15, fontWeight: "500", color: badge.textColor }}
+            >
+              {badge.text}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+      <View testID={`host-resource-cols-${sample.serverId}`} style={{ flexDirection: "row", gap: 12 }}>
+        <MetricColumn kind="cpu" sid={sample.serverId} percent={cpuPercent} subText={formatHostCpuCardUsage(snapshot)} colors={colors} />
+        <MetricColumn kind="mem" sid={sample.serverId} percent={memPercent} subText={memSubText} colors={colors} />
+      </View>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Detail drawer: full-width scheduler overview + waiting strip + cards + footer
+// ---------------------------------------------------------------------------
+interface ResourceDetailDrawerProps {
+  readonly samples: readonly HostResourceSample[];
+  readonly theme: MobileHostResourceBarTheme;
+  readonly intervalSec: HostResourceRefreshSec;
+  readonly loading: boolean;
+  readonly orchestratorView: OrchestratorView | null;
+  readonly controlPending: boolean;
+  readonly controlError: string | null;
+  readonly onSelectInterval: (sec: HostResourceRefreshSec) => void;
+  readonly onRefresh: () => void;
+  readonly onTogglePaused: () => void;
+  readonly onCancelDoorbell: (controllerAgentId: string, waitKey: string) => void;
+  readonly onClose: () => void;
+}
+
+function DoorbellRow({
+  doorbell,
+  colors,
+  pending,
+  onCancel,
+}: {
+  doorbell: OrchestratorDoorbellView;
+  colors: ThemeColors;
+  pending: boolean;
+  onCancel: (controllerAgentId: string, waitKey: string) => void;
+}) {
+  const title = doorbell.label || doorbell.waitKey;
+  return (
+    <View
+      testID={`host-resource-doorbell-${doorbell.waitKey}`}
+      style={{
+        backgroundColor: colors.surface0,
+        borderWidth: 1,
+        borderColor: colors.border,
+        borderRadius: 10,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+      }}
+    >
+      <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, gap: 2 }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{ fontSize: 12, lineHeight: 16, fontWeight: "600", color: colors.foreground }}
+        >
+          {title}
+        </Text>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{ fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}
+        >
+          {doorbell.filterSummary}
+        </Text>
+      </View>
+      <Pressable
+        testID={`host-resource-doorbell-cancel-${doorbell.waitKey}`}
+        accessibilityRole="button"
+        accessibilityLabel={`取消等待 ${title}`}
+        disabled={pending}
+        accessibilityState={{ disabled: pending }}
+        hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+        onPress={() => {
+          if (pending) return;
+          onCancel(doorbell.controllerAgentId, doorbell.waitKey);
+        }}
+        style={{
+          flexShrink: 0,
+          height: 24,
+          paddingHorizontal: 9,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+          alignItems: "center",
+          justifyContent: "center",
+          opacity: pending ? 0.6 : 1,
+        }}
+      >
+        <Text style={{ fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>取消</Text>
+      </Pressable>
     </View>
   );
 }
@@ -200,19 +561,25 @@ function ResourceDetailDrawer({
   theme,
   intervalSec,
   loading,
+  orchestratorView,
+  controlPending,
+  controlError,
   onSelectInterval,
   onRefresh,
+  onTogglePaused,
+  onCancelDoorbell,
   onClose,
-}: {
-  samples: readonly HostResourceSample[];
-  theme: MobileHostResourceBarTheme;
-  intervalSec: HostResourceRefreshSec;
-  loading: boolean;
-  onSelectInterval: (sec: HostResourceRefreshSec) => void;
-  onRefresh: () => void;
-  onClose: () => void;
-}) {
+}: ResourceDetailDrawerProps) {
   const colors = theme.colors;
+  const view = orchestratorView;
+  const paused = view?.doorbellPaused === true;
+  const pauseLabel = paused ? "恢复唤醒" : "暂停唤醒";
+  const schedulerHosts = useMemo(() => {
+    const map = new Map<string, OrchestratorHostView>();
+    for (const host of view?.hosts ?? []) map.set(host.serverId, host);
+    return map;
+  }, [view]);
+  const doorbells = view?.doorbells ?? [];
   return (
     <Modal visible transparent animationType="none" onRequestClose={onClose}>
       <View
@@ -222,7 +589,7 @@ function ResourceDetailDrawer({
           left: 0,
           right: 0,
           bottom: 0,
-          backgroundColor: "rgba(0, 0, 0, 0.45)",
+          backgroundColor: "rgba(15, 23, 42, 0.42)",
           justifyContent: "flex-end",
         }}
       >
@@ -237,77 +604,187 @@ function ResourceDetailDrawer({
           testID="host-resource-drawer"
           style={{
             width: "100%",
-            maxHeight: "86%",
+            maxHeight: "88%",
             zIndex: 1,
             backgroundColor: colors.surface1,
-            borderTopLeftRadius: 16,
-            borderTopRightRadius: 16,
+            borderTopLeftRadius: 20,
+            borderTopRightRadius: 20,
             borderTopWidth: 1,
             borderTopColor: colors.border,
             paddingHorizontal: 14,
-            paddingTop: 8,
-            paddingBottom: 14,
-            gap: 8,
+            paddingTop: 10,
+            paddingBottom: 20,
+            gap: 10,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Text style={{ flex: 1, fontSize: 15, lineHeight: 20, fontWeight: "700", color: colors.foreground }}>
-              主机资源详情
-            </Text>
-            <Pressable
-              testID="host-resource-close"
-              accessibilityRole="button"
-              accessibilityLabel="关闭"
-              onPress={onClose}
-              style={{ minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center" }}
+          <View
+            testID="host-resource-grabber"
+            style={{ alignSelf: "center", width: 36, height: 4, borderRadius: 999, backgroundColor: colors.border, marginBottom: 2 }}
+          />
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text
+              testID="host-resource-drawer-title"
+              style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, fontSize: 15, lineHeight: 20, fontWeight: "700", color: colors.foreground }}
             >
-              <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>关闭</Text>
-            </Pressable>
+              {view ? "主机资源与调度" : "主机资源详情"}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              {view ? (
+                <Pressable
+                  testID="host-resource-pause-toggle"
+                  accessibilityRole="button"
+                  accessibilityLabel={pauseLabel}
+                  disabled={controlPending}
+                  accessibilityState={{ disabled: controlPending }}
+                  hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                  onPress={() => {
+                    if (controlPending) return;
+                    onTogglePaused();
+                  }}
+                  style={{
+                    height: 28,
+                    paddingHorizontal: 10,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface0,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 5,
+                    opacity: controlPending ? 0.6 : 1,
+                  }}
+                >
+                  <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: "500", color: colors.foreground }}>
+                    {`${paused ? "▶" : "⏸"} ${pauseLabel}`}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                testID="host-resource-close"
+                accessibilityRole="button"
+                accessibilityLabel="关闭"
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                onPress={onClose}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 999,
+                  backgroundColor: colors.surface2,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: colors.foregroundMuted }}>✕</Text>
+              </Pressable>
+            </View>
           </View>
-          <ScrollView style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ gap: 4, paddingBottom: 2 }}>
-            {samples.map((sample) => (
-              <ResourceDrawerHost key={sample.serverId} sample={sample} theme={theme} />
-            ))}
+
+          <ScrollView
+            testID="host-resource-drawer-scroll"
+            style={{ flexGrow: 0, flexShrink: 1 }}
+            contentContainerStyle={{ gap: 10 }}
+          >
+            {view ? (
+              <View
+                testID="host-resource-scheduler-banner"
+                style={{ backgroundColor: colors.surface2, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8 }}
+              >
+                <Text
+                  testID="host-resource-scheduler-summary"
+                  style={{ fontSize: 12, lineHeight: 17, fontWeight: "600", color: colors.foreground }}
+                >
+                  {view.summaryLine}
+                </Text>
+              </View>
+            ) : null}
+            {view && doorbells.length > 0 ? (
+              <View testID="host-resource-doorbells" style={{ gap: 6 }}>
+                {doorbells.map((doorbell) => (
+                  <DoorbellRow
+                    key={`${doorbell.controllerAgentId}\u0000${doorbell.waitKey}`}
+                    doorbell={doorbell}
+                    colors={colors}
+                    pending={controlPending}
+                    onCancel={onCancelDoorbell}
+                  />
+                ))}
+              </View>
+            ) : null}
+            {controlError ? (
+              <Text
+                testID="host-resource-control-error"
+                accessibilityRole="alert"
+                style={{ fontSize: 11.5, lineHeight: 16, color: softDangerColor(colors), paddingHorizontal: 2 }}
+              >
+                {controlError}
+              </Text>
+            ) : null}
+            <View testID="host-resource-cards" style={{ gap: 8 }}>
+              {samples.map((sample) => (
+                <ResourceHostCard
+                  key={sample.serverId}
+                  sample={sample}
+                  schedulerHost={schedulerHosts.get(sample.serverId)}
+                  colors={colors}
+                />
+              ))}
+            </View>
           </ScrollView>
-          <View style={{ gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>刷新周期</Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                {HOST_RESOURCE_REFRESH_OPTIONS_SEC.map((sec) => {
-                  const selected = sec === intervalSec;
-                  return (
-                    <Pressable
-                      key={sec}
-                      testID={`host-resource-interval-${sec}`}
-                      accessibilityRole="button"
-                      accessibilityLabel={`刷新周期 ${sec} 秒`}
-                      accessibilityState={{ selected }}
-                      aria-selected={selected}
-                      onPress={() => onSelectInterval(sec)}
+
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              paddingTop: 2,
+            }}
+          >
+            <View
+              testID="host-resource-interval-group"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                flexDirection: "row",
+                backgroundColor: colors.surface2,
+                borderRadius: 8,
+                padding: 2,
+              }}
+            >
+              {HOST_RESOURCE_REFRESH_OPTIONS_SEC.map((sec) => {
+                const selected = sec === intervalSec;
+                return (
+                  <Pressable
+                    key={sec}
+                    testID={`host-resource-interval-${sec}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`刷新周期 ${sec} 秒`}
+                    accessibilityState={{ selected }}
+                    aria-selected={selected}
+                    onPress={() => onSelectInterval(sec)}
+                    style={{
+                      flex: 1,
+                      height: 30,
+                      borderRadius: 6,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: selected ? colors.surface0 : "transparent",
+                    }}
+                  >
+                    <Text
                       style={{
-                        minWidth: TOUCH_TARGET_SIZE,
-                        minHeight: TOUCH_TARGET_SIZE,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        borderRadius: 8,
-                        borderWidth: 1,
-                        borderColor: selected ? colors.foreground : colors.border,
-                        backgroundColor: selected ? colors.surface2 : "transparent",
+                        fontSize: 12,
+                        lineHeight: 16,
+                        fontWeight: selected ? "600" : "500",
+                        color: selected ? colors.foreground : colors.foregroundMuted,
                       }}
                     >
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          fontWeight: selected ? "700" : "400",
-                          color: selected ? colors.foreground : colors.foregroundMuted,
-                        }}
-                      >
-                        {`${sec}s`}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
+                      {`${sec}s`}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </View>
             <Pressable
               testID="host-resource-refresh"
@@ -315,17 +792,18 @@ function ResourceDetailDrawer({
               accessibilityLabel="手动刷新"
               onPress={onRefresh}
               style={{
-                minWidth: TOUCH_TARGET_SIZE,
-                minHeight: TOUCH_TARGET_SIZE,
-                alignItems: "center",
-                justifyContent: "center",
+                flexShrink: 0,
+                height: 34,
+                paddingHorizontal: 14,
                 borderRadius: 8,
                 borderWidth: 1,
                 borderColor: colors.border,
-                backgroundColor: colors.surface2,
+                backgroundColor: colors.surface0,
+                alignItems: "center",
+                justifyContent: "center",
               }}
             >
-              <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>
+              <Text style={{ fontSize: 12.5, lineHeight: 17, fontWeight: "600", color: colors.foreground }}>
                 {loading ? "刷新中…" : "手动刷新"}
               </Text>
             </Pressable>
@@ -336,6 +814,9 @@ function ResourceDetailDrawer({
   );
 }
 
+// ---------------------------------------------------------------------------
+// Mobile host resource bar
+// ---------------------------------------------------------------------------
 export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResourceBarProps) {
   const dimensions = useWindowDimensions();
   const viewportWidth = typeof dimensions?.width === "number" ? dimensions.width : null;
@@ -347,7 +828,14 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
   });
   const [prefs, setPrefs] = useState<HostResourcePreferences>(() => readHostResourcePreferences());
   const [monitorState, setMonitorState] = useState<HostResourceMonitorState>(() => ({
-    results: [], samples: [], loading: false, lastUpdatedAt: null,
+    results: [],
+    samples: [],
+    loading: false,
+    lastUpdatedAt: null,
+    orchestratorView: null,
+    orchestratorControllerServerId: null,
+    controlPending: false,
+    controlError: null,
   }));
   const [appVisible, setAppVisible] = useState<boolean>(() => appStateVisible(currentAppState()));
   const [docVisible, setDocVisible] = useState<boolean>(() => documentVisible());
@@ -420,34 +908,60 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
   }, [mobile]);
 
   const shortNames = useMemo(() => shortHostNames(samples.map((sample) => sample.label)), [samples]);
-  // R148 reminder 1: budget the one-line summary against the measured row width and each
-  // chip's real visual width (canvas measureText in browsers; deterministic estimate native).
-  const summaryChipTexts = useMemo(() => samples.map((sample, index) => {
-    const cpuPercent = readyCpuPercent(sample.snapshot);
-    const memPercent = readyMemPercent(sample.snapshot);
-    return `●${shortNames[index] ?? "?"} ${formatCpuMemPair(cpuPercent, memPercent)}`;
-  }), [samples, shortNames]);
+  const summaryChips = useMemo<SummaryChipModel[]>(
+    () => samples.map((sample, index) => ({
+      serverId: sample.serverId,
+      shortName: shortNames[index] ?? "?",
+      cpuText: formatResourcePercent(readyCpuPercent(sample.snapshot)),
+      memText: formatResourcePercent(readyMemPercent(sample.snapshot)),
+      severity: hostResourceSeverity(sample.snapshot),
+    })),
+    [samples, shortNames],
+  );
+  // Budget the one-line summary against the measured inner row width and each
+  // chip's mixed-weight typographic width (muted alias at 12.5/400 + numerals at 13/500).
   const summaryPlan = useMemo(() => {
-    const chipWidths = summaryChipTexts.map((text) => measureHostResourceSummaryTextWidth(text, 11, 500) + 0.8);
-    const fallbackWidth = viewportWidth !== null && Number.isFinite(viewportWidth) && viewportWidth > 0 ? Math.max(0, viewportWidth - 20) : 0;
+    const chipWidths = summaryChips.map((chip) =>
+      measureHostResourceSummaryTextWidth(`${chip.shortName} `, 12.5, 400)
+      + measureHostResourceSummaryTextWidth(`${chip.cpuText}/${chip.memText}`, 13, 500)
+      + 0.8,
+    );
+    const fallbackWidth = viewportWidth !== null && Number.isFinite(viewportWidth) && viewportWidth > 0
+      ? Math.max(0, viewportWidth - 32)
+      : 0;
     const availableWidth = measuredSummaryWidth ?? fallbackWidth;
     return planHostResourceSummaryChips({
       availableWidth,
       chipWidths,
       badgeWidth: (hiddenCount) => measureHostResourceSummaryTextWidth(`+${hiddenCount}`, 10, 600) + HOST_RESOURCE_SUMMARY_BADGE_PADDING + 0.8,
     });
-  }, [summaryChipTexts, measuredSummaryWidth, viewportWidth]);
+  }, [summaryChips, measuredSummaryWidth, viewportWidth]);
 
   const toggleCollapsed = useCallback(() => {
     setPrefs((previous) => writeHostResourcePreferences({ collapsed: !previous.collapsed }));
   }, []);
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
-  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
+  const closeDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    monitorRef.current?.clearControlError();
+  }, []);
   const selectInterval = useCallback((sec: HostResourceRefreshSec) => {
     setPrefs((previous) => writeHostResourcePreferences({ intervalSec: sec }));
   }, []);
   const manualRefresh = useCallback(() => {
     void monitorRef.current?.refresh();
+  }, []);
+  const toggleSchedulerPaused = useCallback(() => {
+    const monitor = monitorRef.current;
+    if (!monitor) return;
+    const current = monitor.getState();
+    if (current.orchestratorView === null || current.controlPending) return;
+    void monitor.controlScheduler({ action: "set_paused", paused: !current.orchestratorView.doorbellPaused });
+  }, []);
+  const cancelDoorbell = useCallback((controllerAgentId: string, waitKey: string) => {
+    const monitor = monitorRef.current;
+    if (!monitor || monitor.getState().controlPending) return;
+    void monitor.controlScheduler({ action: "cancel_doorbell", controllerAgentId, waitKey });
   }, []);
 
   if (!mobile || samples.length === 0) return null;
@@ -456,7 +970,7 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
   return (
     <View
       testID="host-resource-bar"
-      style={{ backgroundColor: colors.surface0, borderBottomWidth: 1, borderBottomColor: colors.border }}
+      style={{ backgroundColor: colors.surface1, borderBottomWidth: 1, borderBottomColor: colors.border }}
     >
       <Pressable
         testID="host-resource-summary"
@@ -464,37 +978,25 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
         accessibilityLabel={collapsed ? "主机资源摘要，点击展开" : "主机资源摘要，点击收起"}
         accessibilityState={{ expanded: !collapsed }}
         aria-expanded={!collapsed}
+        hitSlop={{ top: 5, bottom: 5, left: 0, right: 0 }}
         onPress={toggleCollapsed}
         style={{
-          minHeight: TOUCH_TARGET_SIZE,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
+          minHeight: 34,
+          paddingHorizontal: 16,
+          paddingVertical: 6,
           flexDirection: "row",
           alignItems: "center",
-          gap: 8,
+          justifyContent: "center",
         }}
       >
         <View
           testID="host-resource-summary-row"
           onLayout={handleSummaryLayout}
-          style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "center", gap: HOST_RESOURCE_SUMMARY_CHIP_GAP }}
+          style={{ width: "100%", minWidth: 0, flexDirection: "row", alignItems: "baseline", gap: HOST_RESOURCE_SUMMARY_CHIP_GAP }}
         >
-          {samples.slice(0, summaryPlan.visibleCount).map((sample, index) => {
-            const cpuPercent = readyCpuPercent(sample.snapshot);
-            const memPercent = readyMemPercent(sample.snapshot);
-            const severity = hostResourceSeverity(sample.snapshot);
-            const dotColor = hostResourceColor(colors, severity);
-            const shortName = shortNames[index] ?? "?";
-            return (
-              <Text
-                key={sample.serverId}
-                style={{ fontSize: 11, lineHeight: 16, fontWeight: "500", color: colors.foreground }}
-              >
-                <Text style={{ color: dotColor }}>●</Text>
-                {`${shortName} ${formatCpuMemPair(cpuPercent, memPercent)}`}
-              </Text>
-            );
-          })}
+          {summaryChips.slice(0, summaryPlan.visibleCount).map((chip) => (
+            <SummaryChip key={chip.serverId} chip={chip} colors={colors} />
+          ))}
           {summaryPlan.showBadge ? (
             <View
               testID="host-resource-overflow-badge"
@@ -521,49 +1023,12 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
           accessibilityRole="button"
           accessibilityLabel="查看主机资源用量"
           onPress={openDrawer}
-          style={{ paddingHorizontal: 10, paddingTop: 2, paddingBottom: 6 }}
+          style={{ paddingHorizontal: 16, paddingTop: 2, paddingBottom: 10 }}
         >
-          {samples.map((sample) => {
-            const { snapshot } = sample;
-            const severity = hostResourceSeverity(snapshot);
-            const dotColor = hostResourceColor(colors, severity);
-            return (
-              <View
-                key={sample.serverId}
-                testID={`host-resource-row-${sample.serverId}`}
-                style={{ minHeight: TOUCH_TARGET_SIZE, minWidth: 0, paddingVertical: 6, gap: 3, justifyContent: "center" }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  <Text style={{ flexShrink: 0, fontSize: 11, lineHeight: 16, color: dotColor }}>●</Text>
-                  <Text
-                    testID={`host-resource-name-${sample.serverId}`}
-                    numberOfLines={1}
-                    ellipsizeMode="tail"
-                    style={{
-                      flexGrow: 1,
-                      flexShrink: 1,
-                      flexBasis: 0,
-                      minWidth: 0,
-                      fontSize: 12,
-                      lineHeight: 16,
-                      fontWeight: "600",
-                      color: colors.foreground,
-                    }}
-                  >
-                    {sample.label}
-                  </Text>
-                  <Text
-                    testID={`host-resource-used-${sample.serverId}`}
-                    style={{ flexShrink: 0, fontSize: 10, lineHeight: 14, color: colors.foregroundMuted }}
-                  >
-                    {`${formatCpuUsedTotal(snapshot)} · ${formatMemUsedTotal(snapshot)}`}
-                  </Text>
-                </View>
-                <ResourceMetricRow kind="cpu" sid={sample.serverId} snapshot={snapshot} theme={theme} />
-                <ResourceMetricRow kind="mem" sid={sample.serverId} snapshot={snapshot} theme={theme} />
-              </View>
-            );
-          })}
+          <View style={{ height: 1, backgroundColor: colors.border, marginBottom: 6 }} />
+          {samples.map((sample) => (
+            <ExpandedHostRow key={sample.serverId} sample={sample} colors={colors} />
+          ))}
         </Pressable>
       ) : null}
       {drawerOpen ? (
@@ -572,8 +1037,13 @@ export function MobileHostResourceBar({ hosts, theme, layout }: MobileHostResour
           theme={theme}
           intervalSec={prefs.intervalSec ?? DEFAULT_HOST_RESOURCE_REFRESH_SEC}
           loading={monitorState.loading}
+          orchestratorView={monitorState.orchestratorView}
+          controlPending={monitorState.controlPending}
+          controlError={monitorState.controlError}
           onSelectInterval={selectInterval}
           onRefresh={manualRefresh}
+          onTogglePaused={toggleSchedulerPaused}
+          onCancelDoorbell={cancelDoorbell}
           onClose={closeDrawer}
         />
       ) : null}

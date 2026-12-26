@@ -3102,7 +3102,13 @@ export function HostTreeSidebarView({
   const prefs = prefValues;
   const textScale = textScaleFor(prefs.textSize, theme.fontSize?.base);
   const fs = makeScaleSize(textScale);
-  const searchTerms = useMemo(() => parseSearchTerms(searchQuery), [searchQuery]);
+  // R153: the top search box is opt-in. While hidden it renders nothing and
+  // contributes zero filter terms, so no invisible filtering state can linger.
+  const searchEnabled = prefs.showSearchBar === true;
+  const searchTerms = useMemo<readonly string[]>(
+    () => (searchEnabled ? parseSearchTerms(searchQuery) : NO_SEARCH_TERMS),
+    [searchEnabled, searchQuery],
+  );
   const searching = searchTerms.length > 0;
   const searchKey = searching ? searchTerms.join("\u001f") : "";
   const updateSearchQuery = useCallback((next: string) => {
@@ -3116,6 +3122,13 @@ export function HostTreeSidebarView({
       return nextKey !== "" && previous.searchKey === nextKey ? previous : null;
     });
   }, []);
+  useEffect(() => {
+    if (searchEnabled) return;
+    // Turning the box off forgets any hidden query, so re-enabling later starts
+    // from a clean, unfiltered sidebar instead of resurrecting an old search.
+    setSearchQuery((previous) => (previous === "" ? previous : ""));
+    setSearchExpansion((previous) => (previous === null ? previous : null));
+  }, [searchEnabled]);
 
   const hostLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -3438,47 +3451,49 @@ export function HostTreeSidebarView({
           borderBottomColor: theme.colors.border,
         }}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            borderRadius: 6,
-            paddingHorizontal: 8,
-            minHeight: layout.compact ? 34 : 28,
-            backgroundColor: theme.colors.surface1,
-          }}
-        >
-          <Icon name="Search" size={fs(13)} color={theme.colors.foregroundMuted} />
-          <TextInput
-            value={searchQuery}
-            onChangeText={updateSearchQuery}
-        placeholder="搜索主机、项目、工作区、分支或会话"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            accessibilityLabel="搜索主机与工作区"
+        {searchEnabled ? (
+          <View
             style={{
-              flex: 1,
-              fontSize: fs(12),
-              paddingVertical: 4,
-              color: theme.colors.foreground,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              borderRadius: 6,
+              paddingHorizontal: 8,
+              minHeight: layout.compact ? 34 : 28,
+              backgroundColor: theme.colors.surface1,
             }}
-          />
-          {searching && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="清空搜索"
-              onPress={() => updateSearchQuery("")}
-              hitSlop={6}
-              style={coarse
-                ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center" }
-                : undefined}
-            >
-              <Icon name="X" size={fs(13)} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          )}
-        </View>
+          >
+            <Icon name="Search" size={fs(13)} color={theme.colors.foregroundMuted} />
+            <TextInput
+              value={searchQuery}
+              onChangeText={updateSearchQuery}
+              placeholder="搜索主机、项目、工作区、分支或会话"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              accessibilityLabel="搜索主机与工作区"
+              style={{
+                flex: 1,
+                fontSize: fs(12),
+                paddingVertical: 4,
+                color: theme.colors.foreground,
+              }}
+            />
+            {searching && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="清空搜索"
+                onPress={() => updateSearchQuery("")}
+                hitSlop={6}
+                style={coarse
+                  ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center" }
+                  : undefined}
+              >
+                <Icon name="X" size={fs(13)} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            )}
+          </View>
+        ) : null}
 
         {/* R154: permanent single-row toolbar. Chips + divider live in a flex:1
             minWidth:0 horizontal ScrollView; the collapse-all button sits outside
@@ -3547,9 +3562,15 @@ export function HostTreeSidebarView({
                     collapsed: !allCollapsed,
                   })
             }
-            style={coarse
-              ? { flexShrink: 0, minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center", justifyContent: "center", padding: 4 }
-              : { flexShrink: 0, padding: 4 }}
+            hitSlop={{ top: 9, bottom: 9, left: 9, right: 9 }}
+            style={{
+              flexShrink: 0,
+              width: 26,
+              height: 26,
+              borderRadius: 6,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
           >
             <Icon
               name={allCollapsed ? "ChevronsDownUp" : "ChevronsUpDown"}
@@ -3748,26 +3769,23 @@ function ToolbarChip({
   theme: PluginSidebarViewProps["theme"];
   onPress: () => void;
 }) {
-  const fs = useScaleSize();
-  const coarse = isCoarsePointer();
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
       onPress={onPress}
+      // R153: restore the crisp v0.12.9 visual pill (26px high). Touch comfort
+      // comes from invisible hitSlop instead of stretching the painted box.
+      hitSlop={{ top: 9, bottom: 9, left: 4, right: 4 }}
       style={{
-        // R154: compact horizontal padding keeps all five chips on one row and
-        // fits them inside the 300px fine-pointer sidebar without overlap; coarse
-        // iPhone pointers keep >=44px touch targets at 375/390 without scrolling.
-        paddingHorizontal: coarse ? 6 : 4,
-        paddingVertical: 3,
-        // R140 R3: coarse pointers get a real >=44x44 chip target; desktop
-        // keeps the compact 22px-ish toolbar geometry unchanged.
-        ...(coarse
-          ? { minWidth: TOUCH_TARGET_SIZE, minHeight: TOUCH_TARGET_SIZE, alignItems: "center" as const, justifyContent: "center" as const }
-          : {}),
-        borderRadius: 5,
+        height: 26,
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: 6,
         borderWidth: 1,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
         // R70: selection is a calm neutral layer — surface2 fill + soft border
         // + foreground text for the active chip; inactive chips stay transparent
         // with muted text. Never use the semantic accent green as a frame here.
@@ -3777,7 +3795,7 @@ function ToolbarChip({
     >
       <Text
         style={{
-          fontSize: fs(11),
+          fontSize: 12,
           color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
           fontWeight: active ? "600" : "400",
         }}

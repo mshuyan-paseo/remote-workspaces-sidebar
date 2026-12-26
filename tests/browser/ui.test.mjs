@@ -98,7 +98,7 @@ function makeAgent(workspace, id, extra = {}) {
 const defaultPrefs = (patch = {}) => ({
   viewMode: 'host', sort: 'recent', direction: 'desc', runningFirst: true,
   showBackgroundWorkspaces: false, collapsedHosts: [], collapsedProjects: [], collapsedGroups: [],
-  showBackgroundSessions: false, expandedWorkspaceSessions: [],
+  showBackgroundSessions: false, showSearchBar: true, expandedWorkspaceSessions: [],
   textSize: 'auto', ...patch,
 });
 function baseFixture() {
@@ -6335,9 +6335,13 @@ const R140_READ_RECTS = {
     const input = document.querySelector('input[aria-label="搜索主机与工作区"]');
     const controls = {};
     for (const label of ['按主机', '按状态', '最近 ↓', '名称', '运行优先']) {
-      controls[`toolbar chip ${label}`] = box(byLabel(label));
+      const node = byLabel(label);
+      const boxed = box(node);
+      controls[`toolbar chip ${label}`] = boxed ? { ...boxed, hitSlop: node?.getAttribute('data-hitslop') ?? null } : null;
     }
-    controls['collapse all'] = box(byLabel('全部折叠'));
+    const collapseNode = byLabel('全部折叠');
+    const collapseBox = box(collapseNode);
+    controls['collapse all'] = collapseBox ? { ...collapseBox, hitSlop: collapseNode?.getAttribute('data-hitslop') ?? null } : null;
     controls['search clear'] = box(clear);
     controls['project new workspace'] = box(byLabel(`在 ${projectName} 新建工作区`));
     controls['project actions'] = box(byLabel(`项目操作 ${projectName}`));
@@ -6382,7 +6386,7 @@ function assertR140NoOverlap(namedRects, context) {
   }
 }
 
-test('R140 R3 coarse-pointer touch targets: 390px coarse pointer makes anchor-menu items, search clear, collapse-all, ToolbarChip and project header buttons real >=44px targets with zero overflow/overlap; 1280px fine pointer stays compact', { timeout: 240000 }, async () => {
+test('R140 R3 + R153 coarse-pointer touch targets: anchor-menu items, search clear and project header buttons stay real >=44px; ToolbarChip/collapse-all are compact 24..30px visuals with invisible hitSlop reaching >=44px, zero overflow/overlap; 1280px fine pointer stays compact', { timeout: 240000 }, async () => {
   for (const entry of [
     { tag: '390-coarse', width: 390, height: 844, hasTouch: true, coarse: true },
     { tag: '1280-fine', width: 1280, height: 900, hasTouch: false, coarse: false },
@@ -6401,6 +6405,10 @@ test('R140 R3 coarse-pointer touch targets: 390px coarse pointer makes anchor-me
     const { page, errors } = await openPage({ width: entry.width, height: entry.height }, entry.hasTouch ? { hasTouch: true } : {});
     await applyTheme(page, 'light');
     if (entry.width !== 1280) await setFrameWidth(page, entry.width);
+    // R153: restored 26px pills with 8px horizontal padding fit all five without
+    // inner scroll in a 360px desktop sidebar; narrower 240..320px desktop
+    // sidebars are covered by r154-toolbar-single-line.
+    else await setFrameWidth(page, 360);
     assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), entry.coarse, `${entry.tag}: media pointer mode`);
     await seedAndMount(page, { prefs: defaultPrefs({ viewMode: 'host', expandedWorkspaceSessions: [ws.ref.key] }), data });
     await page.getByRole('button', { name: `工作区操作 ${workspaceTitle}`, exact: true }).waitFor({ state: 'visible' });
@@ -6412,7 +6420,24 @@ test('R140 R3 coarse-pointer touch targets: 390px coarse pointer makes anchor-me
     for (const name of names) {
       const rect = measured.controls[name];
       assert.ok(rect && rect.width > 0 && rect.height > 0, `${entry.tag}: ${name} has a real painted box`);
-      if (entry.coarse) {
+      const compactToolbar = name.startsWith('toolbar chip ') || name === 'collapse all';
+      if (compactToolbar) {
+        // R153 user correction: restore the crisp v0.12.9 pill. Visual box is
+        // compact (24..30px); touch comfort is an INVISIBLE hitSlop contract.
+        assert.ok(rect.height >= 24 - 0.1 && rect.height <= 30 + 0.1, `${entry.tag}: ${name} compact visual height 24..30 (${rect.height.toFixed(2)})`);
+        assert.ok(typeof rect.hitSlop === 'string' && rect.hitSlop.length > 0, `${entry.tag}: ${name} carries hitSlop`);
+        const hitSlop = JSON.parse(rect.hitSlop);
+        if (name === 'collapse all') {
+          assert.deepEqual(hitSlop, { top: 9, bottom: 9, left: 9, right: 9 }, `${entry.tag}: collapse-all hitSlop`);
+        } else {
+          assert.deepEqual(hitSlop, { top: 9, bottom: 9, left: 4, right: 4 }, `${entry.tag}: ${name} hitSlop`);
+        }
+        const effectiveWidth = rect.width + hitSlop.left + hitSlop.right;
+        const effectiveHeight = rect.height + hitSlop.top + hitSlop.bottom;
+        assert.ok(effectiveWidth >= 44 - 0.1, `${entry.tag}: ${name} invisible hit width >=44 (${effectiveWidth.toFixed(2)})`);
+        assert.ok(effectiveHeight >= 44 - 0.1, `${entry.tag}: ${name} invisible hit height >=44 (${effectiveHeight.toFixed(2)})`);
+      } else if (entry.coarse) {
+        // Independent rows/buttons keep the original R140 R3 44px real-target contract.
         assert.ok(rect.width >= 44 - 0.1, `${entry.tag}: ${name} real hit width >=44 (${rect.width.toFixed(2)})`);
         assert.ok(rect.height >= 44 - 0.1, `${entry.tag}: ${name} real hit height >=44 (${rect.height.toFixed(2)})`);
       } else {

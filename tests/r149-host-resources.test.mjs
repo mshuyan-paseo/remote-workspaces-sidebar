@@ -192,7 +192,7 @@ test("R149 short names: 公/家/本/笼 fleet aliases incl cage, unknown first 1
 
 test("R149 summary budget: 4 regular chips fit; 5+ hosts or overwide CJK two-char chips fold the tail into a compact +K badge from measured widths without overflow", () => {
   assert.equal(res.HOST_RESOURCE_SUMMARY_MAX_CHIPS, 4);
-  assert.equal(res.HOST_RESOURCE_SUMMARY_CHIP_GAP, 8);
+  assert.equal(res.HOST_RESOURCE_SUMMARY_CHIP_GAP, 12); // R153 typographic chips use the approved 12px gap
   const badgeWidth = (hidden) => 24 + (String(hidden).length > 1 ? 5 : 0);
   const plan = (availableWidth, chipWidths) => ({ ...res.planHostResourceSummaryChips({ availableWidth, chipWidths, badgeWidth }) });
 

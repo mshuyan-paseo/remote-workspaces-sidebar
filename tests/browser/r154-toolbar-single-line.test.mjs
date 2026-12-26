@@ -123,7 +123,7 @@ async function readToolbar(page) {
       const node = [...scroll.querySelectorAll('[role="button"]')].find((candidate) => candidate.getAttribute('aria-label') === label);
       if (!node) return { label, missing: true };
       const cs = getComputedStyle(node);
-      return { label, rect: rect(node), height: rect(node).height, width: rect(node).width, minHeight: cs.minHeight, minWidth: cs.minWidth, flexShrink: cs.flexShrink };
+      return { label, rect: rect(node), height: rect(node).height, width: rect(node).width, minHeight: cs.minHeight, minWidth: cs.minWidth, flexShrink: cs.flexShrink, hitSlop: node.getAttribute('data-hitslop') };
     });
     return {
       toolbar: { rect: rect(toolbar), flexWrap: toolbarStyle.flexWrap, flexDirection: toolbarStyle.flexDirection, alignItems: toolbarStyle.alignItems, gap: toolbarStyle.gap, overflowX: toolbarStyle.overflowX },
@@ -134,7 +134,7 @@ async function readToolbar(page) {
         horizontalAttr: scroll.getAttribute('data-horizontal'), scrollLeft: scroll.scrollLeft, containsCollapse: collapse ? scroll.contains(collapse) : null,
       } : null,
       content: content ? { rect: rect(content), flexDirection: getComputedStyle(content).flexDirection, gap: getComputedStyle(content).gap, flexWrap: getComputedStyle(content).flexWrap } : null,
-      collapse: collapse ? { rect: rect(collapse), flexShrink: collapseStyle.flexShrink, minWidth: collapseStyle.minWidth, minHeight: collapseStyle.minHeight, label: collapse.getAttribute('aria-label') } : null,
+      collapse: collapse ? { rect: rect(collapse), flexShrink: collapseStyle.flexShrink, minWidth: collapseStyle.minWidth, minHeight: collapseStyle.minHeight, label: collapse.getAttribute('aria-label'), hitSlop: collapse.getAttribute('data-hitslop') } : null,
       chips,
       frame: rect(frame), docScrollWidth: document.documentElement.scrollWidth, bodyScrollWidth: document.body.scrollWidth, innerWidth: window.innerWidth,
       frameScrollWidth: frame.scrollWidth, frameClientWidth: frame.clientWidth,
@@ -192,14 +192,23 @@ test('R154 Edge coarse iPhone toolbar: 320/360/375/390/430 permanent single line
     const report = await readToolbar(page);
     assertSingleLine(report, tag);
     assert.ok(Math.abs(report.frame.width - entry.width) <= 1, `${tag}: frame fills the phone width (${report.frame.width})`);
-    // Coarse R140 contract preserved: every chip + collapse-all real target height >=44px.
+    // R153 user correction: restore the crisp v0.12.9 compact visuals on coarse
+    // phones too (24..30px painted height); touch comfort comes from invisible
+    // hitSlop and the effective hit boxes still reach >=44px.
     for (const chip of report.chips) {
-      assert.ok(chip.rect.height >= 44 - 0.1, `${tag}: chip ${chip.label} real hit height >=44 (${chip.rect.height})`);
-      assert.ok(chip.rect.width >= 44 - 0.1, `${tag}: chip ${chip.label} real hit width >=44 (${chip.rect.width})`);
+      assert.ok(chip.rect.height >= 24 - 0.1 && chip.rect.height <= 30 + 0.1, `${tag}: chip ${chip.label} compact visual height 24..30 (${chip.rect.height})`);
+      const hitSlop = JSON.parse(chip.hitSlop);
+      assert.deepEqual(hitSlop, { top: 9, bottom: 9, left: 4, right: 4 }, `${tag}: chip ${chip.label} invisible hitSlop contract`);
+      assert.ok(chip.rect.height + hitSlop.top + hitSlop.bottom >= 44 - 0.1, `${tag}: chip ${chip.label} effective hit height >=44 (${chip.rect.height + hitSlop.top + hitSlop.bottom})`);
+      assert.ok(chip.rect.width + hitSlop.left + hitSlop.right >= 44 - 0.1, `${tag}: chip ${chip.label} effective hit width >=44 (${chip.rect.width + hitSlop.left + hitSlop.right})`);
     }
-    assert.ok(report.collapse.rect.height >= 44 - 0.1, `${tag}: collapse-all real hit height >=44 (${report.collapse.rect.height})`);
-    assert.ok(report.collapse.rect.width >= 44 - 0.1, `${tag}: collapse-all real hit width >=44 (${report.collapse.rect.width})`);
-    assert.ok(report.toolbar.rect.height <= 46, `${tag}: toolbar is exactly one 44px row, not two lines (${report.toolbar.rect.height})`);
+    assert.ok(report.collapse.rect.height >= 24 - 0.1 && report.collapse.rect.height <= 30 + 0.1, `${tag}: collapse-all compact visual height 24..30 (${report.collapse.rect.height})`);
+    assert.ok(report.collapse.rect.width >= 24 - 0.1 && report.collapse.rect.width <= 30 + 0.1, `${tag}: collapse-all compact visual width 24..30 (${report.collapse.rect.width})`);
+    const collapseHitSlop = JSON.parse(report.collapse.hitSlop);
+    assert.deepEqual(collapseHitSlop, { top: 9, bottom: 9, left: 9, right: 9 }, `${tag}: collapse-all invisible hitSlop contract`);
+    assert.ok(report.collapse.rect.height + collapseHitSlop.top + collapseHitSlop.bottom >= 44 - 0.1, `${tag}: collapse-all effective hit height >=44`);
+    assert.ok(report.collapse.rect.width + collapseHitSlop.left + collapseHitSlop.right >= 44 - 0.1, `${tag}: collapse-all effective hit width >=44`);
+    assert.ok(report.toolbar.rect.height >= 24 - 0.1 && report.toolbar.rect.height <= 30 + 0.1, `${tag}: toolbar is exactly one compact 26px row, not two lines (${report.toolbar.rect.height})`);
     assert.equal(report.collapse.label, '全部折叠');
     if (entry.width >= 375) {
       // Standard iPhone 375/390/430: all five chips + collapse button fully visible with ZERO horizontal scroll.
