@@ -26,13 +26,21 @@
 - **`snapshotArray`（r2 历史方案，已由 r3 活数组循环取代，见下）**：`selectedIds/groups/items/actions` 固定单次读取 `.length`（非负安全整数且不超上限）并逐索引各读一次拷贝为 `Object.freeze` 纯数组；客户端零静态 `node:*` import，Node 下经安全可选 `process.getBuiltinModule('node:util').types.isProxy` 对 Proxy 数组入口 fail-closed，浏览器/RN 走单读冻结快照。
 - **真实跨仓 oracle 测试**：删除 r1 手抄 zod schema，新增 `tests/r140-r1-r2-oracle.test.mjs` 检测 `SESSION_WORKBENCH_ROOT` 只读 `session-workbench v0.7.4` + 本仓 `zod 4.6.7` 直接差分，外部检出缺失时全部确定性反例仍断言显式期望；本机 700 例 seeded 合法/变异文档零分歧。文档中私有本机 Node 绝对路径清理为通用 `Node >=22.15.0`/`PATH` 前置说明。r2 红基线 7/7 红 → 修复后 7/7 绿，全套门禁与证据见仓外报告 `report-242-RWS-r140-r2.md`。
 
-### 242-RWS-r140 r3 集中根治三项阻断（2026-12-26，父提交 `0c82be6e` 追加；版本保持 `0.12.9`）
+### 242-RWS-r140 r3 集中根治三项阻断（2026-12-26，父提交 `0c82be6e` 追加；版本保持 `0.12.9`；其中 presence 判定时机已由 r4 后移修正，见下）
 
 - **严格 Unreleased 标题**：`CHANGELOG.md` 第 5 行改为严格独立的 `## Unreleased`（无全角括号后缀、无尾随空格），分支/基线上下文移至其下引用行，r1/r2 变更内容完整保留；`scripts/release.mjs:338` 的 `/^(#{2,3})[ \t]+Unreleased[ \t]*$/mi` 实测命中。
 - **全部 JS Proxy 入口 fail-closed**：`client/session-workbench-choices.ts` 的 `isProxyValue`（Node 经安全可选 `process.getBuiltinModule?.("node:util")?.types?.isProxy`，零静态 `node:*` import）覆盖任意对象与数组 Proxy：完整快照、metadata、doc、cards 容器、卡、group、item、action、submission、resolved、groups/items/actions/selectedIds 数组及嵌套元素一律整档拒收；`util.types.isProxy` 内部槽检测不触发 get/has/ownKeys/描述符/原型 trap，实测矩阵所有 trap 计数为 0。
 - **普通对象 presence 语义镜像 `$ZodObjectJIT`**：7 个 strict object 按 `choices.ts` 字段声明顺序先 `obj[key]` 单读，再对 nonoptional/optional 字段执行 `key in obj`。nonoptional 字段缺失（含返回合法值后自删的 getter，或读取后被删除）立即整档拒收；`.optional()` 字段缺失时按缺省处理并丢弃伪造返回值（即使 getter 返回非法对象也不误报）；`.default(...)` 字段 `mode`/`allowNote` 与 Zod 默认分支一致仅读一次，`undefined` 取默认值、非 `undefined` 仍校验并使用；读取完所有已知字段/嵌套值后仍以 `for...in` 检查未知键。浏览器/RN 无 `node:util` 时同样按此 get→`in` 顺序执行。
 - **普通非 Proxy 数组改回活数组循环，删除 r2 `snapshotArray` 预拷贝**：新增 `validateArrayElements(value,maxItems,minItems,parseElement)` 对齐真实 `$ZodArray` 时序——入口先 `isProxyValue` 拒 Proxy，再读当前 `.length` 校验上限（超限立即拒收、零元素读取）；循环每次实时读取当前 `.length`（超过该数组 `maxItems` 立即硬停拒收，防无界自增 getter 死循环），实时读取 `value[i]` 并立即递归完整校验该元素；`minItems` 在循环后检查。push 非法尾项、替换未访问兄弟、pop/shrink 丢弃未访问非法尾项、grow 产生尾洞、`selectedIds` push 空串等与真实 `session-workbench v0.7.4` + `zod@4.6.7` 逐例一致；校验结果仍冻结，后续 pending/摘要/定时器不再读取活输入。
 - **先红后绿与证据**：在未含 r3 改动的 `0c82be6e` clean archive 上新增 `tests/r140-r3-blockers.test.mjs`（5 条）实测 **0/5 pass → 5/5 pass**；确定性矩阵在有/无真实跨仓检出时均运行，真实 `choices.ts` 差分零分歧，既有 r2 7 条 oracle/700 例 seeded 差分与全套门禁保持通过。日志 `logs/r3-red-baseline.log` 与详版 `report-242-RWS-r140-r3.md`（均仓外不入 Git）。
+
+### 242-RWS-r140 r4 最终封箱：普通对象 presence 判定时机对齐 Zod（2026-12-26，父提交 `0293c3b5` 追加；版本保持 `0.12.9`）
+
+- **唯一必修阻断**：独立审查确认 r3 的严格 `## Unreleased`（保留第 5 行精确独立标题）、全 JS Proxy 15 位置零 trap fail-closed、普通数组活循环全部通过且修复引入 0；r4 仅修正普通对象 `key in obj` 的判定时机。
+- **严格 `$ZodObjectJIT`/`handlePropertyResult` 顺序**：每个非 default 字段 ① 一次 `raw = obj[key]` → ② required 直接完整校验值；optional 当 `raw !== undefined` 先完整解析嵌套对象/数组（嵌套 getter 可在解析期间删除父键）→ ③ 嵌套解析完成后再执行 `present = key in obj`。required `!present` 整档拒收；optional `!present` 丢弃已解析值按缺省处理；present 非法仍拒收、合法则使用解析结果。`mode`/`allowNote` 仍按 Zod defaulted 分支 get 一次、undefined 取默认且不查 presence。
+- **实现**：`client/session-workbench-choices.ts` 删除 r3 的即时 `readRequiredField/readOptionalField`，改为 `parseRequiredField`/`parseOptionalField` 高阶解析助手；required nullable `archivedAt`/`submission` 手动先处理 null/校验 raw 再查 presence；optional nullable `resolved` 先完整解析非空对象再查 final presence；可选对象内层 `parseChoiceResolved` 按 Zod 非 abortEarly 读完 at/reason/note 以采集后续 getter 删除父键的副作用，final absent 时忽略内层 issues 并丢弃已解析值。
+- **7 个指定反例全部落地且真实 oracle 零分歧**：`tests/r140-r4-presence-order.test.mjs`（4 条，fresh fixture / 每 RWS 与 oracle 独立工厂）：① `doc.cards` 卡值 getter 解析中 `delete doc.cards`→count0；② `card.groups` 元素 getter 解析中 `delete card.groups`→0；③ `card.items`→0；④ `card.actions`→0；⑤ `submission.action` getter `delete card.submission`（含 pending 兄弟 b）→整档0；⑥ `selectedIds[0]` getter `delete submission.selectedIds`（含 b）→整档0；⑦ optional `resolved.reason` getter 返回合法 reason 同时 `delete card.resolved`→解析后 `!("resolved" in card)` 丢弃已解析值仍 pending=1。另对拍 optional `raw===undefined` 且 parent key 在/不在、合法 raw 删除、非法 raw/present、非法 raw/absent、嵌套 invalid 当场/较晚内层 getter 删除、present 非法、resolved note 伪造值、required 非法/合法自删等，全部与真实 `session-workbench v0.7.4 + zod@4.6.7` 一致；r1/r2/r3 既有 19 条定向与 r2 700 seeded 差分保持全绿。
+- **先红后绿**：clean `0293c3b5` archive + 最终 r4 测试实测 **0/4 → 4/4**；r4 红基线 `logs/r4-red-baseline.log`、全套门禁与报告 `report-242-RWS-r140-r4.md` 均仓外不入 Git。r3 已通过的 Proxy/活数组/Unicode/cards 等语义未回退。
 
 ## v0.12.9（2026-12-25）
 

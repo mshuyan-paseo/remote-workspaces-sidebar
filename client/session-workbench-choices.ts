@@ -1,32 +1,41 @@
 /**
- * R140 r2+r3 — strict mirror of the stored session-workbench v0.7.4 choices
- * contract (`shared/choices.ts` + zod@4.6.7). Lives under client/ and is
- * bundled into browser / React Native: ZERO imports, in particular no static
- * `node:util` or any other Node builtin.
+ * R140 r2+r3+r4 — strict mirror of the stored session-workbench v0.7.4
+ * choices contract (`shared/choices.ts` + zod@4.6.7). Lives under client/ and
+ * is bundled into browser / React Native: ZERO imports, in particular no
+ * static `node:util` or any other Node builtin.
  *
- * R3 alignment contract:
+ * R4 presence timing (the final alignment with `$ZodObjectJIT` /
+ * `handlePropertyResult`):
+ *   For every non-default strict-object field the order is
+ *     ① raw = input[key] (one live get)
+ *     ② fully parse/validate raw, including all nested object/array getters
+ *        (nested getters may mutate/delete the parent property while parsing)
+ *     ③ present = key in input (only AFTER nested parse completes)
+ *   - required: invalid raw rejects; valid nested result with !present rejects
+ *     the whole document.
+ *   - optional: raw === undefined succeeds as optional-undefined (present or
+ *     absent both default); raw !== undefined is fully parsed first, then if
+ *     !present the parsed value is dropped / absent inner issues ignored as
+ *     absent/default; if present invalid inner rejects and valid inner is used.
+ *   - defaulted (`mode`, `allowNote`): get once, undefined -> default,
+ *     non-undefined validated/used; Zod's defaulted branch never checks `in`.
+ *   This preserves the r3 self-deleting-getter matrices while fixing deferred
+ *   deletions performed by nested value/element getters during recursive parse.
+ *
+ * R3 alignment retained:
  *   - ALL JS Proxies (documents, metadata, cards container, cards, groups,
  *     items, actions, submissions, resolved objects, arrays and the outer
  *     snapshot) are rejected fail-closed BEFORE any trap is touched whenever
  *     the optional Node `process.getBuiltinModule("node:util").types.isProxy`
  *     detector is available.
- *   - Ordinary non-Proxy strict objects mirror Zod 4.6.7 `$ZodObjectJIT`:
- *     fields are read once in `choices.ts` declaration order via `obj[key]`;
- *     required and optional fields then evaluate `key in obj` (presence) after
- *     the read. Nonoptional fields reject when `!(key in obj)`; optional
- *     fields absent from `obj` take the missing path and never trust a forged
- *     returned value; defaulted fields (`mode`, `allowNote`) use Zod default
- *     semantics (get once; undefined -> default). Unknown keys are checked
- *     with `for...in` only after every declared field and nested value was
- *     read, catching inherited unknown keys, Object.prototype pollution and
- *     getters that inject unknown keys while being read.
  *   - Ordinary non-Proxy arrays mirror real Zod `$ZodArray` live loop timing:
- *     entry reads the current `.length` and immediately rejects when it
- *     exceeds maxItems without reading any element; the loop re-reads the
- *     live `.length` on every condition and reads `value[i]` live, recursively
- *     validating that element immediately. The maxItems hard guard stops
- *     unbounded self-growing getters. Validation results are frozen snapshots;
- *     later pending/summary/timer logic never rereads the live input.
+ *     entry reads current `.length` and rejects over maxItems with zero element
+ *     reads; every iteration re-reads live `.length` (maxItems hard guard stops
+ *     unbounded self-growing getters), reads `value[i]` live and immediately
+ *     recursively validates that element; minItems is checked after the loop.
+ *   - Unknown keys are checked via `for...in` only after all declared fields
+ *     and nested values were read (inherited unknown keys, Object.prototype
+ *     pollution, getter-injected unknown keys reject).
  *   - Unicode code point lengths, plain-object record rules (`Reflect.ownKeys`
  *     + propertyIsEnumerable + __proto__ skip + enumerable-symbol reject) and
  *     all field bounds remain aligned with session-workbench v0.7.4 + zod.
@@ -138,7 +147,7 @@ function isPlainObjectRecord(value: unknown): value is Record<PropertyKey, unkno
  * revoked proxy). Node >= 22.15 exposes process.getBuiltinModule without any
  * static import; util.types.isProxy is an internal-slot check and invokes no
  * get/has/ownKeys/getPrototypeOf/apply trap. Browser/RN without that builtin
- * fall back to the explicit get-then-`in` presence semantics below.
+ * fall back to the explicit get -> parse -> `in` semantics below.
  */
 function isProxyValue(value: unknown): boolean {
   const runtime = (globalThis as {
@@ -200,30 +209,50 @@ function hasOnlyEnumerableKnownKeys(record: Record<string, unknown>, allowed: Re
 }
 
 /**
- * Zod `$ZodObjectJIT` field access for a NON-default field: one live get,
- * then `key in input` (presence). Returns null for a nonoptional field that is
- * absent; optional callers inspect `.present` and treat absent as missing
- * without trusting a forged returned value.
+ * R4 exact `$ZodObjectJIT` / `handlePropertyResult` timing for NON-default
+ * fields: ① ONE live `raw = input[key]`; ② fully parse/validate raw, including
+ * all nested object/array getters (which may mutate and delete the parent
+ * key); ③ ONLY THEN evaluate `key in input` for presence.
+ *
+ * Required field: invalid raw rejects; after valid nested parse `!present`
+ * rejects the whole document.
  */
-interface PresentField {
-  readonly present: true;
-  readonly value: unknown;
+function parseRequiredField<T>(
+  input: Record<string, unknown>,
+  key: string,
+  parse: (raw: unknown) => T | null,
+): T | null {
+  const raw = input[key]; // ① raw get once
+  const parsed = parse(raw); // ② full validation, recursively before presence
+  if (parsed === null) return null;
+  if (!(key in input)) return null; // ③ required presence AFTER nested parse
+  return parsed;
 }
-interface OptionalField {
-  readonly present: boolean;
-  readonly value: unknown;
+
+/**
+ * Optional field: raw === undefined takes Zod's optional-undefined success
+ * path (present true or false both normalize to missing/default). For raw
+ * !== undefined the nested parser runs first even if the parent key will be
+ * deleted during that parse. The final presence check then decides:
+ *   - present -> parsed value used; inner issues reject (`parsed === null`);
+ *   - absent -> Zod's optional-in/out branch `if (!issues || present)` ignores
+ *     any inner issues and drops the parsed value, taking default/missing.
+ */
+function parseOptionalField<T>(
+  input: Record<string, unknown>,
+  key: string,
+  parse: (raw: unknown) => T | null,
+): T | null | undefined {
+  const raw = input[key]; // ① raw get once
+  if (raw === undefined) {
+    void (key in input); // ③ presence after inner optional(undefined) success; both paths default
+    return undefined;
+  }
+  const parsed = parse(raw); // ② full nested parse even if parent disappears meanwhile
+  if (!(key in input)) return undefined; // ③ absent: drop parsed value / ignore inner issues
+  return parsed; // present: null means inner invalid -> reject; otherwise use parsed value
 }
-function readRequiredField(input: Record<string, unknown>, key: string): PresentField | null {
-  const value = input[key];
-  if (!(key in input)) return null;
-  return { present: true, value };
-}
-function readOptionalField(input: Record<string, unknown>, key: string): OptionalField {
-  const value = input[key];
-  const present = key in input;
-  if (!present) return { present: false, value: undefined };
-  return { present: true, value };
-}
+
 /** Zod defaulted (`mode`, `allowNote`) branch: get once, undefined -> default, never checks presence. */
 function readDefaultedField(input: Record<string, unknown>, key: string): unknown {
   return input[key];
@@ -268,23 +297,19 @@ function validateArrayElements<T>(
 }
 
 // --- 7 strict objects: fields are read ONE at a time in choices.ts declaration
-// --- order with Zod get-then-presence semantics, validated immediately, stored
-// --- in immutable snapshots; unknown-key for...in runs only after every
-// --- declared field and nested value has been read. Every entry rejects Proxy
-// --- before touching any trap.
+// --- order with Zod get -> full parse -> presence timing, validated into
+// --- immutable snapshots; unknown-key for...in runs only after every declared
+// --- field and nested value has been read. Every entry rejects Proxy first.
 
 function parseChoiceGroup(raw: unknown): ChoicesGroupSnapshot | null {
   if (isProxyValue(raw)) return null;
   if (!isStrictObjectInput(raw)) return null;
   const input = raw;
   // choiceGroupSchema: id, label (both nonoptional)
-  const idField = readRequiredField(input, "id");
-  if (idField === null) return null;
-  const id = idField.value;
-  if (typeof id !== "string" || !CHOICES_ID_RE.test(id)) return null;
-  const labelField = readRequiredField(input, "label");
-  if (labelField === null) return null;
-  const label = trimmedBoundedCodePoints(labelField.value, 1, 80);
+  const id = parseRequiredField(input, "id", (value) =>
+    typeof value === "string" && CHOICES_ID_RE.test(value) ? value : null);
+  if (id === null) return null;
+  const label = parseRequiredField(input, "label", (value) => trimmedBoundedCodePoints(value, 1, 80));
   if (label === null) return null;
   if (!hasOnlyEnumerableKnownKeys(input, CHOICES_GROUP_KEYS)) return null;
   return Object.freeze({ id, label });
@@ -295,46 +320,22 @@ function parseChoiceItem(raw: unknown): ChoicesItemSnapshot | null {
   if (!isStrictObjectInput(raw)) return null;
   const input = raw;
   // choiceItemSchema: id, label, description, recommended, detail, groupId, defaultChecked
-  const idField = readRequiredField(input, "id");
-  if (idField === null) return null;
-  const id = idField.value;
-  if (typeof id !== "string" || !CHOICES_ID_RE.test(id)) return null;
-  const labelField = readRequiredField(input, "label");
-  if (labelField === null) return null;
-  const label = trimmedBoundedCodePoints(labelField.value, 1, 160);
+  const id = parseRequiredField(input, "id", (value) =>
+    typeof value === "string" && CHOICES_ID_RE.test(value) ? value : null);
+  if (id === null) return null;
+  const label = parseRequiredField(input, "label", (value) => trimmedBoundedCodePoints(value, 1, 160));
   if (label === null) return null;
-  const descriptionField = readOptionalField(input, "description");
-  let description: string | undefined;
-  if (descriptionField.present && descriptionField.value !== undefined) {
-    const parsed = trimmedBoundedCodePoints(descriptionField.value, 0, 300);
-    if (parsed === null) return null;
-    description = parsed;
-  }
-  const recommendedField = readOptionalField(input, "recommended");
-  let recommended: boolean | undefined;
-  if (recommendedField.present && recommendedField.value !== undefined) {
-    if (typeof recommendedField.value !== "boolean") return null;
-    recommended = recommendedField.value;
-  }
-  const detailField = readOptionalField(input, "detail");
-  let detail: string | undefined;
-  if (detailField.present && detailField.value !== undefined) {
-    const parsed = trimmedBoundedCodePoints(detailField.value, 0, 600);
-    if (parsed === null) return null;
-    detail = parsed;
-  }
-  const groupIdField = readOptionalField(input, "groupId");
-  let groupId: string | undefined;
-  if (groupIdField.present && groupIdField.value !== undefined) {
-    if (typeof groupIdField.value !== "string" || !CHOICES_ID_RE.test(groupIdField.value)) return null;
-    groupId = groupIdField.value;
-  }
-  const defaultCheckedField = readOptionalField(input, "defaultChecked");
-  let defaultChecked: boolean | undefined;
-  if (defaultCheckedField.present && defaultCheckedField.value !== undefined) {
-    if (typeof defaultCheckedField.value !== "boolean") return null;
-    defaultChecked = defaultCheckedField.value;
-  }
+  const description = parseOptionalField(input, "description", (value) => trimmedBoundedCodePoints(value, 0, 300));
+  if (description === null) return null;
+  const recommended = parseOptionalField(input, "recommended", (value) => typeof value === "boolean" ? value : null);
+  if (recommended === null) return null;
+  const detail = parseOptionalField(input, "detail", (value) => trimmedBoundedCodePoints(value, 0, 600));
+  if (detail === null) return null;
+  const groupId = parseOptionalField(input, "groupId", (value) =>
+    typeof value === "string" && CHOICES_ID_RE.test(value) ? value : null);
+  if (groupId === null) return null;
+  const defaultChecked = parseOptionalField(input, "defaultChecked", (value) => typeof value === "boolean" ? value : null);
+  if (defaultChecked === null) return null;
   if (!hasOnlyEnumerableKnownKeys(input, CHOICES_ITEM_KEYS)) return null;
   return Object.freeze({ id, label, description, recommended, detail, groupId, defaultChecked });
 }
@@ -344,26 +345,16 @@ function parseChoiceAction(raw: unknown): ChoicesActionSnapshot | null {
   if (!isStrictObjectInput(raw)) return null;
   const input = raw;
   // choiceActionSchema: id, label, kind, submitsSelections
-  const idField = readRequiredField(input, "id");
-  if (idField === null) return null;
-  const id = idField.value;
-  if (typeof id !== "string" || !CHOICES_ACTION_ID_RE.test(id)) return null;
-  const labelField = readRequiredField(input, "label");
-  if (labelField === null) return null;
-  const label = trimmedBoundedCodePoints(labelField.value, 1, 40);
+  const id = parseRequiredField(input, "id", (value) =>
+    typeof value === "string" && CHOICES_ACTION_ID_RE.test(value) ? value : null);
+  if (id === null) return null;
+  const label = parseRequiredField(input, "label", (value) => trimmedBoundedCodePoints(value, 1, 40));
   if (label === null) return null;
-  const kindField = readOptionalField(input, "kind");
-  let kind: string | undefined;
-  if (kindField.present && kindField.value !== undefined) {
-    if (typeof kindField.value !== "string" || !CHOICES_ACTION_KINDS.has(kindField.value)) return null;
-    kind = kindField.value;
-  }
-  const submitsField = readOptionalField(input, "submitsSelections");
-  let submitsSelections: boolean | undefined;
-  if (submitsField.present && submitsField.value !== undefined) {
-    if (typeof submitsField.value !== "boolean") return null;
-    submitsSelections = submitsField.value;
-  }
+  const kind = parseOptionalField(input, "kind", (value) =>
+    typeof value === "string" && CHOICES_ACTION_KINDS.has(value) ? value : null);
+  if (kind === null) return null;
+  const submitsSelections = parseOptionalField(input, "submitsSelections", (value) => typeof value === "boolean" ? value : null);
+  if (submitsSelections === null) return null;
   if (!hasOnlyEnumerableKnownKeys(input, CHOICES_ACTION_KEYS)) return null;
   return Object.freeze({ id, label, kind, submitsSelections });
 }
@@ -373,39 +364,22 @@ function parseChoiceSubmission(raw: unknown): ChoicesSubmissionSnapshot | null {
   if (!isStrictObjectInput(raw)) return null;
   const input = raw;
   // choiceSubmissionSchema: action, selectedIds, note, messageId, submittedAt, sendFailed, delivery
-  const actionField = readRequiredField(input, "action");
-  if (actionField === null) return null;
-  const action = boundedCodePoints(actionField.value, 1, 32);
+  const action = parseRequiredField(input, "action", (value) => boundedCodePoints(value, 1, 32));
   if (action === null) return null;
-  const selectedField = readRequiredField(input, "selectedIds");
-  if (selectedField === null) return null;
-  const selectedIds = validateArrayElements(selectedField.value, 50, 0, (rawId) => boundedCodePoints(rawId, 1, 32));
+  const selectedIds = parseRequiredField(input, "selectedIds", (value) =>
+    validateArrayElements(value, 50, 0, (rawId) => boundedCodePoints(rawId, 1, 32)));
   if (selectedIds === null) return null;
-  const noteField = readOptionalField(input, "note");
-  let note: string | undefined;
-  if (noteField.present && noteField.value !== undefined) {
-    const parsed = boundedCodePoints(noteField.value, 1, 4000);
-    if (parsed === null) return null;
-    note = parsed;
-  }
-  const messageField = readRequiredField(input, "messageId");
-  if (messageField === null) return null;
-  const messageId = boundedCodePoints(messageField.value, 1, 256);
+  const note = parseOptionalField(input, "note", (value) => boundedCodePoints(value, 1, 4000));
+  if (note === null) return null;
+  const messageId = parseRequiredField(input, "messageId", (value) => boundedCodePoints(value, 1, 256));
   if (messageId === null) return null;
-  const submittedField = readRequiredField(input, "submittedAt");
-  if (submittedField === null) return null;
-  if (!isChoicesInt(submittedField.value, 0)) return null;
-  const submittedAt = submittedField.value;
-  const failedField = readRequiredField(input, "sendFailed");
-  if (failedField === null) return null;
-  if (typeof failedField.value !== "boolean") return null;
-  const sendFailed = failedField.value;
-  const deliveryField = readOptionalField(input, "delivery");
-  let delivery: string | undefined;
-  if (deliveryField.present && deliveryField.value !== undefined) {
-    if (typeof deliveryField.value !== "string" || !CHOICES_DELIVERY_STATES.has(deliveryField.value)) return null;
-    delivery = deliveryField.value;
-  }
+  const submittedAt = parseRequiredField(input, "submittedAt", (value) => isChoicesInt(value, 0) ? value : null);
+  if (submittedAt === null) return null;
+  const sendFailed = parseRequiredField(input, "sendFailed", (value) => typeof value === "boolean" ? value : null);
+  if (sendFailed === null) return null;
+  const delivery = parseOptionalField(input, "delivery", (value) =>
+    typeof value === "string" && CHOICES_DELIVERY_STATES.has(value) ? value : null);
+  if (delivery === null) return null;
   if (!hasOnlyEnumerableKnownKeys(input, CHOICES_SUBMISSION_KEYS)) return null;
   // superRefine: explicit delivery and sendFailed must agree (snapshot locals only).
   if (delivery !== undefined && sendFailed !== (delivery === "failed")) return null;
@@ -417,24 +391,25 @@ function parseChoiceResolved(raw: unknown): ChoicesResolvedSnapshot | null {
   // Zod object input rejects arrays even when they carry own at/reason props.
   if (!isStrictObjectInput(raw)) return null;
   const input = raw;
-  // choiceResolvedSchema: at, reason, note
-  const atField = readRequiredField(input, "at");
-  if (atField === null) return null;
-  if (!isChoicesInt(atField.value, 0)) return null;
-  const at = atField.value;
-  const reasonField = readRequiredField(input, "reason");
-  if (reasonField === null) return null;
-  if (typeof reasonField.value !== "string" || !CHOICES_RESOLVE_REASONS.has(reasonField.value)) return null;
-  const reason = reasonField.value;
-  const noteField = readOptionalField(input, "note");
-  let note: string | undefined;
-  if (noteField.present && noteField.value !== undefined) {
-    const parsed = boundedCodePoints(noteField.value, 1, 300);
-    if (parsed === null) return null;
-    note = parsed;
-  }
-  if (!hasOnlyEnumerableKnownKeys(input, CHOICES_RESOLVED_KEYS)) return null;
-  return Object.freeze({ at, reason, note });
+  // choiceResolvedSchema: at, reason, note. This is the only optional parent
+  // that can contain an object: Zod JIT keeps reading later fields even after
+  // an earlier field produced issues (abortEarly is false). Those later
+  // getters may delete the optional parent `card.resolved`; the outer
+  // optional check then sees the key absent and ignores all inner issues.
+  // Therefore read/validate every inner field in order without early return,
+  // and report invalid only after all nested side effects had their chance.
+  const rawAt = input["at"];
+  const parsedAt = isChoicesInt(rawAt, 0) ? rawAt : null;
+  const atPresent = "at" in input;
+  const atValid = parsedAt !== null && atPresent;
+  const rawReason = input["reason"];
+  const parsedReason = typeof rawReason === "string" && CHOICES_RESOLVE_REASONS.has(rawReason) ? rawReason : null;
+  const reasonPresent = "reason" in input;
+  const reasonValid = parsedReason !== null && reasonPresent;
+  const note = parseOptionalField(input, "note", (value) => boundedCodePoints(value, 1, 300));
+  const knownKeysOnly = hasOnlyEnumerableKnownKeys(input, CHOICES_RESOLVED_KEYS);
+  if (!atValid || !reasonValid || note === null || !knownKeysOnly) return null;
+  return Object.freeze({ at: parsedAt as number, reason: parsedReason as string, note });
 }
 
 function parseStoredChoiceCard(raw: unknown): StoredChoiceCardSnapshot | null {
@@ -444,32 +419,16 @@ function parseStoredChoiceCard(raw: unknown): StoredChoiceCardSnapshot | null {
   // storedChoiceCardSchema declaration order:
   // cardId, inputKey, title, hint, detail, mode, allowNote, notePlaceholder, noteRequired,
   // groups, items, actions, createdAt, expiresAt, submission, resolved
-  const cardIdField = readRequiredField(input, "cardId");
-  if (cardIdField === null) return null;
-  const cardId = boundedCodePoints(cardIdField.value, 1, 64);
+  const cardId = parseRequiredField(input, "cardId", (value) => boundedCodePoints(value, 1, 64));
   if (cardId === null) return null;
-  const inputKeyField = readRequiredField(input, "inputKey");
-  if (inputKeyField === null) return null;
-  const inputKey = boundedCodePoints(inputKeyField.value, 1, 8000);
+  const inputKey = parseRequiredField(input, "inputKey", (value) => boundedCodePoints(value, 1, 8000));
   if (inputKey === null) return null;
-  const titleField = readRequiredField(input, "title");
-  if (titleField === null) return null;
-  const title = boundedCodePoints(titleField.value, 1, 120);
+  const title = parseRequiredField(input, "title", (value) => boundedCodePoints(value, 1, 120));
   if (title === null) return null;
-  const hintField = readOptionalField(input, "hint");
-  let hint: string | undefined;
-  if (hintField.present && hintField.value !== undefined) {
-    const parsed = boundedCodePoints(hintField.value, 0, 300);
-    if (parsed === null) return null;
-    hint = parsed;
-  }
-  const detailField = readOptionalField(input, "detail");
-  let detail: string | undefined;
-  if (detailField.present && detailField.value !== undefined) {
-    const parsed = boundedCodePoints(detailField.value, 0, 2000);
-    if (parsed === null) return null;
-    detail = parsed;
-  }
+  const hint = parseOptionalField(input, "hint", (value) => boundedCodePoints(value, 0, 300));
+  if (hint === null) return null;
+  const detail = parseOptionalField(input, "detail", (value) => boundedCodePoints(value, 0, 2000));
+  if (detail === null) return null;
   // mode/allowNote are .default(...) fields: Zod JIT reads once and applies
   // the default when the read value is undefined; it does not check presence.
   const modeRaw = readDefaultedField(input, "mode");
@@ -486,54 +445,45 @@ function parseStoredChoiceCard(raw: unknown): StoredChoiceCardSnapshot | null {
     if (typeof allowNoteRaw !== "boolean") return null;
     allowNote = allowNoteRaw;
   }
-  const notePlaceholderField = readOptionalField(input, "notePlaceholder");
-  let notePlaceholder: string | undefined;
-  if (notePlaceholderField.present && notePlaceholderField.value !== undefined) {
-    const parsed = boundedCodePoints(notePlaceholderField.value, 0, 200);
-    if (parsed === null) return null;
-    notePlaceholder = parsed;
-  }
-  const noteRequiredField = readOptionalField(input, "noteRequired");
-  let noteRequired: boolean | undefined;
-  if (noteRequiredField.present && noteRequiredField.value !== undefined) {
-    if (typeof noteRequiredField.value !== "boolean") return null;
-    noteRequired = noteRequiredField.value;
-  }
-  const groupsField = readRequiredField(input, "groups");
-  if (groupsField === null) return null;
-  const groups = validateArrayElements(groupsField.value, 8, 0, parseChoiceGroup);
+  const notePlaceholder = parseOptionalField(input, "notePlaceholder", (value) => boundedCodePoints(value, 0, 200));
+  if (notePlaceholder === null) return null;
+  const noteRequired = parseOptionalField(input, "noteRequired", (value) => typeof value === "boolean" ? value : null);
+  if (noteRequired === null) return null;
+  const groups = parseRequiredField(input, "groups", (value) => validateArrayElements(value, 8, 0, parseChoiceGroup));
   if (groups === null) return null;
-  const itemsField = readRequiredField(input, "items");
-  if (itemsField === null) return null;
-  const items = validateArrayElements(itemsField.value, 50, 0, parseChoiceItem);
+  const items = parseRequiredField(input, "items", (value) => validateArrayElements(value, 50, 0, parseChoiceItem));
   if (items === null) return null;
-  const actionsField = readRequiredField(input, "actions");
-  if (actionsField === null) return null;
-  const actions = validateArrayElements(actionsField.value, 4, 1, parseChoiceAction);
+  const actions = parseRequiredField(input, "actions", (value) => validateArrayElements(value, 4, 1, parseChoiceAction));
   if (actions === null) return null;
-  const createdField = readRequiredField(input, "createdAt");
-  if (createdField === null) return null;
-  if (!isChoicesInt(createdField.value, 0)) return null;
-  const createdAt = createdField.value;
-  const expiresField = readRequiredField(input, "expiresAt");
-  if (expiresField === null) return null;
-  if (!isChoicesInt(expiresField.value, 0)) return null;
-  const expiresAt = expiresField.value;
-  const submissionField = readRequiredField(input, "submission");
-  if (submissionField === null) return null;
+  const createdAt = parseRequiredField(input, "createdAt", (value) => isChoicesInt(value, 0) ? value : null);
+  if (createdAt === null) return null;
+  const expiresAt = parseRequiredField(input, "expiresAt", (value) => isChoicesInt(value, 0) ? value : null);
+  if (expiresAt === null) return null;
+  // Required nullable submission: raw null/invalid/valid is decided first,
+  // then presence is checked AFTER parsing the valid nested submission.
+  const rawSubmission = input["submission"];
   let submission: ChoicesSubmissionSnapshot | null;
-  if (submissionField.value === null) submission = null;
+  if (rawSubmission === null) submission = null;
   else {
-    const parsed = parseChoiceSubmission(submissionField.value);
+    const parsed = parseChoiceSubmission(rawSubmission);
     if (parsed === null) return null;
     submission = parsed;
   }
-  const resolvedField = readOptionalField(input, "resolved");
+  if (!("submission" in input)) return null;
+  // Optional nullable resolved: raw undefined/null succeed as optional default;
+  // non-null raw is fully parsed BEFORE final presence. If the parent key was
+  // deleted during that nested parse, drop the parsed value/inner issues and
+  // treat resolved as absent; if still present, invalid rejects and valid is used.
+  const rawResolved = input["resolved"];
   let resolved: ChoicesResolvedSnapshot | null = null;
-  if (resolvedField.present && resolvedField.value !== undefined && resolvedField.value !== null) {
-    const parsed = parseChoiceResolved(resolvedField.value);
-    if (parsed === null) return null;
-    resolved = parsed;
+  if (rawResolved !== undefined && rawResolved !== null) {
+    const parsed = parseChoiceResolved(rawResolved);
+    if ("resolved" in input) {
+      if (parsed === null) return null;
+      resolved = parsed;
+    }
+  } else {
+    void ("resolved" in input);
   }
   if (!hasOnlyEnumerableKnownKeys(input, CHOICES_CARD_KEYS)) return null;
   return Object.freeze({
@@ -582,27 +532,24 @@ function parseChoicesDoc(raw: unknown): ChoicesDocSnapshot | null {
   if (!isStrictObjectInput(raw)) return null;
   const input = raw;
   // choicesDocSchema declaration order: version, agentId, nextSeq, archivedAt, updatedAt, cards
-  const versionField = readRequiredField(input, "version");
-  if (versionField === null || versionField.value !== 1) return null;
-  const agentField = readRequiredField(input, "agentId");
-  if (agentField === null) return null;
-  const agentId = boundedCodePoints(agentField.value, 1, 256);
+  const version = parseRequiredField(input, "version", (value) => value === 1 ? 1 : null);
+  if (version === null) return null;
+  const agentId = parseRequiredField(input, "agentId", (value) => boundedCodePoints(value, 1, 256));
   if (agentId === null) return null;
-  const nextSeqField = readRequiredField(input, "nextSeq");
-  if (nextSeqField === null) return null;
-  if (!isChoicesInt(nextSeqField.value, 1)) return null;
-  const nextSeq = nextSeqField.value;
-  const archivedField = readRequiredField(input, "archivedAt");
-  if (archivedField === null) return null;
-  if (archivedField.value !== null && !isChoicesInt(archivedField.value, 0)) return null;
-  const archivedAt = archivedField.value;
-  const updatedField = readRequiredField(input, "updatedAt");
-  if (updatedField === null) return null;
-  if (!isChoicesInt(updatedField.value, 0)) return null;
-  const updatedAt = updatedField.value;
-  const cardsField = readRequiredField(input, "cards");
-  if (cardsField === null) return null;
-  const cards = parseCardsRecord(cardsField.value);
+  const nextSeq = parseRequiredField(input, "nextSeq", (value) => isChoicesInt(value, 1) ? value : null);
+  if (nextSeq === null) return null;
+  // Required nullable archivedAt: value validation/null handling first, presence after.
+  const rawArchivedAt = input["archivedAt"];
+  let archivedAt: number | null;
+  if (rawArchivedAt === null) archivedAt = null;
+  else if (isChoicesInt(rawArchivedAt, 0)) archivedAt = rawArchivedAt;
+  else return null;
+  if (!("archivedAt" in input)) return null;
+  const updatedAt = parseRequiredField(input, "updatedAt", (value) => isChoicesInt(value, 0) ? value : null);
+  if (updatedAt === null) return null;
+  // Required cards: parse every card (and nested getters) first; only then is
+  // `"cards" in doc` checked, so a nested getter deleting doc.cards rejects all.
+  const cards = parseRequiredField(input, "cards", (value) => parseCardsRecord(value));
   if (cards === null) return null;
   if (!hasOnlyEnumerableKnownKeys(input, CHOICES_DOC_KEYS)) return null;
   return Object.freeze({ version: 1, agentId, nextSeq, archivedAt, updatedAt, cards });
