@@ -76,7 +76,8 @@ function assertValidEverywhere(raw, expected, label) {
 
 function paddedDoc(targetBytes, fill = "x") {
   const raw = byId("orange-1");
-  raw.topics["qa-1"].padding = "";
+  // R145 r2 strict topics: only the 13 schema keys are allowed. title is an allowed string carrier.
+  raw.topics["qa-1"].title = "";
   const base = jsonBytes(raw);
   const remaining = targetBytes - base;
   assert.ok(remaining >= 0, `base document (${base}B) fits target ${targetBytes}`);
@@ -87,7 +88,7 @@ function paddedDoc(targetBytes, fill = "x") {
     const count = Math.floor(remaining / width);
     padding = fill.repeat(count) + "x".repeat(remaining - count * width);
   }
-  raw.topics["qa-1"].padding = padding;
+  raw.topics["qa-1"].title = padding;
   assert.equal(jsonBytes(raw), targetBytes, "fixture reaches exact UTF-8 JSON byte target");
   return raw;
 }
@@ -101,7 +102,7 @@ test("R147-04: QA doc UTF-8 budget 65536 accepted, 65537 and 73,309 rejected ide
   const oneOver = paddedDoc(65537);
   assertInvalidEverywhere(oneOver, "65537B one byte over");
   const raw = byId("orange-1");
-  raw.topics["qa-1"].padding = "x".repeat(70 * 1024);
+  raw.topics["qa-1"].title = "x".repeat(70 * 1024);
   assert.ok(jsonBytes(raw) > 70000, `70KiB padding document is oversized (${jsonBytes(raw)}B)`);
   assertInvalidEverywhere(raw, "70KiB padding oversized");
   // Multi-byte UTF-8 exact boundary (CJK 3 bytes + ASCII remainder) accepted; one more ASCII byte rejected.
@@ -114,7 +115,7 @@ test("R147-04: QA doc UTF-8 budget 65536 accepted, 65537 and 73,309 rejected ide
   // Oversized accessor/Proxy payloads are rejected by descriptor validation with zero execution/traps.
   let touched = 0;
   const getterDoc = byId("orange-1");
-  Object.defineProperty(getterDoc.topics["qa-1"], "padding", { enumerable: true, configurable: true, get() { touched += 1; return "x".repeat(70 * 1024); } });
+  Object.defineProperty(getterDoc.topics["qa-1"], "title", { enumerable: true, configurable: true, get() { touched += 1; return "x".repeat(70 * 1024); } });
   assert.equal(qa.projectQaReview(getterDoc, AGENT, NOW), null, "getter-bearing oversized topic rejected without measuring through getter");
   assert.equal(qa.summarizeWorkbenchReview(light(getterDoc)), null);
   const getterWire = wireOf(getterDoc);
@@ -272,7 +273,7 @@ test("R147-04 toJSON guard: byte accounting is pure RFC8259 UTF-8 math with ZERO
     const fixture = JSON.parse(readFileSync(fileURLToPath(${JSON.stringify(new URL("./fixtures/qa-canonical-vectors.json", import.meta.url).href)}), "utf8"));
     const raw = structuredClone(fixture.vectors.find((v) => v.id === "orange-1").raw);
     const over = structuredClone(raw);
-    over.topics["qa-1"].padding = "x".repeat(70 * 1024);
+    over.topics["qa-1"].title = "x".repeat(70 * 1024);
     let getterCalls = 0;
     const prototypes = [Object.prototype, Array.prototype, String.prototype, Number.prototype, Boolean.prototype];
     for (const proto of prototypes) {
@@ -299,12 +300,13 @@ test("R147-04 RFC8259 escaping precision: pure byte accumulator matches native c
   function build(target) {
     const raw = byId("orange-1");
     const topic = raw.topics["qa-1"];
-    topic.padding = "";
-    topic.numProbe = [-0, 0.5, -12.75, 1e21, 1e-7, -1.25e-8, Number.MAX_SAFE_INTEGER];
+    topic.title = "";
+    // turnIds is a present schema key whose values the consumer envelope only shape-checks; use it as the number probe carrier.
+    topic.turnIds = [-0, 0.5, -12.75, 1e21, 1e-7, -1.25e-8, Number.MAX_SAFE_INTEGER];
     const base = jsonBytes(raw);
     const remaining = target - base;
     const count = Math.floor(remaining / encodedPrefixBytes);
-    topic.padding = prefix.repeat(count) + "x".repeat(remaining - count * encodedPrefixBytes);
+    topic.title = prefix.repeat(count) + "x".repeat(remaining - count * encodedPrefixBytes);
     assert.equal(jsonBytes(raw), target, `native UTF-8 oracle agrees target ${target}`);
     return raw;
   }

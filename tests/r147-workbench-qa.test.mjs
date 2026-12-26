@@ -389,18 +389,18 @@ test("R147 QA v1: top-level strict fields — version/agentId/revision/nextSeq/a
   for (const [name, docValue] of invalidTop) {
     assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata: withQa(docValue) }), NOW), false, `${name} fails closed`);
   }
-  // R145 oracle: consumer projection accepts pure JSON topics arrays/records;
-  // live awaiting/unread fields drive the result even when the private full-document
-  // schema would reject the topics body (title >48 code points, revision above maxTopicSeq,
-  // duplicate cardBindings.cardId, >30 active topics, secret bodies, …).
-  for (const topics of [
-    [{ topicId: "qa-1", title: "私有标题", messages: [{ role: "assistant", text: "SECRET_BODY" }], unreadAssistant: true, awaiting: null }],
-    { "qa-1": { topicId: "qa-1", title: "t", tags: ["a"], unreadAssistant: true, awaiting: null } },
-  ]) {
-    const a = completeAgent("a1", { metadata: withQa(qaDoc({ topics, review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true })] }) })) });
-    assert.equal(official.hasWorkbenchReview(a, NOW), true, "valid plain-JSON topics projection accepted");
-  }
-  const emptyTopicsDoc = qaDoc({ topics: [], review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true })] }) });
+  // R145 r2: topics must be a strict plain record with the exact 13-key topic
+  // shape; arrays and private extra fields are rejected fail-closed.
+  const pureRecordTopics = buildTopicsFromReview(qaReview({ items: [qaItem("qa-1", { unreadAssistant: true })] }));
+  const pureRecordAgent = completeAgent("a1", { metadata: withQa(qaDoc({ topics: pureRecordTopics, review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true })] }) })) });
+  assert.equal(official.hasWorkbenchReview(pureRecordAgent, NOW), true, "strict plain topics record with all 13 keys accepted");
+  const arrayTopicsDoc = qaDoc({ topics: [pureRecordTopics["qa-1"]], review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true })] }) });
+  assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata: withQa(arrayTopicsDoc) }), NOW), false, "topics array [topic] rejected fail-closed");
+  assert.equal(qa.projectQaReview(arrayTopicsDoc, "a1", NOW), null, "topics array is not a valid envelope record");
+  // R145 oracle: live awaiting/unread fields still drive the result even when the
+  // private full-document schema would reject allowed structural fields (title >48
+  // code points, revision above maxTopicSeq, duplicate cardBindings.cardId, >30 active).
+  const emptyTopicsDoc = qaDoc({ topics: {}, review: qaReview({ items: [qaItem("qa-1", { unreadAssistant: true })] }) });
   assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata: withQa(emptyTopicsDoc) }), NOW), false, "R145 oracle derives from topics, not stored review.items: empty topics means not actionable");
   assert.deepEqual({ ...qa.projectQaReview(emptyTopicsDoc, "a1", NOW) }, { actionable: false, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, alertRevision: 3 });
   const relaxedFullSchemaTopics = {
@@ -658,7 +658,14 @@ test("R147 legacy fallback: absent new key reads R140 strict choices + R122 qa-a
 // R147.3 light wire summary + strict decode + decorate promotion
 // ---------------------------------------------------------------------------
 test("R147 light wire: encodeSessionGroup emits only {source, items:[{unreadAssistant,awaitingExpiresAt}]} — no topicId/title/body/card payload — and qa-v1 empty is explicit authority", () => {
-  const secretTopic = [{ topicId: "qa-1", title: "绝密标题", body: "SECRET_BODY_TEXT", card: { title: "SECRET_CARD" }, unreadAssistant: true, awaiting: { cardIds: ["c-1"], expiresAt: NOW + 2000 } }];
+  const secretTopic = {
+    "qa-1": {
+      topicId: "qa-1", seq: 1, title: "绝密标题 SECRET_BODY_TEXT", createdAt: NOW - 5000, updatedAt: NOW - 1000, settledAt: null,
+      revision: 1, unreadAssistant: true, awaiting: { cardIds: ["c-1"], expiresAt: NOW + 2000 },
+      turnCount: 1, turnIds: ["turn-1"], lastAssistantTurnId: "turn-1",
+      cardBindings: [{ cardId: "c-1", callId: "SECRET_CARD", turnId: "turn-1", attachedAt: NOW - 2000 }],
+    },
+  };
   const doc = qaDoc({
     topics: secretTopic,
     review: qaReview({
@@ -684,7 +691,7 @@ test("R147 light wire: encodeSessionGroup emits only {source, items:[{unreadAssi
   for (const item of wire.workbenchReview.items) assert.deepEqual(Object.keys(item).sort(), ["awaitingExpiresAt", "unreadAssistant"]);
   assert.equal(official.hasWorkbenchReview(completeAgent("a1", { metadata }), NOW), true);
 
-  const emptyDoc = qaDoc({ review: qaReview({ items: [] }), topics: [] });
+  const emptyDoc = qaDoc({ review: qaReview({ items: [] }), topics: {} });
   const emptyWire = JSON.parse(sessionModel.encodeSessionGroup(lightAgent("h1", "w1", "a1", { metadata: withQa(emptyDoc, { [CHOICES_KEY]: legacyChoicesDoc() }) })).title);
   assert.deepEqual(emptyWire.workbenchReview, { source: "qa-v1", items: [] }, "valid empty QA v1 is explicit authoritative empty");
   assert.equal(emptyWire.pendingChoices, undefined);

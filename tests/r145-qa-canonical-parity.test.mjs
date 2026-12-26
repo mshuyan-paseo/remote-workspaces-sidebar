@@ -2,15 +2,15 @@
  * R145 ↔ R147 cross-repo parity lock.
  *
  * Real authority: session-workbench feat/r145-qa-v3-panel @
- *   166c0a3d0ac4beae3f9dc37399666921cb4eb440
+ *   ffd733b3e22789c8aed692d761ad6f8562e33674 (R145 r2)
  *   shared/qa-contract.ts#projectQaReview + tests/fixtures/qa-canonical-vectors.json
  *
  * The fixture is copied byte-for-byte from that commit; its sha256 digest locks
  * the payload. Our descriptor-only mirror must match projectQaReview on all
- * 17 vectors × every time boundary = 34/34 semantic cases, including the real
- * oracle's envelope-only validation (emoji title 49 / 31 active topics still
- * project from topics; archived/invalid/Proxy return null) and live derivation
- * from topics at arbitrary `now` rather than trusting stored review.items.
+ * 25 vectors × every time boundary = 42/42 semantic cases, including R145 r2's
+ * strict topics envelope shapes (plain record only, exactly 13 topic keys,
+ * topicId===key, awaiting/cardBindings exact shapes, valid unique cardIds) and
+ * live derivation from topics at arbitrary `now` rather than stored review.items.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -46,21 +46,35 @@ const expectedStatus = (expected) => expected === null || !expected.actionable
   ? { actionable: false, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null }
   : { actionable: true, pendingCount: expected.pendingCount, unreadCount: expected.unreadCount, actionableCount: expected.actionableCount, earliestExpiresAt: expected.earliestExpiresAt };
 
-test("R145 canonical parity: real fixture digest + 34/34 exact projectQaReview matches across complete, status, light summary/wire/decode/decorate (Proxy/getter fail-closed zero traps)", () => {
+test("R145 canonical parity: real fixture digest + 42/42 exact projectQaReview matches across complete, status, light summary/wire/decode/decorate + 4/4 legacy samples", () => {
   const { digest, ...payload } = fixture;
   assert.equal(`sha256:${createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex")}`, digest, "copied upstream canonical fixture digest matches its payload");
+  assert.equal(digest, "sha256:f0a507ff2e7f5dd1b3aa9ae8e81ab271a5c92da2e696a0abc4f3d03922161228", "fixture is locked to R145 r2 ffd733b3 digest");
   assert.equal(fixture.schemaVersion, 1);
   assert.equal(fixture.qaMetadataKey, QA_KEY);
-  assert.equal(fixture.vectors.length, 17);
-  assert.equal(fixture.vectors.reduce((sum, vector) => sum + vector.cases.length, 0), 34);
+  assert.equal(fixture.vectors.length, 25);
+  assert.equal(fixture.vectors.reduce((sum, vector) => sum + vector.cases.length, 0), 42);
   let checked = 0;
   for (const vector of fixture.vectors) {
     for (const item of vector.cases) {
       checked += 1;
-      const raw = vector.proxy ? proxied(structuredClone(vector.raw)) : structuredClone(vector.raw);
+      let raw = structuredClone(vector.raw);
+      let getterHits = 0;
+      if (vector.proxy) raw = proxied(raw);
+      if (vector.getter) {
+        const target = raw;
+        raw = { ...target, get review() { getterHits += 1; return target.review; } };
+      }
+      if (vector.customPrototype) raw = Object.assign(Object.create({ inherited: true }), raw);
+      if (vector.symbolKey) {
+        const withSymbol = { ...raw };
+        withSymbol[Symbol("hidden")] = 1;
+        raw = withSymbol;
+      }
       let actual = null;
       assert.doesNotThrow(() => { actual = qa.projectQaReview(raw, EXPECTED_AGENT, item.now); }, `${vector.id}@${item.now}: never throws`);
       assert.deepEqual(actual, item.expected, `${vector.id}@${item.now}: exact projectQaReview oracle parity incl alertRevision`);
+      if (vector.getter) assert.equal(getterHits, 0, `${vector.id}@${item.now}: accessor never invoked`);
 
       // Complete-snapshot path consumes the same projection.
       const hasQaKey = vector.raw !== null;
@@ -87,12 +101,25 @@ test("R145 canonical parity: real fixture digest + 34/34 exact projectQaReview m
       assert.equal(row.workbenchReviewStatus, undefined, `${vector.id}@${item.now}: encoder never emits an invalid sentinel`);
       assert.equal(sessionModel.sessionStateBucket(sessionModel.decorateSessionStates([row], null, null, item.now)[0]),
         item.expected?.actionable ? "needs_input" : "running", `${vector.id}@${item.now}: light promotion parity`);
+      assert.equal(getterHits, 0, `${vector.id}@${item.now}: zero side effects across complete/light paths`);
     }
   }
-  assert.equal(checked, 34, "17 canonical vectors × all 34 time/edge cases");
+  assert.equal(checked, 42, "25 canonical vectors × all 42 time/edge cases");
+
+  // R145 r2 legacy samples: absent new key keeps read-only legacy compatibility; 4/4 boolean semantics match the real fixture.
+  assert.equal(fixture.legacySamples.length, 4);
+  for (const sample of fixture.legacySamples) {
+    const metadata = {};
+    if (sample.choicesDoc !== null) metadata["session-workbench-choices"] = structuredClone(sample.choicesDoc);
+    if (sample.qaAnswersDoc !== null) metadata["session-workbench-qa-answers"] = structuredClone(sample.qaAnswersDoc);
+    const status = official.workbenchReviewStatus({ id: EXPECTED_AGENT, status: "running", updatedAt: iso(sample.now), archivedAt: null, metadata }, sample.now);
+    assert.equal(status.pendingCount > 0, sample.expected.choicesWaiting, `${sample.id}: legacy choices awaiting matches real sample`);
+    assert.equal(status.unreadCount > 0, sample.expected.qaAnswersUnread, `${sample.id}: legacy qa-answers unread matches real sample`);
+    assert.equal(status.actionable, sample.expected.choicesWaiting || sample.expected.qaAnswersUnread, `${sample.id}: legacy actionable matches`);
+  }
 });
 
-test("R145 drift probes: live topics derivation beats stale/mismatched review.items; relaxed private-schema topic violations remain accepted; archived fails closed in complete + wire", () => {
+test("R145 r2 drift probes: live topics derivation beats stale/mismatched review.items; private-schema numeric/revision/cardBinding duplicate violations still accepted; archived fails closed in complete + wire", () => {
   const byId = new Map(fixture.vectors.map((vector) => [vector.id, vector.raw]));
   // malformed-review-counts: envelope arithmetic mismatch -> null, never promotes.
   const malformed = byId.get("malformed-review-counts");

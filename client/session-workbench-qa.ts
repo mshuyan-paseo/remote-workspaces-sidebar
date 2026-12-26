@@ -711,58 +711,112 @@ function parseQaAgentId(value: unknown): string | null {
   return value;
 }
 
-function parseProjectionTopic(raw: unknown): QaProjectionTopic | null {
+const QA_TOPIC_REQUIRED_KEYS: readonly string[] = Object.freeze([
+  "topicId", "seq", "title", "createdAt", "updatedAt", "settledAt", "revision", "unreadAssistant",
+  "awaiting", "turnCount", "turnIds", "lastAssistantTurnId", "cardBindings",
+]);
+const QA_TOPIC_KEY_SET: ReadonlySet<string> = new Set(QA_TOPIC_REQUIRED_KEYS);
+const QA_AWAITING_KEY_SET: ReadonlySet<string> = new Set(["cardIds", "expiresAt"]);
+const QA_BINDING_KEY_SET: ReadonlySet<string> = new Set(["cardId", "callId", "turnId", "attachedAt"]);
+const QA_CARD_ID_RE = /^c-[1-9]\d{0,8}$/;
+const QA_MAX_AWAITING_CARDS_PER_TOPIC = 8;
+
+/** Snapshot a strict plain object whose own keys must equal an exact allowed set (all own enumerable data). */
+function snapshotExactOwnKeys(raw: unknown, allowed: ReadonlySet<string>, expectedCount: number): Map<string, unknown> | null {
   if (!isStrictPlainObject(raw)) return null;
-  const unreadDescriptor = Object.getOwnPropertyDescriptor(raw, "unreadAssistant");
-  const awaitingDescriptor = Object.getOwnPropertyDescriptor(raw, "awaiting");
-  if (!unreadDescriptor || !awaitingDescriptor) return null;
-  if (!("value" in unreadDescriptor) || !("value" in awaitingDescriptor)) return null;
-  if (unreadDescriptor.get !== undefined || unreadDescriptor.set !== undefined) return null;
-  if (awaitingDescriptor.get !== undefined || awaitingDescriptor.set !== undefined) return null;
-  if (typeof unreadDescriptor.value !== "boolean") return null;
+  const keys = Reflect.ownKeys(raw);
+  if (keys.length !== expectedCount) return null;
+  const fields = new Map<string, unknown>();
+  for (const key of keys) {
+    if (typeof key !== "string" || !allowed.has(key)) return null;
+    const descriptor = Object.getOwnPropertyDescriptor(raw, key);
+    if (!descriptor || !("value" in descriptor)) return null;
+    if (descriptor.get !== undefined || descriptor.set !== undefined || descriptor.enumerable !== true) return null;
+    fields.set(key, descriptor.value);
+  }
+  for (const key of allowed) if (!fields.has(key)) return null;
+  return fields;
+}
+
+function parseAwaitingCardIds(raw: unknown): boolean {
+  // Exact pure array, dense own data indices, max 8 (R145 r2 maxAwaitingCardsPerTopic).
+  const ids = snapshotStrictArray(raw, QA_MAX_AWAITING_CARDS_PER_TOPIC);
+  if (ids === null || ids.length < 1) return false;
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (typeof id !== "string" || !QA_CARD_ID_RE.test(id) || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
+}
+
+function isBindingShape(raw: unknown): boolean {
+  if (!isStrictPlainObject(raw)) return false;
+  const keys = Reflect.ownKeys(raw);
+  if (keys.length !== QA_BINDING_KEY_SET.size) return false;
+  for (const key of keys) {
+    if (typeof key !== "string" || !QA_BINDING_KEY_SET.has(key)) return false;
+    const descriptor = Object.getOwnPropertyDescriptor(raw, key);
+    if (!descriptor || !("value" in descriptor)) return false;
+    if (descriptor.get !== undefined || descriptor.set !== undefined || descriptor.enumerable !== true) return false;
+  }
+  return true;
+}
+
+/**
+ * R145 r2 ffd733b3 strict consumer topics envelope (real
+ * reviewTopicsEnvelopeIsWellFormed + hardened awaiting.cardIds/descriptors):
+ * exactly the 13 qaTopicSchema keys, no private/unknown/missing key,
+ * topicId===map key, awaiting null or exact {cardIds:1..8 unique c-N, expiresAt:
+ * safeNonNegInt}, cardBindings array of objects with exactly the four real
+ * binding keys. Every read is own-descriptor data only; zero getters/traps.
+ */
+function parseProjectionTopic(raw: unknown, expectedTopicId: string): QaProjectionTopic | null {
+  const fields = snapshotExactOwnKeys(raw, QA_TOPIC_KEY_SET, QA_TOPIC_REQUIRED_KEYS.length);
+  if (fields === null) return null;
+  if (fields.get("topicId") !== expectedTopicId) return null;
+  const unreadAssistant = fields.get("unreadAssistant");
+  if (typeof unreadAssistant !== "boolean") return null;
+  const awaiting = fields.get("awaiting");
   let awaitingExpiresAt: number | null = null;
-  const awaiting = awaitingDescriptor.value;
   if (awaiting !== null) {
-    if (!isStrictPlainObject(awaiting)) return null;
-    const expiresDescriptor = Object.getOwnPropertyDescriptor(awaiting, "expiresAt");
-    if (!expiresDescriptor || !("value" in expiresDescriptor)) return null;
-    if (expiresDescriptor.get !== undefined || expiresDescriptor.set !== undefined) return null;
+    const awaitingFields = snapshotExactOwnKeys(awaiting, QA_AWAITING_KEY_SET, 2);
+    if (awaitingFields === null) return null;
+    if (!parseAwaitingCardIds(awaitingFields.get("cardIds"))) return null;
     // R147-05: valid awaiting expiries use the same safeNonNegInt rule as the
     // wire summary parser so float/negative/unsafe values fail closed everywhere.
-    if (!isSafeNonNegInt(expiresDescriptor.value)) return null;
-    awaitingExpiresAt = expiresDescriptor.value;
+    const expiresAt = awaitingFields.get("expiresAt");
+    if (!isSafeNonNegInt(expiresAt)) return null;
+    awaitingExpiresAt = expiresAt;
   }
-  return Object.freeze({ unreadAssistant: unreadDescriptor.value, awaitingExpiresAt });
+  const bindingsValue = fields.get("cardBindings");
+  if (!Array.isArray(bindingsValue) || isProxyValue(bindingsValue)) return null;
+  const bindings = snapshotStrictArray(bindingsValue, 5000);
+  if (bindings === null) return null;
+  for (const binding of bindings) {
+    if (!isBindingShape(binding)) return null;
+  }
+  return Object.freeze({ unreadAssistant, awaitingExpiresAt });
 }
 
 /**
  * Descriptor-only deep validation of the entire topics JSON tree (same hardened
  * rules as before: zero getters/Proxy traps, symbols, hidden/non-enumerable
  * keys, custom prototypes or non-JSON values fail closed) followed by the same
- * live projection fields R145 `effectiveReviewOfDoc` reads per topic.
+ * live projection fields R145 `effectiveReviewOfDoc` reads per topic. R145 r2:
+ * topics root must be a strict plain record (arrays rejected), map keys must
+ * match qa-[1-9]\d{0,8}, and every value must pass the exact 13-key topic shape.
  */
 function parseQaTopicsProjection(raw: unknown): readonly QaProjectionTopic[] | null {
   if (!validateTopicsJson(raw)) return null;
+  if (Array.isArray(raw) || isProxyValue(raw) || !isStrictPlainObject(raw)) return null;
   const topics: QaProjectionTopic[] = [];
-  if (isProxyValue(raw)) return null;
-  if (Array.isArray(raw)) {
-    const lengthDescriptor = Object.getOwnPropertyDescriptor(raw, "length");
-    if (!lengthDescriptor || !("value" in lengthDescriptor) || typeof lengthDescriptor.value !== "number") return null;
-    for (let index = 0; index < lengthDescriptor.value; index += 1) {
-      const descriptor = Object.getOwnPropertyDescriptor(raw, String(index));
-      if (!descriptor || !("value" in descriptor)) return null;
-      const topic = parseProjectionTopic(descriptor.value);
-      if (topic === null) return null;
-      topics.push(topic);
-    }
-    return Object.freeze(topics);
-  }
-  if (!isStrictPlainObject(raw)) return null;
   for (const key of Reflect.ownKeys(raw)) {
-    if (typeof key !== "string") return null;
+    if (typeof key !== "string" || !TOPIC_ID_RE.test(key)) return null;
     const descriptor = Object.getOwnPropertyDescriptor(raw, key);
     if (!descriptor || !("value" in descriptor)) return null;
-    const topic = parseProjectionTopic(descriptor.value);
+    if (descriptor.get !== undefined || descriptor.set !== undefined || descriptor.enumerable !== true) return null;
+    const topic = parseProjectionTopic(descriptor.value, key);
     if (topic === null) return null;
     topics.push(topic);
   }

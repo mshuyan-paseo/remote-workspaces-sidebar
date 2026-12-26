@@ -67,6 +67,18 @@
 - toJSON 追补红基线 `logs/r3-tojson-red-baseline.log`：在旧生产 `d341057` 的临时 worktree（仅注入新回归测试）上 containment **4/5**（新 toJSON 守卫用例失败：旧模块源码仍含原生序列化调用）；改纯 RFC 8259 累加后 **5/5**。
 - 修复后 r3 定向：新 containment **5/5**、R145 canonical parity **2/2（34/34+漂移）**、R149 UI **7/7**、真实 Edge R149 **8/8**、真实 Edge R73 **1/1**；最终全套门禁计数见 `logs/r3-final-*.log`（追补后终跑）。
 
+### r4 对齐 R145 r2（`ffd733b3`）严格 topics 信封（2026-12-26，基于 `b2c150aeb16f6a04069ab576e31a970757b7b8da`，版本号保持 `0.12.10`）
+
+- **真实权威源更新**：仓外只读参考仓 `ref-session-workbench-r145/` 拉取并切到 `ffd733b3e22789c8aed692d761ad6f8562e33674`（`fix(qa): R145 r2 独立审查 12 项必修与 2 项加固根治`）；核对真实 `shared/qa-contract.ts:427–484` 的 `projectQaReview` / `reviewTopicsEnvelopeIsWellFormed` 及最新 `tests/fixtures/qa-canonical-vectors.json`（181,489B；25 组 / **42 用例** + 4 组 legacy；payload digest `sha256:f0a507ff2e7f5dd1b3aa9ae8e81ab271a5c92da2e696a0abc4f3d03922161228`；文件 SHA-256 `D9C56FEECCB37364FAE491FCC27AB8F9176100A18B8C88B6350BB7ECA3A7D036`）。仓内 fixture 已逐字节更新并锁定新 digest。
+- **`client/session-workbench-qa.ts` 严格补齐 topics 信封（仍全描述符、零 getter、零 Proxy trap、零原生 JSON 序列化）**：
+  - `topics` 必须是严格普通对象映射（`isStrictPlainObject` + 纯数组根拒绝），`topics:null/string/number/boolean/[]/[topic]` 及非普通原型、继承键、Symbol、不可枚举隐藏键、访问器全部整档 fail-closed；根键必须匹配 `qa-[1-9]\d{0,8}`。
+  - 每个 topic 必须恰有真实 `qaTopicSchema` 的 **13 个自有可枚举数据属性**：`topicId,seq,title,createdAt,updatedAt,settledAt,revision,unreadAssistant,awaiting,turnCount,turnIds,lastAssistantTurnId,cardBindings`；缺任一键、任何未知私字段（如 `evil`/`padding`/`body`/`__proto__`）、隐藏键或 `topic.topicId !== 根键` 一律拒收。`unreadAssistant` 保持 boolean。
+  - `awaiting === null` 合法；非 null 时必须恰为 `{cardIds,expiresAt}` 两键；`cardIds` 必须纯数组、**1..8 个互不重复的合法卡号** `^c-[1-9]\d{0,8}$`（对齐 R145 r2 `maxAwaitingCardsPerTopic:8`），空数组/9个/重复/非法 id/非数组均拒收；`expiresAt` 继续 `isSafeNonNegInt`（浮点/负数/超安全整数仍拒）。
+  - `cardBindings` 必须为纯数组，每项必须是恰含 `{cardId,callId,turnId,attachedAt}` 的普通对象（缺失/未知键/null/非数组/隐藏键/Symbol/访问器拒收）；保持真实消费者容忍面：重复已有 `cardId`/`callId` 值的合法形状绑定、revision 超 `maxTopicSeq`、emoji 标题49、31 active 等私有 schema 违规仍按真实投影语义处理；64 个合法形状绑定接受。
+  - r3 安全基线全部保留：64 KiB 纯 RFC 8259 字节守卫（零原生序列化、`toJSON` 五原型污染零调用）、非法 expiresAt fail-closed、>40 可行动主题完整/轻量统一拒绝、R147-01..06 零回归。
+- **测试**：`tests/fixtures/qa-canonical-vectors.json` 更新为 `ffd733b3` 原字节；`tests/r145-qa-canonical-parity.test.mjs` 升级锁定 25组/42用例+4 legacy（重建真实 getter/customPrototype/symbolKey 变换），新增 `tests/r145-r2-topics-envelope.test.mjs` 3 条合成边界（topics 映射/13键；awaiting.cardIds 1..8 与异常；cardBindings 结构/64条/重复容忍）。既有 R147/r3 夹具改用 13 schema 键内的 `title`/`turnIds` 作为字节探针载体，不再使用非法 `padding`/`numProbe` 私字段。
+- **r4 先红后绿**：在未改生产的 `b2c150a` 上以新 fixture/测试跑出 `logs/r4-red-baseline.log`：镜像逐用例 **40/42**，仅 `topics-array`（旧把 `[]` 当合法空）与 `topics-unknown-nested-key`（旧把 `evil:"x"` 静默忽略）失败；新增合成严格 topics 用例 **0/3**（三个维度均红）。修复后真实 `ffd733b3` 对拍 **42/42 精确一致 + legacy 4/4**，合成边界 **3/3**，其余回归全绿；最终全套门禁计数见 `logs/r4-final-*.log`。
+
 ## v0.12.10（2026-12-26）
 
 > 242-RWS-r140 系列未发版变更，基于 `v0.12.9`；仅功能分支 `feat/r140-242-audit-fixes`，版本号保持 `0.12.9`。
