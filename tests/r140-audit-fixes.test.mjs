@@ -604,8 +604,8 @@ test("R140 R4 docs: active REQ-05 reflects r6 Modal overlay / SM 28-12-12 geomet
 
 test("R140 R7 engines: package.json declares node >=22.15.0 without changing version/deps and dev/release docs state the Node 24 requirement", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  // R164/R165 target v0.13.3 but must stay on the released v0.13.2 manifest.
-  assert.equal(pkg.version, "0.13.2", "R164/R165 stays on the released v0.13.2 baseline without bumping the manifest");
+  // R164/R165 shipped in released v0.13.3 (2026-12-27); main keeps that released manifest version and the R140 engine invariants.
+  assert.equal(pkg.version, "0.13.3", "main keeps the released v0.13.3 manifest without regressing the R140 engine invariants");
   assert.deepEqual(pkg.engines, { node: ">=22.15.0" }, "engines.node declared");
   assert.deepEqual(pkg.dependencies, { "@getpaseo/protocol": "0.22.4", ws: "8.23.2" }, "runtime dependencies untouched");
   const releasing = readFileSync(new URL("../RELEASING.md", import.meta.url), "utf8");
