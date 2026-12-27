@@ -19,6 +19,7 @@ import * as official from "../client/official-agent-state.ts";
 import * as sessionModel from "../client/session-model.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const STABLE_SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const KEY = "session-workbench-choices";
 const GOAL_KEY = "session-workbench-goal";
 const NOW = Date.parse("2026-12-24T12:00:00.000Z");
@@ -602,10 +603,18 @@ test("R140 R4 docs: active REQ-05 reflects r6 Modal overlay / SM 28-12-12 geomet
   for (const binding of ["tests/r140-audit-fixes.test.mjs", "tests/browser/ui.test.mjs"]) assert.ok(reqText.includes(binding), `REQ-16 binds ${binding}`);
 });
 
-test("R140 R7 engines: package.json declares node >=22.15.0 without changing version/deps and dev/release docs state the Node 24 requirement", () => {
+test("R140 R7 engines: package.json declares node >=22.15.0 with a stable version mirrored by lockfile/manifest and runtime deps pinned; dev/release docs state the Node 24 requirement", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  // R164/R165 shipped in released v0.13.3 (2026-12-27); main keeps that released manifest version and the R140 engine invariants.
-  assert.equal(pkg.version, "0.13.3", "main keeps the released v0.13.3 manifest without regressing the R140 engine invariants");
+  const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
+  const manifest = JSON.parse(readFileSync(new URL("../paseo-plugin.json", import.meta.url), "utf8"));
+  // R140 R7 guards engines/deps/docs, not a frozen release number. release.mjs bumps package.json before
+  // this gate runs on the target tree, so require a valid stable semver mirrored by every version source
+  // this repo has (package.json authority, lockfile root entries, paseo-plugin.json description prefix).
+  assert.equal(typeof pkg.version, "string", "package.json version must be a string");
+  assert.match(pkg.version, STABLE_SEMVER, "package.json version must be a stable X.Y.Z semver");
+  assert.equal(lock.version, pkg.version, "package-lock.json version must mirror package.json");
+  assert.equal(lock.packages?.[""]?.version, pkg.version, "package-lock.json root package version must mirror package.json");
+  assert.ok(manifest.description.startsWith(`v${pkg.version} · `), `paseo-plugin.json description must start with v${pkg.version} · `);
   assert.deepEqual(pkg.engines, { node: ">=22.15.0" }, "engines.node declared");
   assert.deepEqual(pkg.dependencies, { "@getpaseo/protocol": "0.22.4", ws: "8.23.2" }, "runtime dependencies untouched");
   const releasing = readFileSync(new URL("../RELEASING.md", import.meta.url), "utf8");

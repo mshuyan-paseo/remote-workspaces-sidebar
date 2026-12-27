@@ -1,7 +1,8 @@
 /**
  * R140 r3 — blockers found by independent 242-RWS-r140-rev r2 review:
- *   1. CHANGELOG must have a strict standalone `## Unreleased` heading that
- *      scripts/release.mjs accepts.
+ *   1. CHANGELOG line 5 must be a strict standalone top-level version heading that
+ *      scripts/release.mjs accepts: `## Unreleased` during development, or the promoted
+ *      `## vX.Y.Z（YYYY-MM-DD）` release heading after release.mjs runs on the target tree.
  *   2. Node must reject EVERY JS Proxy (not only arrays) fail-closed before
  *      touching a single trap; ordinary objects must mirror Zod 4.6.7
  *      `$ZodObjectJIT` get-then-`key in obj` presence/default/optional rules.
@@ -201,22 +202,34 @@ function unboundedActions(onRead) {
 // ---------------------------------------------------------------------------
 // BLOCKER 1 — strict Unreleased heading accepted by scripts/release.mjs.
 // ---------------------------------------------------------------------------
-test("R140 r3 changelog: CHANGELOG line 5 is a strict standalone ## Unreleased heading matched by release.mjs regex", () => {
+test("R140 r3 changelog: CHANGELOG line 5 is a strict standalone top-level version heading (## Unreleased or release-promoted ## vX.Y.Z（date）) accepted by release.mjs", () => {
   const text = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
   const lines = text.split(/\r?\n/);
-  assert.equal(lines[4], "## Unreleased", "CHANGELOG line 5 must be exactly the standalone heading");
-  assert.equal(/[ \t]+$/.test(lines[4]), false, "no trailing whitespace");
-  const unreleased = /^(#{2,3})[ \t]+Unreleased[ \t]*$/mi;
-  const match = unreleased.exec(text);
-  assert.ok(match, "scripts/release.mjs strict Unreleased regex must match");
-  assert.equal(match[1], "##");
-  assert.equal(match[0], "## Unreleased");
-  // r1/r2 history content below the heading stays present.
+  const topHeading = lines[4];
+  assert.equal(/[ \t]+$/.test(topHeading), false, "no trailing whitespace on the top version heading");
+  // release.mjs rewrites only a strict standalone `## Unreleased` to `## vX.Y.Z（YYYY-MM-DD）` on the
+  // materialized target tree before gates run. Both states must keep the heading at line 5, at level ##,
+  // with no annotation; after promotion the released heading must also name package.json's version.
+  const released = /^## v(\d+\.\d+\.\d+)（(\d{4}-\d{2}-\d{2})）$/.exec(topHeading ?? "");
+  if (topHeading === "## Unreleased") {
+    const unreleased = /^(#{2,3})[ \t]+Unreleased[ \t]*$/mi;
+    const match = unreleased.exec(text);
+    assert.ok(match, "scripts/release.mjs strict Unreleased regex must match");
+    assert.equal(match[1], "##");
+    assert.equal(match[0], "## Unreleased");
+  } else {
+    assert.ok(released, "CHANGELOG line 5 must be a strict standalone ## Unreleased or promoted ## vX.Y.Z（date） heading");
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    assert.equal(released[1], pkg.version, "promoted release heading version must equal package.json version");
+    assert.equal(topHeading, `## v${pkg.version}（${released[2]}）`, "promoted heading preserves the exact release.mjs format");
+  }
+  // r1/r2 history content below the heading stays present in both states.
   assert.ok(text.includes("### 242-A2 全量深审 R1~R7 一次性根治"));
   assert.ok(text.includes("### 242-RWS-r140 r2 集中收口"));
-  // The release script itself still carries the exact regex we mirror.
+  // The release script itself still carries the exact Unreleased regex and promotion format we mirror.
   const release = readFileSync(new URL("../scripts/release.mjs", import.meta.url), "utf8");
   assert.ok(release.includes("const unreleased = /^(#{2,3})[ \\t]+Unreleased[ \\t]*$/mi;"));
+  assert.ok(release.includes("level + ' v' + version + '（' + date + '）'"));
 });
 
 // ---------------------------------------------------------------------------
