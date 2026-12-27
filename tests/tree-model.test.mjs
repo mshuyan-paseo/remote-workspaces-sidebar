@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCollectionQuery } from "../node_modules/@getpaseo/plugin/dist/client/query.js";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+// Resolve the installed public SDK through Node's module lookup instead of a worktree-relative
+// ../node_modules path: release.mjs materializes the target version tree under the repo's .git
+// metadata directory, where the relative path does not exist but normal package lookup reaches the
+// repository node_modules. No dependency or production code is changed.
+const require = createRequire(import.meta.url);
+const sdkDistDir = dirname(dirname(require.resolve("@getpaseo/plugin/internal/lifecycle")));
+const { createCollectionQuery } = await import(pathToFileURL(join(sdkDistDir, "client", "query.js")).href);
 import {
   applyPreferenceChange,
   defaultHostTreePreferences,
