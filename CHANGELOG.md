@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.13.4（2026-12-27）
 
 ### 派单 242-R141 / R141：r15 共享脱敏母版、统一向量与发布门禁同步（分支 `chore/r141-sync-gates` 基于 `main` `7901471a`，2026-12-27，不升版本号、不发版）
 
