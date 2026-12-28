@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.13.5（2026-12-28）
 
 ### R201：有活跃子会话的空闲父会话统一显示等待中（兼容本机 `dsh-orchestrator` worker；分支 `feat/r201-active-child-waiting` 基于 `v0.13.4` `b0dacd9`，版本保持 `0.13.4`，不发版）
 
