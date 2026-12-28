@@ -249,19 +249,42 @@ function pointerAgentId(value: unknown): string | null {
   }
 }
 
+function pointerHostId(value: unknown): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  try {
+    return nonBlankTrimmed((value as { readonly hostId?: unknown }).hostId);
+  } catch {
+    return null;
+  }
+}
+
 export function resolveSessionParentAddress(
   signals: SessionParentSignals | null | undefined,
 ): SessionParentAddress | null {
   if (typeof signals !== "object" || signals === null) return null;
   try {
     const labels = signals.labels;
+    const labelParentId = ownLabelString(labels, PARENT_AGENT_LABEL);
+    const directParentId = nonBlankTrimmed(signals.parentAgentId);
+    const refParentId = pointerAgentId(signals.parentAgent);
     const parentAgentId =
-      ownLabelString(labels, PARENT_AGENT_LABEL) ??
-      nonBlankTrimmed(signals.parentAgentId) ??
-      pointerAgentId(signals.parentAgent) ??
+      labelParentId ??
+      directParentId ??
+      refParentId ??
       pointerAgentId(signals.parent);
     if (parentAgentId === null) return null;
-    const parentServerId = ownLabelString(labels, PARENT_SERVER_LABEL) ?? nonBlankTrimmed(signals.hostId);
+    // S2: when the parent id itself came from the public `parentAgent` ref
+    // fallback (no label, no direct parentAgentId), prefer that ref's non-blank
+    // `hostId` so the new wire and the legacy-wire row decoder agree on
+    // cross-host refs. Missing/blank ref host still falls back to the child's
+    // own host; label/direct-parent sources keep the official same-host rule.
+    const refFallbackHost = labelParentId === null && directParentId === null && refParentId !== null
+      ? pointerHostId(signals.parentAgent)
+      : null;
+    const parentServerId =
+      ownLabelString(labels, PARENT_SERVER_LABEL) ??
+      refFallbackHost ??
+      nonBlankTrimmed(signals.hostId);
     if (parentServerId === null) return null;
     return Object.freeze({ parentAgentId, parentServerId });
   } catch {

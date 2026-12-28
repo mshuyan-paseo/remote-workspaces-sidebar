@@ -213,6 +213,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+/**
+ * R201 rework M3: optional wire fields accept only `undefined` (legacy key
+ * absent), `null` (encoder default) or a non-blank string. Empty/whitespace
+ * strings are rejected at the wire boundary just like non-string values.
+ */
+function isOptionalNonBlankWireString(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "string" && value.trim().length > 0);
+}
+
 function isRef(value: unknown, kind: "agent" | "workspace"): value is AgentRef & WorkspaceRef {
   return (
     isRecord(value) &&
@@ -255,16 +264,41 @@ function snapshotIsChild(agent: PluginAgentSnapshot): boolean {
   });
 }
 
-/** R201: archivedAt is only meaningful as a non-blank timestamp string. */
-function archivedAtOf(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
+/**
+ * R201 rework M3/S1: strict tri-state archive signal.
+ *   undefined | null                -> unarchived
+ *   non-blank string                -> archived (irreversible terminal)
+ *   blank string / any other value  -> invalid, fail-closed as not active
+ */
+type ArchivedSignal = "unarchived" | "archived" | "invalid";
+
+function archivedSignalOf(value: unknown): ArchivedSignal {
+  if (value === undefined || value === null) return "unarchived";
+  if (typeof value === "string") return value.trim().length > 0 ? "archived" : "invalid";
+  return "invalid";
 }
+
+function isArchivedOrInvalid(value: unknown): boolean {
+  return archivedSignalOf(value) !== "unarchived";
+}
+
+/**
+ * M3: a malformed light `archivedAt` must never be silently encoded as `null`
+ * (which would mean "unarchived"). Valid strings pass through (blank strings
+ * are rejected fail-closed by the strict decoder); every other non-null
+ * malformed value becomes a canonical non-null blank marker that the strict
+ * decoder rejects as a whole row. `undefined`/`null` keep the default null.
+ */
+const INVALID_ARCHIVED_WIRE_MARKER = " ";
 
 function snapshotArchivedAt(agent: PluginAgentSnapshot): string | null {
   try {
-    return archivedAtOf((agent as unknown as { readonly archivedAt?: unknown }).archivedAt);
+    const raw = (agent as unknown as { readonly archivedAt?: unknown }).archivedAt;
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === "string") return raw;
+    return INVALID_ARCHIVED_WIRE_MARKER;
   } catch {
-    return null;
+    return INVALID_ARCHIVED_WIRE_MARKER;
   }
 }
 
@@ -370,9 +404,9 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     typeof parsed.background !== "boolean" ||
     typeof parsed.openAgentTab !== "boolean" ||
     (parsed.isChild !== undefined && typeof parsed.isChild !== "boolean") ||
-    (parsed.parentAgentId !== undefined && parsed.parentAgentId !== null && typeof parsed.parentAgentId !== "string") ||
-    (parsed.parentServerId !== undefined && parsed.parentServerId !== null && typeof parsed.parentServerId !== "string") ||
-    (parsed.archivedAt !== undefined && parsed.archivedAt !== null && typeof parsed.archivedAt !== "string") ||
+    !isOptionalNonBlankWireString(parsed.parentAgentId) ||
+    !isOptionalNonBlankWireString(parsed.parentServerId) ||
+    !isOptionalNonBlankWireString(parsed.archivedAt) ||
     (parsed.title !== null && typeof parsed.title !== "string") ||
     typeof parsed.lastActivityAt !== "string" ||
     typeof parsed.requiresAttention !== "boolean" ||
@@ -419,10 +453,10 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     : null;
   const decodedParentServerId = decodedParentAgentId === null
     ? null
-    : wireParentServerId ?? (parentAgent && typeof parentAgent.hostId === "string" && parentAgent.hostId.length > 0
-        ? parentAgent.hostId
+    : wireParentServerId ?? (parentAgent && typeof parentAgent.hostId === "string" && parentAgent.hostId.trim().length > 0
+        ? parentAgent.hostId.trim()
         : parsed.hostId);
-  const decodedArchivedAt = archivedAtOf(parsed.archivedAt);
+  const decodedArchivedAt = typeof parsed.archivedAt === "string" ? parsed.archivedAt : null;
   return {
     ref: { kind: "agent", key: ref.key, hostId: ref.hostId, id: ref.id },
     hostId: parsed.hostId,
@@ -549,15 +583,50 @@ function lightGoalRunning(
 }
 
 /**
- * R201 active-child axiom: a child is active only while unarchived, not
- * closed/error, and either its official lifecycle is running/initializing or
- * its own derived unified state is running/waiting. Idle/finished/error/done
- * children are never active; a child waiting on its own background work or
- * live goal is active.
+ * M2: raw/authoritative pending confirmation signal on a light row, exactly
+ * mirroring decoration's pending rule (QA v1 summary when present, explicit
+ * invalid sentinel fails closed, otherwise legacy pending choices). This is
+ * kept separate from the child's own unified state because R165 forces child
+ * QA confirmation inert in the shared six-state machine.
+ */
+function hasLightPendingConfirmation(row: SessionRowSnapshot, nowMs: number): boolean {
+  if (row.workbenchReviewStatus === "invalid") return false;
+  if (row.workbenchReview !== undefined) {
+    return workbenchReviewStatusFromSummary(row.workbenchReview, nowMs).actionable;
+  }
+  return pendingUserChoicesStatusFromSummary(row.pendingChoices, nowMs).pending;
+}
+
+/**
+ * R201 rework M3/S1: archive is an irreversible terminal signal. Either side
+ * (authoritative complete snapshot or trusted light row) showing a non-blank
+ * archivedAt — or a malformed/blank archive value, fail-closed — makes the
+ * child ineligible; it may never be resurrected by a newer light timestamp.
+ */
+function hasArchiveSignalOnEitherSide(row: SessionRowSnapshot | undefined, complete: OfficialAgentSnapshot | undefined): boolean {
+  return Boolean(
+    (row !== undefined && isArchivedOrInvalid(row.archivedAt)) ||
+    (complete !== undefined && isArchivedOrInvalid(complete.archivedAt)),
+  );
+}
+
+/**
+ * R201 rework M1/M2 active-child axiom: after excluding archived / closed /
+ * error children, a child is active when its official lifecycle is
+ * running/initializing, its own derived unified state is running/waiting, or
+ * its derived state is needs_confirm (official permission approval on an idle
+ * child). Raw QA/legacy pending confirmation is checked separately by callers
+ * (M2) so the child itself stays un-tinted in R165.
  */
 function isActiveChildLifecycle(status: string, derived: UnifiedSessionState): boolean {
   if (status === "closed" || status === "error") return false;
-  return status === "running" || status === "initializing" || derived === "running" || derived === "waiting";
+  return (
+    status === "running" ||
+    status === "initializing" ||
+    derived === "running" ||
+    derived === "waiting" ||
+    derived === "needs_confirm"
+  );
 }
 
 interface ActiveChildResolution {
@@ -579,10 +648,13 @@ function resolveCompleteChild(
   if (!isChild) return NOT_AN_ACTIVE_CHILD;
   const parent = completeParentAddress(complete, hostId) ?? (row ? rowParentAddress(row) : null);
   if (!parent) return NOT_AN_ACTIVE_CHILD;
-  if (archivedAtOf(complete.archivedAt) !== null) return NOT_AN_ACTIVE_CHILD;
+  if (hasArchiveSignalOnEitherSide(row, complete)) return NOT_AN_ACTIVE_CHILD;
   if (complete.status === "closed" || complete.status === "error") return NOT_AN_ACTIVE_CHILD;
   const baseOfficial = deriveOfficialAgentBucket(complete);
   const goalRunning = completeGoalRunning(complete, baseOfficial, nowMs);
+  // M2: raw authoritative QA/legacy confirmation on the complete snapshot is
+  // read independently from the child's own (un-tinted) shared state.
+  const pendingConfirmation = hasWorkbenchReview(complete, nowMs);
   // Preserve the exact merged child-state snapshot used by decoration when the
   // complete payload itself does not expose the row's encoded lineage.
   const stateSnapshot: OfficialAgentSnapshot = completeIsChild || !rowIsChild || !row
@@ -595,7 +667,7 @@ function resolveCompleteChild(
         labels: { ...(complete.labels ?? {}), [PARENT_AGENT_LABEL]: "rws-encoded-child" },
       };
   const derived = deriveUnifiedAgentState(stateSnapshot, { nowMs, goalRunning });
-  return { active: isActiveChildLifecycle(complete.status, derived), parent };
+  return { active: pendingConfirmation || isActiveChildLifecycle(complete.status, derived), parent };
 }
 
 function resolveRowChild(
@@ -611,25 +683,35 @@ function resolveRowChild(
   if (!rowIsChild) return NOT_AN_ACTIVE_CHILD;
   const parent = rowParentAddress(row) ?? (complete ? completeParentAddress(complete, hostId) : null);
   if (!parent) return NOT_AN_ACTIVE_CHILD;
-  if (archivedAtOf(row.archivedAt) !== null) return NOT_AN_ACTIVE_CHILD;
+  if (hasArchiveSignalOnEitherSide(row, complete)) return NOT_AN_ACTIVE_CHILD;
   if (row.status === "closed" || row.status === "error") return NOT_AN_ACTIVE_CHILD;
   const baseOfficial = deriveReducedSessionBucket(row);
   const goalRunning = lightGoalRunning(row, baseOfficial, nowMs);
+  // M2: child QA remains inert inside the shared six-state transition; the raw
+  // pending confirmation is a separate active-for-parent signal.
+  const pendingConfirmation = hasLightPendingConfirmation(row, nowMs);
   const derived = deriveUnifiedLightState(baseOfficial, {
     isChild: rowIsChild,
     goalRunning,
     hasActiveChild: false,
     hasPendingWorkbenchConfirmation: false,
   });
-  return { active: isActiveChildLifecycle(row.status, derived), parent };
+  return { active: pendingConfirmation || isActiveChildLifecycle(row.status, derived), parent };
 }
 
-function authoritativeParentAddressOfKey(
+interface NodeAuthority {
+  readonly row: SessionRowSnapshot | undefined;
+  readonly complete: OfficialAgentSnapshot | undefined;
+  readonly hostId: string;
+  readonly useComplete: boolean;
+}
+
+function resolveNodeAuthority(
   key: string,
   rowsByKey: ReadonlyMap<string, SessionRowSnapshot>,
   fullStates: SessionStateMap | null | undefined,
   liveHostIds: ReadonlySet<string> | null | undefined,
-): SessionParentAddress | null {
+): NodeAuthority | null {
   const row = rowsByKey.get(key);
   const complete = fullStates?.get(key);
   if (!row && !complete) return null;
@@ -643,8 +725,27 @@ function authoritativeParentAddressOfKey(
       connectionLive,
     )
   );
+  return { row, complete, hostId, useComplete };
+}
+
+function authorityParentAddress(authority: NodeAuthority): SessionParentAddress | null {
+  const { row, complete, hostId, useComplete } = authority;
   if (useComplete) return completeParentAddress(complete!, hostId) ?? (row ? rowParentAddress(row) : null);
   return (row ? rowParentAddress(row) : null) ?? (complete ? completeParentAddress(complete, hostId) : null);
+}
+
+/**
+ * R201 rework M4: an intermediate child gates multi-level roll-up. It is a
+ * valid conduit while its authoritative state is unarchived and neither
+ * closed nor error (idle/done/finished-unread/running/initializing/waiting/
+ * needs_confirm all conduct). If either side exposes an archive signal (valid
+ * or malformed fail-closed), or its authoritative status is closed/error, the
+ * upward walk stops without marking this intermediate or any ancestor above.
+ */
+function isBlockedIntermediate(authority: NodeAuthority): boolean {
+  if (hasArchiveSignalOnEitherSide(authority.row, authority.complete)) return true;
+  const status = authority.useComplete ? authority.complete?.status : authority.row?.status;
+  return status === "closed" || status === "error";
 }
 
 export interface ActiveChildParentOptions {
@@ -664,7 +765,13 @@ export interface ActiveChildParentOptions {
  * with a per-child `visited` set, so arbitrarily deep chains never overflow
  * the stack and cyclic/self-referential parent pointers always terminate.
  * Only child-session parent links participate: an unrelated main session or a
- * completed/archived child can never mark anyone.
+ * completed/archived child can never mark anyone. M1/M2: an idle child whose
+ * derived state is needs_confirm (official approval) or that carries a raw
+ * authoritative QA/legacy confirmation is active-for-parent while its own
+ * unified state stays unchanged. M3/S1: archive is tri-state fail-closed and
+ * irreversible — either complete or light side showing archived/malformed
+ * makes the child ineligible. M4: an intermediate child only conducts roll-up
+ * when its authoritative state is unarchived and neither closed nor error.
  */
 export function computeActiveChildParentKeys(
   rows: readonly SessionRowSnapshot[],
@@ -680,35 +787,36 @@ export function computeActiveChildParentKeys(
 
   const parentKeys = new Set<string>();
   for (const key of candidates) {
-    const row = rowsByKey.get(key);
-    const complete = fullStates?.get(key);
-    if (!row && !complete) continue;
-    const separator = key.indexOf("\u0000");
-    const hostId = separator >= 0 ? key.slice(0, separator) : row!.hostId;
-    const connectionLive = liveHostIds ? liveHostIds.has(hostId) : true;
-    const useComplete = Boolean(complete) && (
-      !row || isCompleteSnapshotAuthoritative(
-        complete!.updatedAt,
-        row.updatedAt ?? row.lastActivityAt,
-        connectionLive,
-      )
-    );
+    const authority = resolveNodeAuthority(key, rowsByKey, fullStates, liveHostIds);
+    if (!authority) continue;
+    const { row, complete, hostId, useComplete } = authority;
     const resolution = useComplete
       ? resolveCompleteChild(complete!, row, hostId, nowMs)
       : row
         ? resolveRowChild(row, complete, hostId, nowMs)
         : NOT_AN_ACTIVE_CHILD;
     if (!resolution.active || !resolution.parent) continue;
-    // Mark the direct parent and every transitive ancestor main; the child's
-    // own key is pre-visited so a self-parent can never mark itself.
+    // Mark the direct parent and every transitive ancestor main through valid
+    // intermediate children (M4). The child's own key is pre-visited so a
+    // self-parent can never mark itself; cyclic pointers terminate via visited.
     const visited = new Set<string>([key]);
     let parent: SessionParentAddress | null = resolution.parent;
     while (parent !== null) {
       const parentKey = sessionKey(parent.parentServerId, parent.parentAgentId);
       if (visited.has(parentKey)) break;
       visited.add(parentKey);
+      const parentAuthority = resolveNodeAuthority(parentKey, rowsByKey, fullStates, liveHostIds);
+      if (!parentAuthority) {
+        parentKeys.add(parentKey);
+        break;
+      }
+      const parentAbove = authorityParentAddress(parentAuthority);
+      // An intermediate child (one that itself has an ancestor pointer) must
+      // be unarchived and neither closed nor error to conduct roll-up upward.
+      if (parentAbove !== null && isBlockedIntermediate(parentAuthority)) break;
       parentKeys.add(parentKey);
-      parent = authoritativeParentAddressOfKey(parentKey, rowsByKey, fullStates, liveHostIds);
+      if (parentAbove === null) break;
+      parent = parentAbove;
     }
   }
   return parentKeys;
@@ -803,11 +911,7 @@ export function decorateSessionStates(
       // is the only light authority; older wires without it keep R140 pendingChoices.
       // R147-03 r2: an explicit invalid sentinel fails closed — never promote and
       // never fall back to pendingChoices even if a forged wire also carries one.
-      pending = row.workbenchReviewStatus === "invalid"
-        ? false
-        : row.workbenchReview !== undefined
-          ? workbenchReviewStatusFromSummary(row.workbenchReview, nowMs).actionable
-          : pendingUserChoicesStatusFromSummary(row.pendingChoices, nowMs).pending;
+      pending = hasLightPendingConfirmation(row, nowMs);
     }
     // R165: every child/background decision goes through the shared signal
     // predicate. The row carries the R72 encoded structural tag + parent ref +

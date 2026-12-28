@@ -217,7 +217,7 @@ test("R201 wire: light snapshots encode concrete parentAgentId/parentServerId (l
     parentAgentId: null,
     parentAgent: agentRef("ref-host", "ref-parent"),
   });
-  assert.deepEqual(refOnly, { parentAgentId: "ref-parent", parentServerId: "h-child" }, "parentAgent.id is the last concrete parent pointer fallback");
+  assert.deepEqual(refOnly, { parentAgentId: "ref-parent", parentServerId: "ref-host" }, "S2: parentAgent pointer fallback also carries parentAgent.hostId (trimmed) for cross-host refs; blank ref host falls back to the child host");
   assert.equal(officialState.resolveSessionParentAddress({ hostId: "h1", labels: {}, parentAgentId: null, parentAgent: null }), null);
   assert.equal(officialState.resolveSessionParentAddress({ hostId: "h1", labels: { [PARENT_AGENT_LABEL]: "   " }, parentAgentId: "", parentAgent: null }), null, "blank pointers never invent a parent");
 
@@ -235,7 +235,7 @@ test("R201 wire: light snapshots encode concrete parentAgentId/parentServerId (l
     parentAgentId: null,
   })).title);
   assert.equal(refWire.parentAgentId, "ref-parent");
-  assert.equal(refWire.parentServerId, "h-child");
+  assert.equal(refWire.parentServerId, "h9", "S2: new light wire encodes parentAgent.hostId, matching legacy wire decoding");
 
   // Archived timestamp is projected for light rows, so active-child detection honors !archivedAt on both paths.
   const archivedWorker = lightAgent("h1", "w1", "worker-archived", {
