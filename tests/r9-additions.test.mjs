@@ -154,16 +154,17 @@ test("session-listing: addendum 2/4 + R72 drops every child from lists and count
   const runningChild = makeRow("running-child", { status: "running", parentAgent: doneParent.ref, lastActivityAt: at(1) });
   const promoted = buildSessionIndex([doneParent, runningChild], NO_BG).views.get(W1);
   assert.deepEqual(promoted.visibleRows.map((row) => row.id), ["done-parent"], "only the top-level done parent belongs to the workspace view");
-  assert.deepEqual(ids(promoted.listedTree.roots), [], "done parent is not listed; the running child is never promoted into the default list");
+  assert.deepEqual(ids(promoted.listedTree.roots), ["done-parent"], "R201: the idle parent is listed as waiting on its active child; the running child itself is never promoted into the default list");
   assert.deepEqual(ids(promoted.withIdleTree.roots), ["done-parent"], "查看全部 lists the done parent only, with no child rows");
   assert.equal(promoted.withIdleTree.roots[0].depth, 0);
   assert.equal(promoted.withIdleTree.roots[0].children.length, 0);
-  assert.equal(sessionStateBucket(doneParent), "done", "a stopped parent with a running child is NOT synthesized as waiting");
+  assert.equal(sessionStateBucket(doneParent), "done", "the raw undecorated parent row keeps its own official bucket; only the display index decorates it as R201 waiting");
+  assert.equal(sessionStateBucket(promoted.visibleRows[0]), "waiting", "R201: the decorated top-level parent is unified waiting while its child is active");
   assert.equal(sessionStateBucket(runningChild), "running", "the raw child row keeps its own official bucket even though it is never shown");
-  assert.deepEqual(promoted.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, state: "done", idle: 1 }, "the running child adds neither active nor total to the workspace");
-  assert.equal(promoted.unlistedIdle, 1);
+  assert.deepEqual(promoted.summaryAll, { total: 1, running: 0, active: 1, leadKind: "waiting", state: "waiting", idle: 0 }, "R201: only the top-level parent counts as one active waiting session; the running child adds neither active nor total to the workspace");
+  assert.equal(promoted.unlistedIdle, 0);
 
-  // Official waiting comes only from complete waitingOn>0: then the parent itself is waiting and listed, still without children.
+  // Official waiting also comes from complete waitingOn>0: then the parent itself is waiting and listed, still without children.
   const waitingParent = makeRow("waiting-parent", { status: "idle", lastActivityAt: at(49) });
   const nestedChild = makeRow("nested-child", { status: "running", parentAgent: waitingParent.ref, lastActivityAt: at(2) });
   const waitingFull = new Map([[agentStateKey("h1", "waiting-parent"), fullSnapshot(waitingParent, { status: "idle", waitingOn: 1 })]]);

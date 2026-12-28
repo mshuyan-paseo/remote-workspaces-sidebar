@@ -10,6 +10,7 @@ import {
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state.ts";
 import { HostTreeSidebarView } from "../../client/host-tree-view.tsx";
 import { hostTreePreferencesSchema } from "../../shared/preferences.ts";
+import { indicatorColor } from "../../client/tree-model.ts";
 
 /**
  * 0.21.2-compatible scenarios for the sidebar view itself (G2 runtime rendering):
@@ -298,7 +299,7 @@ test("ui-structure: empty directory renders the empty state without crashing", a
   await unmountStructure(renderer);
 });
 
-test("ui-structure: R165 unified session aggregate overrides native waiting for an official-done parent; the remote running child session is excluded from lists and counts (R72)", async () => {
+test("ui-structure: R165/R201 displayed unified aggregate promotes an official-done parent with a running remote child to waiting Clock + active 1/1; the remote child session is excluded from lists and counts (R72)", async () => {
   resetHarness();
   const parentProject = makeProject("p1", "演示项目");
   const childProject = makeProject("p2", "远端项目", "h2");
@@ -327,28 +328,46 @@ test("ui-structure: R165 unified session aggregate overrides native waiting for 
   assertCleanStructure(renderer.toJSON());
 
   try {
-  // R165: the parent's only displayed session is official done → aggregate done.
-  // Its native waiting indicator is normalized at the boundary and overridden by
-  // the displayed-session aggregate, so neither its project header nor workspace
-  // row shows Clock/spinner. The remote running child-only workspace still keeps
-  // its normalized native running indicator and contributes both spinners.
-  const clocks = renderer.root.findAll(
+  // R201: the parent's only displayed session is official done, but its remote
+  // running child is an active descendant. The same displayed-session summary
+  // that drives every workspace/header glyph promotes the parent to unified
+  // waiting: Clock glyph and active count 1/1, never a gray done row.
+  const parentWorkspaceButtons = renderer.root.findAll(
+    (node) => String(node.type) === "Pressable" && String(node.props.accessibilityLabel ?? "").startsWith("打开工作区 父工作区，"),
+  );
+  assert.equal(parentWorkspaceButtons.length, 1, "parent workspace row is rendered once");
+  const parentButton = parentWorkspaceButtons[0]!;
+  assert.equal(
+    parentButton.props.accessibilityLabel,
+    "打开工作区 父工作区，等待中，1 个活跃，共 1 个会话",
+    "R201: idle official-done parent with a running remote child is unified waiting with one active top-level session",
+  );
+  const parentClocks = parentButton.findAll(
     (node) => String(node.type) === "Icon" && node.props.name === "Clock",
   );
-  assert.equal(clocks.length, 0, "no stale native waiting Clock survives an all-done displayed aggregate");
+  assert.equal(parentClocks.length, 1, "parent workspace row shows exactly one static Clock glyph");
+  assert.equal(parentClocks[0]!.props.color, indicatorColor("waiting", lightTheme.colors as any), "Clock uses the unified waiting accent");
+  assert.equal(parentButton.findAllByType("ActivityIndicator" as any).length, 0, "waiting parent is not a running spinner");
+  const waitingBadge = parentButton.parent!.findByProps({ testID: "workspace-session-count" });
+  const waitingBadgeTexts = waitingBadge.findAllByType("Text" as any);
+  assert.deepEqual(waitingBadgeTexts.map((node: any) => (node.children ?? []).join("")), ["1", "/1"], "R201: parent workspace active count is 1/1, child excluded");
+  assert.equal(waitingBadgeTexts[0]!.props.style.color, indicatorColor("waiting", lightTheme.colors as any), "active numerator uses the unified waiting accent");
+
+  // The remote running child-only workspace still keeps its normalized native
+  // running indicator and contributes both spinners (its project header and
+  // workspace row).
   const spinners = renderer.root.findAllByType("ActivityIndicator" as any);
   assert.equal(spinners.length, 2, "only the running remote child still spins");
 
-  assert.equal(textNodes(renderer, "等待中").length, 0, "R165: all-done aggregate is never waiting");
   assert.equal(
-    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 父工作区，等待中，0 个活跃，共 1 个会话，另有 1 个空闲未列出").length,
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && String(node.props.accessibilityLabel ?? "").startsWith("打开工作区 父工作区，已完成，")).length,
     0,
-    "native waiting wording is replaced by the unified aggregate",
+    "R201: no gray done aggregate remains for the waiting parent",
   );
   assert.equal(
-    renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "打开工作区 父工作区，已完成，0 个活跃，共 1 个会话，另有 1 个空闲未列出").length,
-    1,
-    "official-done parent is counted in the denominator and announced as hidden idle under unified done, never promoted to active or waiting",
+    renderer.root.findAll((node) => String(node.type) === "Pressable" && String(node.props.accessibilityLabel ?? "").startsWith("打开工作区 父工作区，待查看，")).length,
+    0,
+    "R201: the parent stays waiting, not green needs_review, while its remote child runs",
   );
   for (const legacyLabel of ["跨主机运行中", "跨主机待确认"]) {
     assert.equal(

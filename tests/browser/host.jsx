@@ -540,6 +540,14 @@ function fullAgentsForHost(serverId, includeBackground) {
         background: agent.background === true,
         archivedAt: agent.archivedAt ?? null,
         title: agent.title ?? null,
+        // R201: the complete public agent payload carries the same parent /
+        // lineage fields as the light snapshot (parentAgentId, parentAgent ref
+        // and the own label map, including paseo.parent-agent-id /
+        // paseo.parent-server-id). Project them faithfully so both snapshot
+        // paths are exercised against real fixture shapes.
+        ...(agent.parentAgentId !== undefined ? { parentAgentId: agent.parentAgentId } : {}),
+        ...(agent.parentAgent !== undefined ? { parentAgent: agent.parentAgent } : {}),
+        ...(agent.labels !== undefined ? { labels: agent.labels } : {}),
         // R50: the complete PaseoAgent snapshot carries the plugin-owned metadata
         // document (session-workbench-choices) verbatim; nothing is synthesized.
         ...(agent.metadata !== undefined ? { metadata: agent.metadata } : {}),

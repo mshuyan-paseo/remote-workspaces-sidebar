@@ -28,6 +28,8 @@ import {
   type WorkbenchReviewSummary,
 } from "./session-workbench-qa.ts";
 import {
+  PARENT_AGENT_LABEL,
+  PARENT_SERVER_LABEL,
   deriveUnifiedSessionState,
   isChildSessionSignals,
   type UnifiedSessionState,
@@ -193,28 +195,154 @@ export function deriveOfficialAgentBucket(snapshot: OfficialAgentSnapshot): Offi
 }
 
 /**
- * R165: the ONE complete-snapshot -> unified six-state adapter for the sidebar.
+ * R201: the concrete parent session address resolved from every public signal.
+ * `parentAgentId` is the host-qualified parent's agent id; `parentServerId` is
+ * the parent's host id. This is the pure resolver used by BOTH snapshot paths
+ * (light `PluginAgentSnapshot` and complete `PaseoAgent`): a dsh-orchestrator
+ * worker carries only labels (`paseo.parent-agent-id` /
+ * `paseo.parent-server-id`), so a boolean `isChild` alone is not enough to
+ * attribute an active child to its parent. Mirrors Paseo 0.22.4
+ * `getParentAddressFromLabels` priority (trimmed own label value first, absent
+ * parent-server label means the child's own host) and additionally falls back
+ * to the public direct pointer fields `parentAgentId` and `parentAgent.id`
+ * (then the tolerated legacy `parent.id`).
+ */
+export interface SessionParentAddress {
+  readonly parentAgentId: string;
+  readonly parentServerId: string;
+}
+
+export interface SessionParentSignals {
+  readonly hostId?: unknown;
+  readonly labels?: unknown;
+  readonly parentAgentId?: unknown;
+  readonly parentAgent?: unknown;
+  readonly parent?: unknown;
+}
+
+function nonBlankTrimmed(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** Own enumerable-or-not string label only; inherited/prototype keys never count. */
+function ownLabelString(labels: unknown, key: string): string | null {
+  if (typeof labels !== "object" || labels === null || Array.isArray(labels)) return null;
+  try {
+    if (!Object.prototype.hasOwnProperty.call(labels, key)) return null;
+    return nonBlankTrimmed((labels as Record<string, unknown>)[key]);
+  } catch {
+    // Hostile getters/proxies fail closed like every other state input.
+    return null;
+  }
+}
+
+function pointerAgentId(value: unknown): string | null {
+  const direct = nonBlankTrimmed(value);
+  if (direct !== null) return direct;
+  if (typeof value !== "object" || value === null) return null;
+  try {
+    return nonBlankTrimmed((value as { readonly id?: unknown }).id);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveSessionParentAddress(
+  signals: SessionParentSignals | null | undefined,
+): SessionParentAddress | null {
+  if (typeof signals !== "object" || signals === null) return null;
+  try {
+    const labels = signals.labels;
+    const parentAgentId =
+      ownLabelString(labels, PARENT_AGENT_LABEL) ??
+      nonBlankTrimmed(signals.parentAgentId) ??
+      pointerAgentId(signals.parentAgent) ??
+      pointerAgentId(signals.parent);
+    if (parentAgentId === null) return null;
+    const parentServerId = ownLabelString(labels, PARENT_SERVER_LABEL) ?? nonBlankTrimmed(signals.hostId);
+    if (parentServerId === null) return null;
+    return Object.freeze({ parentAgentId, parentServerId });
+  } catch {
+    return null;
+  }
+}
+
+export interface UnifiedOfficialOverlayOptions {
+  readonly isChild?: boolean;
+  readonly goalRunning?: boolean;
+  readonly hasActiveChild?: boolean;
+}
+
+/**
+ * R140 + R201: the ONE overlay function that maps an upstream official bucket
+ * to the effective official bucket before the shared six-state transition.
+ * It never invents a seventh state and never re-orders the shared priority:
+ *   - `goalRunning` (R140) may hold an official attention/done as running;
+ *   - `hasActiveChild` (R201) may lift ONLY a non-child main session whose
+ *     official bucket is attention/done (and that was not already lifted to
+ *     running by the goal overlay) to official `waiting`. needs_input/failed/
+ *     running/waiting and every child/background session pass through
+ *     unchanged; QA needs_confirm still wins inside the shared transition.
+ */
+export function applyUnifiedOfficialOverlays(
+  officialBucket: OfficialAgentStateBucket,
+  options: UnifiedOfficialOverlayOptions = {},
+): OfficialAgentStateBucket {
+  if (options.goalRunning === true && (officialBucket === "attention" || officialBucket === "done")) {
+    return "running";
+  }
+  if (
+    options.hasActiveChild === true &&
+    options.isChild !== true &&
+    (officialBucket === "attention" || officialBucket === "done")
+  ) {
+    return "waiting";
+  }
+  return officialBucket;
+}
+
+/**
+ * R165/R201: the ONE complete-snapshot -> unified six-state adapter for the sidebar.
  * Official Paseo buckets stay upstream in `deriveOfficialAgentBucket`; child/background
  * classification and workbench confirmation are the two orthogonal authoritative signals
  * normalized by the shared state machine (which also forces child QA signals inert and
  * maps a finished child straight to `done`). `goalRunning` is the R140 display-only
  * overlay for an idle session with an active unstalled workbench goal: it may only turn
  * an underlying official attention/done into an effective official running bucket before
- * the shared transition runs.
+ * the shared transition runs. R201 `hasActiveChild` is the same kind of pre-transition
+ * overlay: an idle main session with a still-active descendant is waiting on that child
+ * (official `waiting`, never a new state), while QA confirmation, error and own running
+ * keep their higher shared priority.
  */
 export function deriveUnifiedAgentState(
   snapshot: OfficialAgentSnapshot,
-  options: { readonly nowMs?: number; readonly goalRunning?: boolean } = {},
+  options: { readonly nowMs?: number; readonly goalRunning?: boolean; readonly hasActiveChild?: boolean } = {},
 ): UnifiedSessionState {
+  const isChild = isChildSessionSignals(snapshot);
   const officialBucket = deriveOfficialAgentBucket(snapshot);
-  const effectiveOfficial: OfficialAgentStateBucket =
-    options.goalRunning === true && (officialBucket === "attention" || officialBucket === "done")
-      ? "running"
-      : officialBucket;
+  const effectiveOfficial = applyUnifiedOfficialOverlays(officialBucket, {
+    isChild,
+    goalRunning: options.goalRunning,
+    hasActiveChild: options.hasActiveChild,
+  });
   return deriveUnifiedSessionState({
     officialBucket: effectiveOfficial,
-    isChild: isChildSessionSignals(snapshot),
+    isChild,
     hasPendingWorkbenchConfirmation: hasWorkbenchReview(snapshot, options.nowMs ?? Date.now()),
+  });
+}
+
+/** R201: same overlay for the reduced/light official bucket input. */
+export function deriveUnifiedLightState(
+  officialBucket: OfficialAgentStateBucket,
+  input: UnifiedOfficialOverlayOptions & { readonly hasPendingWorkbenchConfirmation?: boolean },
+): UnifiedSessionState {
+  return deriveUnifiedSessionState({
+    officialBucket: applyUnifiedOfficialOverlays(officialBucket, input),
+    isChild: input.isChild === true,
+    hasPendingWorkbenchConfirmation: input.hasPendingWorkbenchConfirmation === true,
   });
 }
 

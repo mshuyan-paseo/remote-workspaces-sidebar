@@ -344,16 +344,16 @@ test("session-model: R72 excludes a running child of an idle parent from lists a
   const view = buildSessionIndex(rows, { showBackgroundSessions: false, searchTerms: [] }).views.get(wsKey("h1", "w1"));
   assert.deepEqual(view.visibleRows.map((row) => row.id), ["parent", "other1", "other2", "other3", "other4", "other5", "other6"], "the child row is skipped at the source; only top-level rows belong to the workspace view");
   assert.equal(view.visibleRows.some((row) => row.id === "child"), false, "the running child is absent from every visible row");
-  assert.deepEqual(ids(view.listedTree.roots), [], "the parent is official done and hidden; the running child is never promoted into its place or listed");
-  assert.deepEqual(ids(view.withIdleTree.roots), ["other1", "other2", "other3", "other4", "other5", "other6", "parent"], "查看全部 reveals only top-level done rows, most recent first, with no nested child nodes");
+  assert.deepEqual(ids(view.listedTree.roots), ["parent"], "R201: the idle parent is promoted to unified waiting and listed; the running child is never promoted into its place or listed");
+  assert.deepEqual(ids(view.withIdleTree.roots), ["parent", "other1", "other2", "other3", "other4", "other5", "other6"], "查看全部 lists the waiting parent first, then the other top-level done rows most recent first, with no nested child nodes");
   for (const root of view.withIdleTree.roots) {
     assert.equal(root.depth, 0);
     assert.equal(root.children.length, 0);
   }
   assert.equal(sessionStateBucket(parent), "done");
   assert.equal(sessionStateBucket(child), "running", "official status of the raw child row itself is unchanged");
-  assert.deepEqual(view.summaryAll, { total: 7, running: 0, active: 0, leadKind: null, state: "done", idle: 7 }, "the running child adds neither active nor total; the 7 top-level done rows remain");
-  assert.equal(view.unlistedIdle, 7);
+  assert.deepEqual(view.summaryAll, { total: 7, running: 0, active: 1, leadKind: "waiting", state: "waiting", idle: 6 }, "R201: only the waiting parent counts active; the running child adds neither active nor total; the other 6 top-level done rows remain idle");
+  assert.equal(view.unlistedIdle, 6);
   const all = buildSessionTree(rows);
   const forestParent = all.roots.find((node) => node.row.id === "parent");
   assert.ok(forestParent, "generic forest builder without the display index filter still nests raw rows by parent pointers only");

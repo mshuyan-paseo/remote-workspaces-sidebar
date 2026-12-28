@@ -64,13 +64,13 @@ test("R-ShowAllIdle model: R72 withIdleTree lists only top-level sessions (no ch
   const doneChild = makeRow("done-child", { status: "closed", parentAgent: doneParent.ref, lastActivityAt: at(3) });
   const view = buildSessionIndex([doneParent, runningChild, doneChild], NO_BG).views.get(W1);
   assert.deepEqual(view.visibleRows.map((row) => row.id), ["done-parent"], "R72: both child rows are skipped at the source before any tree is built");
-  assert.deepEqual(ids(view.listedTree.roots), [], "default lists nothing: the done parent is hidden and the running child is never promoted");
+  assert.deepEqual(ids(view.listedTree.roots), ["done-parent"], "R201: the parent is promoted to waiting on its active child and listed; the running child itself is never promoted");
   assert.deepEqual(ids(view.withIdleTree.roots), ["done-parent"], "with idle shown the real done parent becomes the root once");
   assert.equal(view.withIdleTree.roots[0].depth, 0);
   assert.deepEqual(view.withIdleTree.roots[0].children, [], "查看全部 never reveals or nests running/done sub-sessions");
   assert.equal(flatten(view.withIdleTree.roots).length, 1, "only the top-level session is reachable; children are not duplicated as promoted or nested rows");
-  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 0, leadKind: null, state: "done", idle: 1 }, "counts/totals exclude both children; running child never adds an active numerator");
-  assert.equal(view.unlistedIdle, 1);
+  assert.deepEqual(view.summaryAll, { total: 1, running: 0, active: 1, leadKind: "waiting", state: "waiting", idle: 0 }, "R201: only the top-level parent counts as one active waiting session; both children are excluded from totals and the running child never inflates the numerator");
+  assert.equal(view.unlistedIdle, 0);
 
   const searching = buildSessionIndex([makeRow("idle-hit", { title: "发布检查空闲" }), makeRow("idle-other", { title: "普通空闲" })], { ...NO_BG, searchTerms: ["发布"] }).views.get(W1);
   assert.deepEqual(ids(searching.matchedTree.roots), ["idle-hit"], "title-only search keeps listing matched official done rows without any click");

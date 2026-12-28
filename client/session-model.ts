@@ -19,13 +19,16 @@ import {
   agentStateKey,
   deriveOfficialAgentBucket,
   deriveUnifiedAgentState,
+  deriveUnifiedLightState,
   deriveReducedSessionBucket,
   isCompleteSnapshotAuthoritative,
   pendingUserChoicesStatusFromSummary,
+  resolveSessionParentAddress,
   summarizePendingUserChoices,
   type OfficialAgentSnapshot,
   type OfficialAgentStateBucket,
   type PendingUserChoicesSummary,
+  type SessionParentAddress,
 } from "./official-agent-state.ts";
 import {
   PARENT_AGENT_LABEL,
@@ -114,6 +117,17 @@ export interface SessionRowSnapshot {
    * to the parent archive cascade through the unfiltered snapshot.
    */
   readonly isChild?: boolean;
+  /**
+   * R201: concrete parent session reference resolved at light-wire encode time
+   * from own labels (paseo.parent-agent-id / paseo.parent-server-id) or the
+   * public parentAgentId / parentAgent.id fields. `parentAgentId` is the parent
+   * session id, `parentServerId` the parent host id (own host when no
+   * parent-server label exists). Absent on legacy wires / non-child rows.
+   */
+  readonly parentAgentId?: string | null;
+  readonly parentServerId?: string | null;
+  /** R201: archived timestamp projected from the light snapshot when present; non-empty means archived. */
+  readonly archivedAt?: string | null;
   /** Host label `paseo.open-agent-tab.* === "true"`: archiving the parent detaches instead of cascading. */
   readonly openAgentTab: boolean;
   readonly id: string;
@@ -176,6 +190,9 @@ interface EncodedSessionWire {
   readonly workspace: WorkspaceRef;
   readonly parentAgent: AgentRef | null;
   readonly isChild: boolean;
+  readonly parentAgentId: string | null;
+  readonly parentServerId: string | null;
+  readonly archivedAt: string | null;
   readonly openAgentTab: boolean;
   readonly id: string;
   readonly workspaceId: string;
@@ -238,6 +255,19 @@ function snapshotIsChild(agent: PluginAgentSnapshot): boolean {
   });
 }
 
+/** R201: archivedAt is only meaningful as a non-blank timestamp string. */
+function archivedAtOf(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function snapshotArchivedAt(agent: PluginAgentSnapshot): string | null {
+  try {
+    return archivedAtOf((agent as unknown as { readonly archivedAt?: unknown }).archivedAt);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * One agent -> one stable group: the key is the agent identity and the title
  * carries the row selection. Unchanged frozen snapshots reuse their cached
@@ -264,6 +294,9 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
       ? metadataDescriptor.value
       : undefined;
     const goalActivity = extractGoalActivity(safeMetadata as PluginAgentSnapshot["metadata"]);
+    // R201: the light projection carries the concrete parent reference (dsh
+    // workers only expose labels), so wire/light and complete paths agree.
+    const parentAddress = resolveSessionParentAddress(agent);
     const wire: EncodedSessionWire = {
       v: 1,
       ref: {
@@ -288,6 +321,9 @@ export function encodeSessionGroup(agent: PluginAgentSnapshot): SessionGroupDesc
           }
         : null,
       isChild: snapshotIsChild(agent),
+      parentAgentId: parentAddress?.parentAgentId ?? null,
+      parentServerId: parentAddress?.parentServerId ?? null,
+      archivedAt: snapshotArchivedAt(agent),
       openAgentTab: hasOpenAgentTabLabel(agent.labels),
       id: agent.id,
       workspaceId: agent.workspaceId,
@@ -334,6 +370,9 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     typeof parsed.background !== "boolean" ||
     typeof parsed.openAgentTab !== "boolean" ||
     (parsed.isChild !== undefined && typeof parsed.isChild !== "boolean") ||
+    (parsed.parentAgentId !== undefined && parsed.parentAgentId !== null && typeof parsed.parentAgentId !== "string") ||
+    (parsed.parentServerId !== undefined && parsed.parentServerId !== null && typeof parsed.parentServerId !== "string") ||
+    (parsed.archivedAt !== undefined && parsed.archivedAt !== null && typeof parsed.archivedAt !== "string") ||
     (parsed.title !== null && typeof parsed.title !== "string") ||
     typeof parsed.lastActivityAt !== "string" ||
     typeof parsed.requiresAttention !== "boolean" ||
@@ -369,6 +408,21 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     if (parsedGoal) goalActivity = parsedGoal;
     // Malformed/forged goal projections fail closed; the row keeps its official bucket.
   }
+  // R201: concrete parent reference. New wires carry the canonical fields;
+  // legacy wires fall back to the public parentAgent ref when present.
+  const wireParentAgentId = typeof parsed.parentAgentId === "string" && parsed.parentAgentId.trim().length > 0
+    ? parsed.parentAgentId.trim()
+    : null;
+  const decodedParentAgentId = wireParentAgentId ?? (parentAgent ? parentAgent.id : null);
+  const wireParentServerId = typeof parsed.parentServerId === "string" && parsed.parentServerId.trim().length > 0
+    ? parsed.parentServerId.trim()
+    : null;
+  const decodedParentServerId = decodedParentAgentId === null
+    ? null
+    : wireParentServerId ?? (parentAgent && typeof parentAgent.hostId === "string" && parentAgent.hostId.length > 0
+        ? parentAgent.hostId
+        : parsed.hostId);
+  const decodedArchivedAt = archivedAtOf(parsed.archivedAt);
   return {
     ref: { kind: "agent", key: ref.key, hostId: ref.hostId, id: ref.id },
     hostId: parsed.hostId,
@@ -380,6 +434,10 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
     // back to its parent pointer. A parent pointer always wins over a stale
     // explicit false so contradictory legacy rows can never be promoted.
     isChild: parsed.isChild === true || parentAgent !== null,
+    ...(decodedParentAgentId !== null && decodedParentServerId !== null
+      ? { parentAgentId: decodedParentAgentId, parentServerId: decodedParentServerId }
+      : {}),
+    ...(decodedArchivedAt !== null ? { archivedAt: decodedArchivedAt } : {}),
     openAgentTab: parsed.openAgentTab,
     id: parsed.id,
     workspaceId: parsed.workspaceId,
@@ -406,6 +464,254 @@ export function decodeSessionSnapshot(title: string | null | undefined): Session
  */
 export function isChildSession(row: Pick<SessionRowSnapshot, "isChild" | "parentAgent">): boolean {
   return Boolean(row.isChild || row.parentAgent);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * R201 — active-child roll-up: idle parents waiting on any still-active descendant.
+ *
+ * One pure computation shared by both snapshot paths:
+ *   - light rows are authoritative when the complete directory is absent, stale
+ *     (offline host with a newer light row) or not authoritative for that host;
+ *   - complete snapshots are authoritative while the host connection is live
+ *     and after the light row is not newer than the complete updatedAt, using
+ *     the exact same `isCompleteSnapshotAuthoritative` rule as decoration.
+ * A child's lineage is taken from the authoritative source first and may fall
+ * back to the other path (parent links are immutable), so a complete payload
+ * without optional lineage fields never flashes the parent back to done.
+ * ------------------------------------------------------------------------------------------- */
+
+function rowStateSignals(row: SessionRowSnapshot) {
+  return {
+    ...(typeof row.parentAgentId === "string" && row.parentAgentId.trim().length > 0
+      ? { parentAgentId: row.parentAgentId }
+      : {}),
+    parentAgent: row.parentAgent,
+    background: row.background === true,
+    ...(row.isChild === true
+      ? { labels: { [PARENT_AGENT_LABEL]: row.parentAgentId ?? "rws-encoded-child" } }
+      : {}),
+  };
+}
+
+function rowParentAddress(row: SessionRowSnapshot): SessionParentAddress | null {
+  const parentAgentId =
+    typeof row.parentAgentId === "string" && row.parentAgentId.trim().length > 0
+      ? row.parentAgentId.trim()
+      : typeof row.parentAgent?.id === "string" && row.parentAgent.id.trim().length > 0
+        ? row.parentAgent.id.trim()
+        : null;
+  if (parentAgentId === null) return null;
+  const labeledHost =
+    typeof row.parentServerId === "string" && row.parentServerId.trim().length > 0
+      ? row.parentServerId.trim()
+      : null;
+  const refHost =
+    typeof row.parentAgent?.hostId === "string" && row.parentAgent.hostId.trim().length > 0
+      ? row.parentAgent.hostId.trim()
+      : null;
+  const parentServerId = labeledHost ?? refHost ?? row.hostId;
+  if (!parentServerId) return null;
+  return { parentAgentId, parentServerId };
+}
+
+function completeParentAddress(complete: OfficialAgentSnapshot, hostId: string): SessionParentAddress | null {
+  return resolveSessionParentAddress({
+    hostId,
+    labels: complete.labels,
+    parentAgentId: complete.parentAgentId,
+    parentAgent: complete.parentAgent,
+    parent: complete.parent,
+  });
+}
+
+function completeGoalRunning(
+  complete: OfficialAgentSnapshot,
+  baseOfficial: OfficialAgentStateBucket,
+  nowMs: number,
+): boolean {
+  if ((baseOfficial === "attention" || baseOfficial === "done") && complete.status === "idle") {
+    const activeGoal = readActiveUnstalledGoal(complete, nowMs);
+    if (activeGoal && (baseOfficial === "attention" || activeGoal.loopState !== null)) return true;
+  }
+  return false;
+}
+
+function lightGoalRunning(
+  row: SessionRowSnapshot,
+  baseOfficial: OfficialAgentStateBucket,
+  nowMs: number,
+): boolean {
+  if ((baseOfficial === "attention" || baseOfficial === "done") && row.status === "idle") {
+    const activeGoal = row.goalActivity ? evaluateGoalActivity(row.goalActivity, nowMs) : null;
+    if (activeGoal && (baseOfficial === "attention" || activeGoal.loopState !== null)) return true;
+  }
+  return false;
+}
+
+/**
+ * R201 active-child axiom: a child is active only while unarchived, not
+ * closed/error, and either its official lifecycle is running/initializing or
+ * its own derived unified state is running/waiting. Idle/finished/error/done
+ * children are never active; a child waiting on its own background work or
+ * live goal is active.
+ */
+function isActiveChildLifecycle(status: string, derived: UnifiedSessionState): boolean {
+  if (status === "closed" || status === "error") return false;
+  return status === "running" || status === "initializing" || derived === "running" || derived === "waiting";
+}
+
+interface ActiveChildResolution {
+  readonly active: boolean;
+  readonly parent: SessionParentAddress | null;
+}
+
+const NOT_AN_ACTIVE_CHILD: ActiveChildResolution = Object.freeze({ active: false, parent: null });
+
+function resolveCompleteChild(
+  complete: OfficialAgentSnapshot,
+  row: SessionRowSnapshot | undefined,
+  hostId: string,
+  nowMs: number,
+): ActiveChildResolution {
+  const completeIsChild = isChildSessionSignals(complete);
+  const rowIsChild = row ? isChildSessionSignals(rowStateSignals(row)) : false;
+  const isChild = completeIsChild || rowIsChild || (row ? isChildSession(row) : false);
+  if (!isChild) return NOT_AN_ACTIVE_CHILD;
+  const parent = completeParentAddress(complete, hostId) ?? (row ? rowParentAddress(row) : null);
+  if (!parent) return NOT_AN_ACTIVE_CHILD;
+  if (archivedAtOf(complete.archivedAt) !== null) return NOT_AN_ACTIVE_CHILD;
+  if (complete.status === "closed" || complete.status === "error") return NOT_AN_ACTIVE_CHILD;
+  const baseOfficial = deriveOfficialAgentBucket(complete);
+  const goalRunning = completeGoalRunning(complete, baseOfficial, nowMs);
+  // Preserve the exact merged child-state snapshot used by decoration when the
+  // complete payload itself does not expose the row's encoded lineage.
+  const stateSnapshot: OfficialAgentSnapshot = completeIsChild || !rowIsChild || !row
+    ? complete
+    : {
+        ...complete,
+        background: complete.background === true || row.background === true,
+        ...(row.parentAgent && !complete.parentAgent ? { parentAgent: row.parentAgent } : {}),
+        ...(row.parentAgentId && !complete.parentAgentId ? { parentAgentId: row.parentAgentId } : {}),
+        labels: { ...(complete.labels ?? {}), [PARENT_AGENT_LABEL]: "rws-encoded-child" },
+      };
+  const derived = deriveUnifiedAgentState(stateSnapshot, { nowMs, goalRunning });
+  return { active: isActiveChildLifecycle(complete.status, derived), parent };
+}
+
+function resolveRowChild(
+  row: SessionRowSnapshot,
+  complete: OfficialAgentSnapshot | undefined,
+  hostId: string,
+  nowMs: number,
+): ActiveChildResolution {
+  const rowIsChild =
+    isChildSessionSignals(rowStateSignals(row)) ||
+    isChildSession(row) ||
+    (complete ? isChildSessionSignals(complete) : false);
+  if (!rowIsChild) return NOT_AN_ACTIVE_CHILD;
+  const parent = rowParentAddress(row) ?? (complete ? completeParentAddress(complete, hostId) : null);
+  if (!parent) return NOT_AN_ACTIVE_CHILD;
+  if (archivedAtOf(row.archivedAt) !== null) return NOT_AN_ACTIVE_CHILD;
+  if (row.status === "closed" || row.status === "error") return NOT_AN_ACTIVE_CHILD;
+  const baseOfficial = deriveReducedSessionBucket(row);
+  const goalRunning = lightGoalRunning(row, baseOfficial, nowMs);
+  const derived = deriveUnifiedLightState(baseOfficial, {
+    isChild: rowIsChild,
+    goalRunning,
+    hasActiveChild: false,
+    hasPendingWorkbenchConfirmation: false,
+  });
+  return { active: isActiveChildLifecycle(row.status, derived), parent };
+}
+
+function authoritativeParentAddressOfKey(
+  key: string,
+  rowsByKey: ReadonlyMap<string, SessionRowSnapshot>,
+  fullStates: SessionStateMap | null | undefined,
+  liveHostIds: ReadonlySet<string> | null | undefined,
+): SessionParentAddress | null {
+  const row = rowsByKey.get(key);
+  const complete = fullStates?.get(key);
+  if (!row && !complete) return null;
+  const separator = key.indexOf("\u0000");
+  const hostId = separator >= 0 ? key.slice(0, separator) : row!.hostId;
+  const connectionLive = liveHostIds ? liveHostIds.has(hostId) : true;
+  const useComplete = Boolean(complete) && (
+    !row || isCompleteSnapshotAuthoritative(
+      complete!.updatedAt,
+      row.updatedAt ?? row.lastActivityAt,
+      connectionLive,
+    )
+  );
+  if (useComplete) return completeParentAddress(complete!, hostId) ?? (row ? rowParentAddress(row) : null);
+  return (row ? rowParentAddress(row) : null) ?? (complete ? completeParentAddress(complete, hostId) : null);
+}
+
+export interface ActiveChildParentOptions {
+  /** Complete official snapshots keyed `hostId + "\\0" + agentId` (`OfficialAgentStateDirectory.states`). */
+  readonly fullAgentStates?: SessionStateMap | null;
+  /** Hosts whose complete subscription is live/authoritative (`OfficialAgentStateDirectory.liveHostIds`). */
+  readonly liveAgentHostIds?: ReadonlySet<string> | null;
+  /** Single evaluation instant for goal/activity overlays (defaults to Date.now()). */
+  readonly nowMs?: number;
+}
+
+/**
+ * R201 pure authority: returns the host-qualified `sessionKey` of every parent
+ * (direct or transitive ancestor) that currently owns at least one active
+ * child. All candidates come from the union of light rows and complete
+ * snapshots so either path alone is sufficient. The upward walk is iterative
+ * with a per-child `visited` set, so arbitrarily deep chains never overflow
+ * the stack and cyclic/self-referential parent pointers always terminate.
+ * Only child-session parent links participate: an unrelated main session or a
+ * completed/archived child can never mark anyone.
+ */
+export function computeActiveChildParentKeys(
+  rows: readonly SessionRowSnapshot[],
+  options: ActiveChildParentOptions = {},
+): ReadonlySet<string> {
+  const fullStates = options.fullAgentStates ?? null;
+  const liveHostIds = options.liveAgentHostIds ?? null;
+  const nowMs = typeof options.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const rowsByKey = new Map<string, SessionRowSnapshot>();
+  for (const row of rows) rowsByKey.set(sessionKey(row.hostId, row.id), row);
+  const candidates = new Set<string>(rowsByKey.keys());
+  if (fullStates) for (const key of fullStates.keys()) candidates.add(key);
+
+  const parentKeys = new Set<string>();
+  for (const key of candidates) {
+    const row = rowsByKey.get(key);
+    const complete = fullStates?.get(key);
+    if (!row && !complete) continue;
+    const separator = key.indexOf("\u0000");
+    const hostId = separator >= 0 ? key.slice(0, separator) : row!.hostId;
+    const connectionLive = liveHostIds ? liveHostIds.has(hostId) : true;
+    const useComplete = Boolean(complete) && (
+      !row || isCompleteSnapshotAuthoritative(
+        complete!.updatedAt,
+        row.updatedAt ?? row.lastActivityAt,
+        connectionLive,
+      )
+    );
+    const resolution = useComplete
+      ? resolveCompleteChild(complete!, row, hostId, nowMs)
+      : row
+        ? resolveRowChild(row, complete, hostId, nowMs)
+        : NOT_AN_ACTIVE_CHILD;
+    if (!resolution.active || !resolution.parent) continue;
+    // Mark the direct parent and every transitive ancestor main; the child's
+    // own key is pre-visited so a self-parent can never mark itself.
+    const visited = new Set<string>([key]);
+    let parent: SessionParentAddress | null = resolution.parent;
+    while (parent !== null) {
+      const parentKey = sessionKey(parent.parentServerId, parent.parentAgentId);
+      if (visited.has(parentKey)) break;
+      visited.add(parentKey);
+      parentKeys.add(parentKey);
+      parent = authoritativeParentAddressOfKey(parentKey, rowsByKey, fullStates, liveHostIds);
+    }
+  }
+  return parentKeys;
 }
 
 /** Trimmed non-empty title, or the fixed fallback for blank/missing titles. */
@@ -462,6 +768,14 @@ export function decorateSessionStates(
   nowMs: number = Date.now(),
 ): readonly SessionRowSnapshot[] {
   if (rows.length === 0) return rows;
+  // R201: one pure roll-up over EVERY row (children included) decides which
+  // parents currently own an active child. Only those keys are lifted to
+  // waiting; child rows themselves still fall through R72 below.
+  const activeChildParentKeys = computeActiveChildParentKeys(rows, {
+    fullAgentStates: fullStates,
+    liveAgentHostIds: liveHostIds,
+    nowMs,
+  });
   return rows.map((row) => {
     const complete = fullStates?.get(agentStateKey(row.hostId, row.id));
     // RWS-01/R165: ONE authority decision drives the official base bucket, the
@@ -500,25 +814,15 @@ export function decorateSessionStates(
     // background flag; a live complete snapshot may also expose raw parent/label
     // fields. background === true is child-like for STATE only (it can still be
     // listed when the user opts into background sessions).
-    const rowSignals = {
-      parentAgent: row.parentAgent,
-      background: row.background === true,
-      ...(row.isChild === true ? { labels: { [PARENT_AGENT_LABEL]: "rws-encoded-child" } } : {}),
-    };
-    const rowIsChild = isChildSessionSignals(rowSignals);
+    const rowIsChild = isChildSessionSignals(rowStateSignals(row));
     // R140 R5 display-only goal overlay (same rule as island readActiveUnstalledGoal):
     // only an idle session whose underlying official bucket is attention/done may be
     // shown as running while an active unstalled goal exists. It is applied BEFORE
     // the shared transition, never as a local seventh state.
-    let goalRunning = false;
-    if ((baseOfficial === "attention" || baseOfficial === "done") && (useComplete ? complete!.status : row.status) === "idle") {
-      const activeGoal = useComplete
-        ? readActiveUnstalledGoal(complete!, nowMs)
-        : row.goalActivity
-          ? evaluateGoalActivity(row.goalActivity, nowMs)
-          : null;
-      if (activeGoal && (baseOfficial === "attention" || activeGoal.loopState !== null)) goalRunning = true;
-    }
+    const goalRunning = useComplete
+      ? completeGoalRunning(complete!, baseOfficial, nowMs)
+      : lightGoalRunning(row, baseOfficial, nowMs);
+    const hasActiveChild = activeChildParentKeys.has(agentStateKey(row.hostId, row.id));
     let bucket: SessionStatusKind;
     if (useComplete) {
       const completeIsChild = isChildSessionSignals(complete!);
@@ -528,13 +832,15 @@ export function decorateSessionStates(
             ...complete!,
             background: complete!.background === true || row.background === true,
             ...(row.parentAgent && !complete!.parentAgent ? { parentAgent: row.parentAgent } : {}),
+            ...(row.parentAgentId && !complete!.parentAgentId ? { parentAgentId: row.parentAgentId } : {}),
             labels: { ...(complete!.labels ?? {}), [PARENT_AGENT_LABEL]: "rws-encoded-child" },
           };
-      bucket = deriveUnifiedAgentState(stateSnapshot, { nowMs, goalRunning });
+      bucket = deriveUnifiedAgentState(stateSnapshot, { nowMs, goalRunning, hasActiveChild });
     } else {
-      bucket = deriveUnifiedSessionState({
-        officialBucket: goalRunning ? "running" : baseOfficial,
+      bucket = deriveUnifiedLightState(baseOfficial, {
         isChild: rowIsChild,
+        goalRunning,
+        hasActiveChild,
         hasPendingWorkbenchConfirmation: pending,
       });
     }
@@ -1018,9 +1324,11 @@ export function buildSessionIndex(
   const optionsKey = `${options.showBackgroundSessions ? "1" : "0"}\u0000${terms.join("\u0000")}`;
   const previousViews = previous && previous.optionsKey === optionsKey ? previous.views : null;
 
-  // R160 addendum 4: attach the official bucket from complete snapshots (or
-  // the same official function over reduced fields) before any grouping.
-  // There is deliberately no parent/child state propagation here.
+  // R160 addendum 4 + R201: attach the unified bucket before any grouping.
+  // `decorateSessionStates` is the single authority: complete snapshots (or
+  // reduced light fields) feed the shared six-state transition, and the R201
+  // active-child roll-up inside it lifts only idle non-child parents to
+  // official waiting. R72 still drops every child row from the display below.
   const decoratedRows = decorateSessionStates(rows, options.fullAgentStates, options.liveAgentHostIds, options.nowMs);
   const grouped = new Map<string, SessionRowSnapshot[]>();
   for (const row of decoratedRows) {
