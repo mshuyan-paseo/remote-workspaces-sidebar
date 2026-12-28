@@ -611,14 +611,25 @@ function hasArchiveSignalOnEitherSide(row: SessionRowSnapshot | undefined, compl
 }
 
 /**
- * R201 rework M1/M2 active-child axiom: after excluding archived / closed /
- * error children, a child is active when its official lifecycle is
+ * R201 rework M1/M2 + R2-M1 active-child axiom: after excluding archived /
+ * closed / error children, a child is active when its official lifecycle is
  * running/initializing, its own derived unified state is running/waiting, or
  * its derived state is needs_confirm (official permission approval on an idle
  * child). Raw QA/legacy pending confirmation is checked separately by callers
  * (M2) so the child itself stays un-tinted in R165.
+ *
+ * R2-M1: the authoritative official bucket "failed" (requiresAttention=true +
+ * attentionReason="error", even when the raw lifecycle still says
+ * running/initializing or idle) and its derived unified "error" are ALWAYS
+ * ineligible — checked before any raw-status branch so leaves and intermediate
+ * conduits follow the same axiom.
  */
-function isActiveChildLifecycle(status: string, derived: UnifiedSessionState): boolean {
+function isActiveChildLifecycle(
+  status: string,
+  derived: UnifiedSessionState,
+  officialBucket: OfficialAgentStateBucket,
+): boolean {
+  if (officialBucket === "failed" || derived === "error") return false;
   if (status === "closed" || status === "error") return false;
   return (
     status === "running" ||
@@ -667,7 +678,10 @@ function resolveCompleteChild(
         labels: { ...(complete.labels ?? {}), [PARENT_AGENT_LABEL]: "rws-encoded-child" },
       };
   const derived = deriveUnifiedAgentState(stateSnapshot, { nowMs, goalRunning });
-  return { active: pendingConfirmation || isActiveChildLifecycle(complete.status, derived), parent };
+  // R2-M1: unified error from the authoritative official failed bucket wins
+  // even over a raw QA card; never let pendingConfirmation OR it back to active.
+  if (baseOfficial === "failed" || derived === "error") return NOT_AN_ACTIVE_CHILD;
+  return { active: pendingConfirmation || isActiveChildLifecycle(complete.status, derived, baseOfficial), parent };
 }
 
 function resolveRowChild(
@@ -696,7 +710,8 @@ function resolveRowChild(
     hasActiveChild: false,
     hasPendingWorkbenchConfirmation: false,
   });
-  return { active: pendingConfirmation || isActiveChildLifecycle(row.status, derived), parent };
+  if (baseOfficial === "failed" || derived === "error") return NOT_AN_ACTIVE_CHILD;
+  return { active: pendingConfirmation || isActiveChildLifecycle(row.status, derived, baseOfficial), parent };
 }
 
 interface NodeAuthority {
@@ -735,17 +750,30 @@ function authorityParentAddress(authority: NodeAuthority): SessionParentAddress 
 }
 
 /**
- * R201 rework M4: an intermediate child gates multi-level roll-up. It is a
- * valid conduit while its authoritative state is unarchived and neither
- * closed nor error (idle/done/finished-unread/running/initializing/waiting/
- * needs_confirm all conduct). If either side exposes an archive signal (valid
- * or malformed fail-closed), or its authoritative status is closed/error, the
- * upward walk stops without marking this intermediate or any ancestor above.
+ * R201 rework M4 + R2-M1: an intermediate child gates multi-level roll-up. It
+ * is a valid conduit while its authoritative state is unarchived and neither
+ * raw closed/error nor unified error. R2-M1: the authoritative official bucket
+ * is evaluated with the same source as leaf decoration —
+ * deriveOfficialAgentBucket(complete) for the complete path and
+ * deriveReducedSessionBucket(row) for the light path — so an unread error
+ * (`requiresAttention=true`, `attentionReason="error"`, official "failed")
+ * truncates even when the raw lifecycle still reads idle/running/initializing.
+ * finished-unread, normal done/read-error done, running, waiting, initializing
+ * and needs_confirm still conduct. The upward walk stops without marking this
+ * intermediate or any ancestor above when blocked.
  */
 function isBlockedIntermediate(authority: NodeAuthority): boolean {
   if (hasArchiveSignalOnEitherSide(authority.row, authority.complete)) return true;
-  const status = authority.useComplete ? authority.complete?.status : authority.row?.status;
-  return status === "closed" || status === "error";
+  if (authority.useComplete) {
+    const complete = authority.complete;
+    if (!complete) return false;
+    if (complete.status === "closed" || complete.status === "error") return true;
+    return deriveOfficialAgentBucket(complete) === "failed";
+  }
+  const row = authority.row;
+  if (!row) return false;
+  if (row.status === "closed" || row.status === "error") return true;
+  return deriveReducedSessionBucket(row) === "failed";
 }
 
 export interface ActiveChildParentOptions {
@@ -770,8 +798,10 @@ export interface ActiveChildParentOptions {
  * authoritative QA/legacy confirmation is active-for-parent while its own
  * unified state stays unchanged. M3/S1: archive is tri-state fail-closed and
  * irreversible — either complete or light side showing archived/malformed
- * makes the child ineligible. M4: an intermediate child only conducts roll-up
- * when its authoritative state is unarchived and neither closed nor error.
+ * makes the child ineligible. M4 + R2-M1: an intermediate child only conducts
+ * roll-up when its authoritative state is unarchived and neither raw
+ * closed/error nor official failed (unified error); leaves share the same
+ * authoritative official-failed exclusion.
  */
 export function computeActiveChildParentKeys(
   rows: readonly SessionRowSnapshot[],

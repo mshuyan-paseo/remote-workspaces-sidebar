@@ -273,17 +273,20 @@ export function resolveSessionParentAddress(
       refParentId ??
       pointerAgentId(signals.parent);
     if (parentAgentId === null) return null;
-    // S2: when the parent id itself came from the public `parentAgent` ref
-    // fallback (no label, no direct parentAgentId), prefer that ref's non-blank
-    // `hostId` so the new wire and the legacy-wire row decoder agree on
-    // cross-host refs. Missing/blank ref host still falls back to the child's
-    // own host; label/direct-parent sources keep the official same-host rule.
-    const refFallbackHost = labelParentId === null && directParentId === null && refParentId !== null
+    // S2 + R2-S1: the public `parentAgent` ref describes the same parent
+    // whenever its trimmed id equals the final resolved parent id — regardless
+    // of whether that final id came from a label, direct parentAgentId or the
+    // ref itself. In that case its non-blank trimmed `hostId` is preferred over
+    // the child's own host, so mixed lineage shapes and legacy-wire decoding
+    // agree on cross-host refs. A ref with a different id never leaks its host;
+    // a missing/blank ref host still falls back to the child's own host, and an
+    // explicit parent-server-id label remains the highest-priority host source.
+    const refPreferredHost = refParentId !== null && refParentId === parentAgentId
       ? pointerHostId(signals.parentAgent)
       : null;
     const parentServerId =
       ownLabelString(labels, PARENT_SERVER_LABEL) ??
-      refFallbackHost ??
+      refPreferredHost ??
       nonBlankTrimmed(signals.hostId);
     if (parentServerId === null) return null;
     return Object.freeze({ parentAgentId, parentServerId });

@@ -21,6 +21,12 @@
 - **S2 ref-host 一致 / S3 契约如实**：`resolveSessionParentAddress` 在无 `paseo.parent-server-id` 标签且父 ID 来自 `parentAgent` 指针回退时优先 trim 的 `parentAgent.hostId`，缺失/空白才回退子会话 `hostId`，与 legacy wire `rowParentAddress` 一致；直接 `parentAgentId`/标签源保持原有宿主语义。`REQUIREMENTS.md` REQ-25 更正为 `@getpaseo/plugin@0.22.4` 公开 `contracts.d.ts` 暂未声明 `archivedAt`，轻量侧为防御式读取、完整 live 由 `PaseoAgent.archivedAt` 兜底。
 - **测试**：新增 `tests/r201-active-child-waiting-rework1.test.mjs` 7 条；旧 `5a64ace4` 红基线 `logs/r201-rework1-red.log` **7 tests / 0 pass / 7 fail**，修复后 `logs/r201-rework1-green.log` **7/7 pass**。原 `tests/r201-active-child-waiting.test.mjs` 仅按 S2 同步两处 ref-host 断言；原 UI 结构/真实 Edge 用例、R72/R165 守卫全部保留。全套 ASCII 长名 TEMP/TMP + `msedge` 门禁与 `release-guard --diff-base v0.13.4` 结果见仓外 `report-r201.md` 返工 #1 章节。
 
+### R201 返工 #2：第二轮终审 R2-M1 + R2-S1 极简收口（同分支普通追加提交，版本保持 `0.13.4`，不发版）
+
+- **R2-M1 官方 failed/统一 error 截断**：`client/session-model.ts#isBlockedIntermediate` 在归档/畸形归档与原始 `closed`/`error` 之外，接入同权威源官方桶判定（完整路径 `deriveOfficialAgentBucket(complete) === "failed"`，轻量路径 `deriveReducedSessionBucket(row) === "failed"`），命中统一 `error` 立即截断（不标中间层 B 也不向祖先 A 传递）。`isActiveChildLifecycle` 增加权威官方桶参数，`officialBucket === "failed"` 或衍生 `derived === "error"` 在原始 `running`/`initializing` 分支之前直接判定非活跃；`resolveCompleteChild`/`resolveRowChild` 在 `pendingConfirmation ||` 之前对 failed/error 提前返回，残留 QA 卡也不能让报错子会话复活。叶子与中间层 100% 同一公理；`finished-unread`、普通 done/已读报错回落 done、running/initializing/waiting/needs_confirm 中间层继续传导。
+- **R2-S1 同 id `parentAgent` ref host 优先**：`client/official-agent-state.ts#resolveSessionParentAddress` 在无自有 `paseo.parent-server-id` 标签时，只要 `parentAgent` 指针存在、trim 后 `parentAgent.id === finalParentId` 且 trim 后 `parentAgent.hostId` 非空，无论最终父 ID 来自直接 `parentAgentId`、标签还是 ref 本身均优先采用该 ref host；id 不同不串用，ref host 空白/缺失回退子 host，混合父引用形态的新/旧 wire 跨机归属完全一致。
+- **测试**：新增 `tests/r201-active-child-waiting-rework2.test.mjs` 3 条（R2-M1 负向轻/完整 idle/running/initializing 未读报错 + failed 残留 QA；R2-M1 正向 finished-unread/普通 done/已读报错 done/running/initializing/waiting/needs_confirm 传导；R2-S1 直接/标签混合同 id 远端 ref 双路径与跨机诱饵）。旧 `d755f12f` 红基线 `logs/r201-rework2-red.log` **tests 3 / pass 1 / fail 2**（正向回归守卫旧码通过），修复后 `logs/r201-rework2-green.log` **3/3 pass**，三份 R201 模型测试联跑 20/20。REQ-25 与绑定同步（bindings 317→320），整套门禁与 `report-r201.md` 返工 #2 章节见仓外证据。
+
 ## v0.13.4（2026-12-27）
 
 ### 派单 242-R141 / R141：r15 共享脱敏母版、统一向量与发布门禁同步（分支 `chore/r141-sync-gates` 基于 `main` `7901471a`，2026-12-27，不升版本号、不发版）
