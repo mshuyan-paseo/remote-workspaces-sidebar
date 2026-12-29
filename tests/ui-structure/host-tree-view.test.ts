@@ -353,11 +353,12 @@ test("ui-structure: R165/R201 displayed unified aggregate promotes an official-d
   assert.deepEqual(waitingBadgeTexts.map((node: any) => (node.children ?? []).join("")), ["1", "/1"], "R201: parent workspace active count is 1/1, child excluded");
   assert.equal(waitingBadgeTexts[0]!.props.style.color, indicatorColor("waiting", lightTheme.colors as any), "active numerator uses the unified waiting accent");
 
-  // The remote running child-only workspace still keeps its normalized native
-  // running indicator and contributes both spinners (its project header and
-  // workspace row).
+  // R211: the remote running child is hidden by R72, so the workspace whose
+  // only input row is that child owns a filtered-empty done bypass. Neither
+  // its workspace row nor its project header keeps the polluted native running
+  // spinner; both resolve to the unified gray done state.
   const spinners = renderer.root.findAllByType("ActivityIndicator" as any);
-  assert.equal(spinners.length, 2, "only the running remote child still spins");
+  assert.equal(spinners.length, 0, "R211: the child-only remote workspace no longer spins; no workspace or project header falls back to native running");
 
   assert.equal(
     renderer.root.findAll((node) => String(node.type) === "Pressable" && String(node.props.accessibilityLabel ?? "").startsWith("打开工作区 父工作区，已完成，")).length,
@@ -383,18 +384,36 @@ test("ui-structure: R165/R201 displayed unified aggregate promotes an official-d
       `no ${badgeLabel} badge may appear anywhere in the tree`,
     );
   }
-  // R72: the remote child is identified by parentAgentId and both parent
-  // labels; it is excluded before grouping, so its workspace has zero sessions:
-  // no session count in the accessible name, no expand arrow and no session row.
+  // R72 + R211: the remote child is identified by parentAgentId and both parent
+  // labels; it is excluded before grouping, so its workspace has zero visible
+  // sessions and resolves through filteredEmptyWorkspaces to gray done: no
+  // session count in the accessible name, no expand arrow and no session row.
   const childWorkspaceButtons = renderer.root.findAll(
     (node) => String(node.type) === "Pressable" && String(node.props.accessibilityLabel ?? "").startsWith("打开工作区 子工作区，"),
   );
-  assert.equal(childWorkspaceButtons.length, 1, "the remote workspace row itself stays visible with its native running indicator");
+  assert.equal(childWorkspaceButtons.length, 1, "the remote workspace row itself stays visible with the unified done indicator");
   assert.equal(
     childWorkspaceButtons[0]!.props.accessibilityLabel,
-    "打开工作区 子工作区，运行中",
-    "R72: a workspace whose only agent is a child session exposes no session counts at all",
+    "打开工作区 子工作区，已完成",
+    "R72 + R211: a workspace whose only agent is a child session exposes no session counts and reads as done",
   );
+  const childDoneChecks = childWorkspaceButtons[0]!.findAll(
+    (node) => String(node.type) === "Icon" && node.props.name === "Check",
+  );
+  assert.equal(childDoneChecks.length, 1, "R211: child-only workspace row shows one gray done Check glyph");
+  assert.equal(childDoneChecks[0]!.props.color, indicatorColor("done", lightTheme.colors as any), "child-only workspace uses muted done color");
+  assert.equal(childWorkspaceButtons[0]!.findAllByType("ActivityIndicator" as any).length, 0, "child-only workspace row is not a spinner");
+  const childProjectButtons = renderer.root.findAll(
+    (node) => String(node.type) === "Pressable" && String(node.props.accessibilityLabel ?? "").startsWith("切换项目 远端项目"),
+  );
+  assert.equal(childProjectButtons.length, 1, "remote child-only project header rendered once");
+  assert.equal(childProjectButtons[0]!.props.accessibilityLabel, "切换项目 远端项目", "R211: child-only project announces no active/total counts");
+  const childProjectChecks = childProjectButtons[0]!.findAll(
+    (node) => String(node.type) === "Icon" && node.props.name === "Check",
+  );
+  assert.equal(childProjectChecks.length, 1, "R211: child-only project header shows one gray done Check glyph");
+  assert.equal(childProjectChecks[0]!.props.color, indicatorColor("done", lightTheme.colors as any), "child-only project header uses muted done color");
+  assert.equal(childProjectButtons[0]!.findAllByType("ActivityIndicator" as any).length, 0, "child-only project header is not a spinner");
   assert.equal(
     renderer.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "展开会话 子工作区").length,
     0,

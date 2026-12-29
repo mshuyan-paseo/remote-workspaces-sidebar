@@ -62,6 +62,7 @@ import {
   type SessionStatusKind,
   type SessionTree,
   type WorkspaceSessionsView,
+  EMPTY_DONE_SESSION_SUMMARY,
   MAX_SESSION_INDENT_DEPTH,
   SESSION_ARCHIVE_UNKNOWN_MESSAGE,
   allocateVisibleRoots,
@@ -1141,12 +1142,20 @@ function selectDisplayedWorkspaceSessions(
   view: WorkspaceSessionsView | undefined,
   searching: boolean,
   workspaceOwnMatch: boolean,
+  filteredEmpty = false,
 ): {
   readonly activeSessionTree: SessionTree | null;
   readonly sessionSummary: SessionSummary | null;
   readonly hiddenIdleCount: number;
 } {
-  if (!view) return { activeSessionTree: null, sessionSummary: null, hiddenIdleCount: 0 };
+  if (!view) {
+    // R211: a workspace with input rows but zero visible top-level sessions is
+    // an explicit unified done workspace with the shared immutable empty summary.
+    if (filteredEmpty) {
+      return { activeSessionTree: null, sessionSummary: EMPTY_DONE_SESSION_SUMMARY, hiddenIdleCount: 0 };
+    }
+    return { activeSessionTree: null, sessionSummary: null, hiddenIdleCount: 0 };
+  }
   const titleOnlySearch = searching && view.titleHit && !workspaceOwnMatch;
   const activeSessionTree = titleOnlySearch
     ? view.matchedTree
@@ -1179,6 +1188,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   hostLabels = NO_SESSION_HOST_LABELS,
   searchTerms = NO_SEARCH_TERMS,
   sessionView,
+  filteredEmpty = false,
   savedSessionsExpanded = false,
   temporarilyCollapsedBySearch = false,
   statusViewIndicator,
@@ -1200,6 +1210,8 @@ const WorkspaceRow = memo(function WorkspaceRow({
   hostLabels?: ReadonlyMap<string, string>;
   searchTerms?: readonly string[];
   sessionView?: WorkspaceSessionsView;
+  /** R211: workspace had input rows but all were filtered by R72 / hidden-background rules. */
+  filteredEmpty?: boolean;
   savedSessionsExpanded?: boolean;
   temporarilyCollapsedBySearch?: boolean;
   /** R160 approved_v3_unified: inside the status view, rows inherit the canonical group indicator (native attention renders as the orange 待查看 bucket there). Other views keep the native indicator. */
@@ -1248,6 +1260,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
     sessionView,
     searching,
     workspaceOwnMatch,
+    filteredEmpty,
   );
   // R165: one effective indicator root rule. The displayed SessionSummary carries
   // the shared aggregate of all unified row states; it drives the glyph/tint/text
@@ -1550,6 +1563,8 @@ function CountBadge({
 
 interface WorkspaceSessionBindings {
   sessionViews: ReadonlyMap<string, WorkspaceSessionsView>;
+  /** R211: workspaces with input rows but zero visible top-level sessions (resolved done). */
+  filteredEmptyWorkspaces: ReadonlySet<string>;
   expandedWorkspaceSet: ReadonlySet<string>;
   /** Search-scoped, non-persisted temporary collapses for auto-expanded title hits. */
   searchCollapsedWorkspaceSet: ReadonlySet<string>;
@@ -1600,6 +1615,7 @@ function ProjectSectionFrame({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
+  filteredEmptyWorkspaces,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -1701,6 +1717,7 @@ function ProjectSectionFrame({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
+              filteredEmpty={filteredEmptyWorkspaces.has(wsRef.key)}
               registerSessionFocusTarget={registerSessionFocusTarget}
               onFocusSession={onFocusSession}
               onBlurSession={onBlurSession}
@@ -1804,6 +1821,7 @@ function PinnedSection({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
+  filteredEmptyWorkspaces,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -1895,6 +1913,7 @@ function PinnedSection({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
+              filteredEmpty={filteredEmptyWorkspaces.has(wsRef.key)}
               registerSessionFocusTarget={registerSessionFocusTarget}
               onFocusSession={onFocusSession}
               onBlurSession={onBlurSession}
@@ -1924,6 +1943,7 @@ function StatusSection({
   onToggle,
   onOpenWorkspaceMenu,
   sessionViews,
+  filteredEmptyWorkspaces,
   expandedWorkspaceSet,
   searchCollapsedWorkspaceSet,
   searchTerms,
@@ -2013,6 +2033,7 @@ function StatusSection({
               hostLabels={hostLabels}
               searchTerms={searchTerms}
               sessionView={sessionViews.get(wsRef.key)}
+              filteredEmpty={filteredEmptyWorkspaces.has(wsRef.key)}
               statusViewIndicator={section.indicator}
               registerSessionFocusTarget={registerSessionFocusTarget}
               onFocusSession={onFocusSession}
@@ -3331,6 +3352,7 @@ export function HostTreeSidebarView({
   );
   sessionIndexCacheRef.current = sessionIndexResult.cache;
   const sessionViews = sessionIndexResult.views;
+  const filteredEmptyWorkspaces = sessionIndexResult.filteredEmptyWorkspaces;
   searchToggleContextRef.current = { searching, searchKey, sessionViews };
   const activeSearchCollapsedSet =
     searching && searchExpansion?.searchKey === searchKey
@@ -3385,8 +3407,14 @@ export function HostTreeSidebarView({
       const summary = selectDisplayedWorkspaceSessions(view, searching, ownMatch).sessionSummary;
       if (summary) map.set(workspaceKey, summary);
     }
+    // R211: filtered-only workspaces get the shared zero/done summary so the
+    // indicator resolver, status/project groups, running-first order and
+    // section sums never fall back to the polluted native workspace.indicator.
+    for (const workspaceKey of filteredEmptyWorkspaces) {
+      if (!map.has(workspaceKey)) map.set(workspaceKey, EMPTY_DONE_SESSION_SUMMARY);
+    }
     return map;
-  }, [sessionViews, workspaceSearchMetaByKey, hostLabelMap, searchTerms, searching]);
+  }, [sessionViews, filteredEmptyWorkspaces, workspaceSearchMetaByKey, hostLabelMap, searchTerms, searching]);
   // R50: the single effective workspace indicator resolver shared by sorting
   // (运行优先), status/pinned/project grouping and the project-header glyph. It
   // reads the same displayed SessionSummary the row CountBadge renders, so a
@@ -3725,6 +3753,7 @@ export function HostTreeSidebarView({
           onToggle={() => updatePrefs({ type: "toggleGroup", groupKey: "pinned" })}
           onOpenWorkspaceMenu={openWorkspaceMenu}
           sessionViews={sessionViews}
+          filteredEmptyWorkspaces={filteredEmptyWorkspaces}
           registerSessionFocusTarget={registerSessionFocusTarget}
           onFocusSession={handleSessionFocus}
           onBlurSession={handleSessionBlur}
@@ -3781,6 +3810,7 @@ export function HostTreeSidebarView({
               onToggle={(groupKey) => updatePrefs({ type: "toggleGroup", groupKey })}
               onOpenWorkspaceMenu={openWorkspaceMenu}
               sessionViews={sessionViews}
+              filteredEmptyWorkspaces={filteredEmptyWorkspaces}
               registerSessionFocusTarget={registerSessionFocusTarget}
               onFocusSession={handleSessionFocus}
               onBlurSession={handleSessionBlur}
@@ -3843,6 +3873,7 @@ export function HostTreeSidebarView({
                           theme={theme}
                           navigation={navigation}
                           sessionViews={sessionViews}
+                          filteredEmptyWorkspaces={filteredEmptyWorkspaces}
                           registerSessionFocusTarget={registerSessionFocusTarget}
                           onFocusSession={handleSessionFocus}
                           onBlurSession={handleSessionBlur}

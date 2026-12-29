@@ -1060,7 +1060,11 @@ export interface SessionSummary {
   readonly idle: number;
 }
 
-export const EMPTY_SESSION_SUMMARY: SessionSummary = Object.freeze({
+/**
+ * R211: the single immutable zero/done summary shared by the R165 empty
+ * aggregate and the host view's known-empty filtered workspaces.
+ */
+export const EMPTY_DONE_SESSION_SUMMARY: SessionSummary = Object.freeze({
   total: 0,
   running: 0,
   active: 0,
@@ -1068,6 +1072,8 @@ export const EMPTY_SESSION_SUMMARY: SessionSummary = Object.freeze({
   state: "done",
   idle: 0,
 });
+
+export const EMPTY_SESSION_SUMMARY: SessionSummary = EMPTY_DONE_SESSION_SUMMARY;
 
 type SessionActivitySource = SessionStatusSource;
 
@@ -1437,6 +1443,16 @@ export interface SessionIndexCache {
 export interface SessionIndexResult {
   readonly views: ReadonlyMap<string, WorkspaceSessionsView>;
   readonly cache: SessionIndexCache;
+  /**
+   * R211: workspaces that contributed at least one input row to
+   * `buildSessionIndex` but ended with no visible top-level row after the R72
+   * child exclusion and the hidden-background exclusion. `views` stays pure
+   * (only workspaces with a visible top-level session), while the host view
+   * consumes this fresh per-call set to resolve those workspaces as unified
+   * `done` instead of falling back to the native `workspace.indicator`.
+   * Workspaces with no input row at all appear in neither `views` nor here.
+   */
+  readonly filteredEmptyWorkspaces: ReadonlySet<string>;
 }
 
 function sameRows(left: readonly SessionRowSnapshot[], right: readonly SessionRowSnapshot[]): boolean {
@@ -1464,8 +1480,11 @@ export function buildSessionIndex(
   // active-child roll-up inside it lifts only idle non-child parents to
   // official waiting. R72 still drops every child row from the display below.
   const decoratedRows = decorateSessionStates(rows, options.fullAgentStates, options.liveAgentHostIds, options.nowMs);
+  const seenWorkspaceKeys = new Set<string>();
   const grouped = new Map<string, SessionRowSnapshot[]>();
   for (const row of decoratedRows) {
+    const key = row.workspace.key;
+    seenWorkspaceKeys.add(key);
     // R72 single source exclusion: a child/sub-session is never a workspace
     // session, independent of any preference. Dropping it here means every
     // downstream tree, search result, summary, badge, group sum and arrow
@@ -1473,10 +1492,19 @@ export function buildSessionIndex(
     // snapshot still serves the parent archive cascade prediction.
     if (isChildSession(row)) continue;
     if (row.background && !options.showBackgroundSessions) continue;
-    const key = row.workspace.key;
     const bucket = grouped.get(key);
     if (bucket) bucket.push(row);
     else grouped.set(key, [row]);
+  }
+  // R211: `views` keeps its original R72/R201 invariant (only workspaces with
+  // at least one visible top-level session). A workspace that had input rows
+  // but none survived the visibility filters is exposed separately so the UI
+  // can give it the unified empty/done summary without inventing a view.
+  // This set is recomputed on every call (never carried in `previous` cache),
+  // so cache reuse cannot leak stale membership across live updates/options.
+  const filteredEmptyWorkspaces = new Set<string>();
+  for (const key of seenWorkspaceKeys) {
+    if (!grouped.has(key)) filteredEmptyWorkspaces.add(key);
   }
 
   const views = new Map<string, WorkspaceSessionsView>();
@@ -1527,7 +1555,7 @@ export function buildSessionIndex(
       }),
     );
   }
-  return { views, cache: { optionsKey, views } };
+  return { views, cache: { optionsKey, views }, filteredEmptyWorkspaces };
 }
 
 export interface SessionArchiveImpact {
