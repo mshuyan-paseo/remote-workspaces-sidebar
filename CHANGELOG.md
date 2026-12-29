@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.13.7（2026-12-29）
 
 ### R211：仅含子会话/隐藏后台会话的工作区不再回退宿主原生状态导致「运行中/待查看」计数为 0（分支 `feat/r211-filtered-only-workspace-done` 基于 `v0.13.6` `aa1f99cd`，版本保持 `0.13.6`，不发版）
 
