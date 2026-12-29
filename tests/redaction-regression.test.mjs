@@ -2,7 +2,7 @@
  * D144-N redaction regressions for remote-workspaces-sidebar.
  *
  * The UI funnel `formatUiError` (shared/ui-error.ts) and the shared connection
- * log funnel `redactAndCapLog` (server/local-daemon-connection.ts) are the
+ * log funnel `redactAndCapLog` (server/log-sanitize.ts, relocated from the retired local-daemon module in R222) are the
  * production exits. Both delegate private-text handling to the synced
  * shared/private-text-redaction.ts module; these cases feed the shapes the old
  * repo regexes leaked: spaced paths (`Program Files (x86)`), apostrophe paths,
@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { formatUiError, MAX_UI_ERROR_CHARS } from '../shared/ui-error.ts';
-import { createSanitizedSdkLogger, redactAndCapLog } from '../server/local-daemon-connection.ts';
+import { createSanitizedSdkLogger, redactAndCapLog } from '../server/log-sanitize.ts';
 
 test('D144-N: formatUiError hides spaced/apostrophe paths and prefixed credentials, keeping the reason (idempotent, capped)', () => {
   const raw = "failed to launch C:\\Program Files (x86)\\Secret App\\bin\\run.exe now; custom failure at 'C:\\Users\\O'Brien\\My Docs\\annual report.txt'; PGPASSWORD=syntheticPGPASS123 rejected";

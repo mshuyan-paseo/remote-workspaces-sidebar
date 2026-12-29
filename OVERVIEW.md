@@ -3,8 +3,8 @@
 Paseo 侧边栏插件：把多台主机上的项目与工作区汇总到一个侧边栏视图里，按主机或按状态分组展示，并提供搜索、排序、置顶、重命名、归档与项目移除等快捷操作。
 
 - 插件 ID：`remote-workspaces-sidebar`；显示名：**Workspace Host Tree**；侧边栏入口：**主机与项目**。
-- 最低 Paseo 版本：`>=0.22.4`（共享母版 `REQUIRED_PASEO` 统一底线；派单 207-B / X-01 由 `>=0.22.2` 抬升至 `>=0.22.4`，四机已稳定 0.22.4）；SDK：`@getpaseo/plugin` / `@getpaseo/client` / `@getpaseo/protocol` `0.22.4`（`package-lock.json` 同步锁定 `@getpaseo/relay` `0.22.4`；真实 0.22.4 轻量 `PluginAgentSnapshot` 公开契约已携带 `metadata`，旧“轻量投影没有 metadata”注释已修正）；插件当前版本 `0.12.9` 已正式发布（tag `v0.12.9`，发布提交 `Release v0.12.9`，2026-12-25；R98 共享脱敏母版同步随本版发布，开发阶段包版本为 `0.12.8`，由零绕过 `release.mjs 0.12.9` 晋级）；派单 186 的 R50/R73 已随 `v0.12.6`（`97d0234`）发布，`dev` 上 207-B 等修复已随 `v0.12.7` 进入发布。派单 240-I / R101（含 r2/r3 复审收口）静默重连基线与统一原子重建修复已随 `v0.12.8` 正式发布，`CHANGELOG.md` 顶部为 `## v0.12.9`（发版前为 `## Unreleased`）。共享脱敏母版现时态：`shared/private-text-redaction.ts` 对齐 R98 权威共享脱敏母版（SHA-256 `28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`，190,312 字节，派单 240-H 于 2026-12-25 同步），`tests/path-redaction-vectors.json` 560 条（SHA-256 `dcb110af…`）不变。
-- 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
+- 最低 Paseo 版本：`>=0.23.0`（`paseo-plugin.json` `requirements.paseo`，R222 Wave 2B 抬升）；SDK 精确对齐真实 `0.23.0` 宿主：`@getpaseo/plugin` `0.23.0`（devDependency）、`@getpaseo/protocol` `0.23.0`（唯一运行时依赖，供官方状态桶 `deriveAgentStateBucket`；`package-lock.json` 同步锁定）。已移除 `ws` 与直接 `@getpaseo/client` 依赖；插件版本保持 `0.13.7`（下一发布目标 `v0.14.0` 由发版脚本写入，本轮不发版、不推 main）。R222 退役自建 daemon 发现/WebSocket/路由与 CLI spawn：项目移除改用公开调用者作用域 `context.paseo.projects.remove`（本机直调，跨主机中继经公开 `hosts.client(serverId)`），会话重命名改用 `context.paseo.agents.ref(agentId).update({ title })`；两条 RPC 契约均显式 `permissions: ["daemon.manage"]`，不再保存 `context.paseo` 出处理器。共享脱敏母版现时态：`shared/private-text-redaction.ts` 对齐 R141 r15 母版（LF 287,019 B，SHA-256 `b3781963ebe1a7f1499e0ac3f20822ee302c7f64422faff2eb8635321c5b7646`），`tests/path-redaction-vectors.json` 1,892 条；`redactAndCapLog` 与限流 SDK logger 原样迁至 `server/log-sanitize.ts` 继续作为 `paseoGates.sanitizers` 脱敏出口。
+- 只使用公开插件 API（`addSidebarView`、`addSettingsScreen`、`defineRpc`、`useHosts` / `useWorkspaces` / `useProjects` / `useAgents`、`getPaseoClient(serverId).projects.list()`、服务端 `context.paseo.projects.remove` / `context.paseo.agents.ref().update` / `context.paseo.hosts.client` 等），不依赖 Paseo 内部状态、React Fiber 或 DOM 结构。
 
 ### R141 共享脱敏母版同步（派单 242-R141，2026-12-27，分支 `chore/r141-sync-gates` 基于 `main` `7901471a`，不升版本号、不发版；现行口径取代此前 R98）
 
@@ -83,19 +83,20 @@ client/preference-sync.ts       偏好保存的串行化：乐观本地文档 + 
 client/project-list-readiness.ts 空项目主机的权威就绪探测：每在线会话一次 projects.list，空应答确认就绪（纯函数）
 client/removal-rpc-pool.ts      跨宿主共享的移除执行器池（globalThis 上的 Symbol.for 键）
 client/server-id-resolver.ts    本机 serverId 的有限重试与惰性重取（纯函数）
-shared/contracts.ts             removeProjectRpc 契约（zod）
+shared/contracts.ts             removeProjectRpc / renameSessionRpc 契约（zod；两条均显式 permissions: ["daemon.manage"]）
+shared/session-rename.ts        标题 trim/1..200/非空校验、agentId UUID 校验、草稿状态（公共 0.23.0 公开 API 路径不再拒绝引号/换行）
 shared/preferences.ts           偏好 schema、变更归约与折叠键清理
 shared/removal-errors.ts        移除失败的稳定错误码（`[RWS_*]`），服务端与客户端共同遵守
 shared/private-text-redaction.ts 母版同步的共享私有文本权威：路径 / 凭据 / 邮箱脱敏（零依赖纯函数）
 shared/ui-error.ts              唯一显示漏斗 formatUiError：fs 码中文、传输包装剥离、中文前缀、占位与 300 上限
-server/local-daemon-connection.ts 共享本机守护连接模块；其 redactAndCapLog 日志出口委托共享私有文本模块
-index.server.ts                 服务端：注册 RPC 处理器
-server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project.remove
+server/public-paseo-rpc.ts      服务端唯一 Paseo API 适配：调用者作用域 projects.remove（本机/经公开 hosts.client 中继）与 agents.ref.update、RWS 错误码与固定中文判定；不保存 context.paseo
+server/log-sanitize.ts          自退役本地连接模块迁出的纯日志脱敏出口：redactAndCapLog 与限流 SDK logger（paseoGates.sanitizers 声明）
+index.server.ts                 服务端：把当前 RPC 的 context.paseo 直接传入两个公开 API 处理器，只捕获稳定 host.id 字符串
 ```
 
 客户端代码同时运行在 React Native 与 Web 上，因此 `client/` 与 `index.client.tsx` 中不直接使用 `document` / `window` / `navigator` / `localStorage` / `className` / `onClick`；仓库门禁会用 `git grep` 静态检查这一点。
 
-错误/告警显示出口（toast、内联错误、归档警告、设置页错误）统一经 `shared/ui-error.ts` 的 `formatUiError`；服务端连接日志经 `redactAndCapLog`。两者都把路径、凭据（含引号/JSON 值及 `PGPASSWORD=…` 等前缀键名）与日志邮箱的识别委托给 `shared/private-text-redaction.ts`，本仓不再自带路径或凭据正则；原始错误上的 fs 码分类、传输包装剥离、`操作失败：` 前缀、空白压缩、历史占位与 300/800 上限由各漏斗保留。
+错误/告警显示出口（toast、内联错误、归档警告、设置页错误）统一经 `shared/ui-error.ts` 的 `formatUiError`；服务端保留的 `server/log-sanitize.ts` 日志脱敏出口（`redactAndCapLog` 与限流 SDK logger）继续服务 `paseoGates.sanitizers` 与脱敏回归。两者都把路径、凭据（含引号/JSON 值及 `PGPASSWORD=…` 等前缀键名）与日志邮箱的识别委托给 `shared/private-text-redaction.ts`，本仓不再自带路径或凭据正则；原始错误上的 fs 码分类、传输包装剥离、`操作失败：` 前缀、空白压缩、历史占位与 300/800 上限由各漏斗保留。
 
 ## 偏好保存
 
@@ -105,38 +106,37 @@ server/project-remover.ts       通过本机 daemon 的 WebSocket 执行 project
 
 ## 移除项目的执行路径
 
-「移除项目」只删除 Paseo 中的项目记录并归档其工作区，不会改动磁盘上的文件。由于每个主机的插件实例都各自注册了一个绑定到自身 daemon 的 RPC 执行器，移除按以下顺序选择执行器：
+R222 Wave 2B 起，移除项目只走 Paseo `0.23.0` 公开的调用者作用域 `context.paseo` API；自建的 `paseo.pid` 发现、本地 WebSocket/命名管道握手、`hosts.route` 隧道、`ws.d.ts`、超时/令牌处理均随 `server/project-remover.ts`、`server/local-daemon-connection.ts` 退役。`index.server.ts` 只捕获稳定的 `server.host.id` 字符串，每次 RPC 都把当前处理器的 `context.paseo` 直接传入 `removeProjectWithPaseo`，绝不保存到模块级/闭包/定时器，也不传给处理器返回后的异步工作。
 
-1. 目标主机在线时，优先由目标主机自己的执行器直接执行。
-2. 否则按 `serverId` 排序尝试其他在线主机的执行器，由它通过 Paseo 的 `hosts.route` 转发到目标主机。
-3. 已知离线 / 连接中 / 出错的主机不会被联系；没有在线执行器时给出明确提示。
-4. 仅在目标主机在线且某个执行器主机仍在重连（`connecting`）时做有限次重试。**连接前失败**（执行器不可用、本机 daemon 不可达 `RWS_LOCAL_DAEMON_UNAVAILABLE`、中继路由不可用 `RWS_ROUTE_UNAVAILABLE`）说明请求尚未发出，会故障转移到下一个在线执行器。**业务拒绝**（`RWS_TARGET_REJECTED`）、**请求已发出但响应未知**（`RWS_RESPONSE_TIMEOUT`）与**客户端↔执行器传输中断**（`Transport not connected` / `DAEMON_CONNECTION_LOST`，请求可能已发出并生效）一律视为最终结果：不重试、不自动换另一执行器重发，避免重复发送可能已生效的不可逆移除。
+「移除项目」仍由客户端按既有执行器池选择目标：目标主机在线时优先由目标主机自己的插件实例执行，否则尝试其他在线主机中继；已知离线/连接中/出错的主机不会被联系。服务端行为：
 
-「未知结果不重发」契约（G3-03）：服务端 `project-remover.ts` 在请求发出后连接/路由中断时报 `RWS_RESPONSE_TIMEOUT`；客户端 `project-removal.ts` 进一步把 SDK 传输中断（`isTransportDisconnectedError`）也按「结果未知」处理——`shouldFailoverToNextCandidate` 不再因传输断开换路，`executeProjectRemoval` 立即抛出且不退避重试，`formatProjectRemovalError` 提示「移除请求可能已发出但连接中断，结果未知，未自动重发。请刷新核对项目状态后再决定是否重试」。这与「连接前失败正常故障转移」明确区分：只有能证明请求未发出的失败（执行器/daemon/路由不可用）才换路重发；凡请求可能已生效的中断都保守停手，交由用户刷新核对。
+1. **业务校验**：`serverId` 与 `projectId` 各自 trim 后必须非空；否则在调用任何 Paseo API 之前抛 `RWS_INVALID_INPUT`。
+2. **本机目标**：`serverId` 等于 `server.host.id` 时直接调用 `await context.paseo.projects.remove(projectId, { timeoutMs: 27_000 })`。成功（`status: "removed"`）时只向客户端返回 `{ removedWorkspaceIds }`（复制为新的字符串数组，供既有 RPC `output` zod 契约校验）；不传 `force`。
+3. **跨主机中继**：`serverId` 指向另一台 daemon 时，先通过公开的 `await context.paseo.hosts.client(serverId)` 取得目标 daemon 的调用者作用域 `PaseoApi`，再调用该目标 API 的 `projects.remove(projectId, { timeoutMs: 27_000 })`，并在 `finally` 释放该路由子 API。目标路由获取失败报 `RWS_ROUTE_UNAVAILABLE`，请求未发出，客户端按既有规则仅对「非直接目标」的中继候选故障转移。
+4. **安全拒绝**：公开 API 返回 `status: "blocked"` 时绝不自动带 `force` 重试；把 `blocked[].warnings` 汇总为中文 `RWS_TARGET_REJECTED`（保留第一条 warning 文案/插件名前缀与剩余条数），请求已得到目标主机明确答复，客户端不换路、不重发。公开 API 明确拒绝（`accepted:false`、权限拒绝等）同样归为 `RWS_TARGET_REJECTED`，只回传清洗为单行且有界的主机文案，不回传堆栈。
+5. **超时与未知结果**：公开 `projects.remove` 显式接收 `timeoutMs: REMOVE_RPC_TIMEOUT_MS`（`27_000`，严格小于宿主 `0.23.0` invoke RPC 的 `30_000 ms` 上限）。等待 API 响应超时（`DAEMON_REQUEST_TIMEOUT` 或等价超时文本）映射为固定中文 `RWS_RESPONSE_TIMEOUT`「移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态。」。一旦已进入 `projects.remove` 调用，公开 API 不暴露底层请求是否已经写出；因此调用期内的传输中断（`DAEMON_CONNECTION_LOST`、连接关闭/断开、`Transport not connected`、作用域已结束等）统一保守归为 `RWS_RESPONSE_TIMEOUT`「可能已发出但连接中断，结果未知，未自动重发」，绝不报成可换路的「发送前失败」。中继子 API 在 `remove` 调用内同步抛出的公开 `host_offline`/`host_unknown` 等路由不可用错误仍归 `RWS_ROUTE_UNAVAILABLE`。
 
-### 移除流对宿主 COMPAT 分支的依赖（前向兼容观察项，2027-06-15）
+服务端 `removeProjectWithPaseo` 的失败以 `RemovalError` 抛出，消息以稳定代码开头；客户端 `shouldFailoverToNextCandidate` 只按代码判断：
 
-「移除项目不动磁盘文件」这一用户契约，当前由宿主 `0.22.4`（该 `COMPAT(workspaceArchiveWarnings)` 分支自 `0.22.0` 引入并沿用）的 legacy 分支承载：本插件本机与隧道内的 `hello` 都**显式省略** `workspace_archive_warnings`（`capabilities: {}`），宿主 `handleProjectRemoveRequest` 据此判定客户端不支持归档警告，转走 `removeProjectLegacy`——不做归档安全检查、也不删除 worktree 的 backing 目录，恰好等于「只删项目记录 + 归档工作区 + 不动磁盘 + 自动停代理」。宿主 `session.js` 原文标注：`COMPAT(workspaceArchiveWarnings): added in v0.22.0, remove after 2027-06-15 once client floor >= v0.22.0. Clients without workspace_archive_warnings keep the legacy flow`。
-
-因此这是一项**有明确到期日的未文档化依赖**，现已显式记录并列入升级自检观察项。今天若主动声明该能力反而会破坏契约：移除会进入 `archiveSet` 先做检查，目标有运行中代理时直接 `accepted:false` + 警告摘要，落到 `RWS_TARGET_REJECTED` 死路（移除界面没有归档那样的「强制」二次确认），并且 backing 目录会被删除。**在宿主移除该 COMPAT 分支之前（观察点 2027-06-15）必须先改代码**：显式声明 `workspace_archive_warnings`，并为移除补齐与归档一致的两步确认（展示宿主 warnings → 用户显式「强制移除」才带 force 重试）。当前 `hello` 形态由 `tests/project-remover-ws.test.mjs` 的 RWS-R46-02 契约锁断言固定（本机与路由内层均断言 `capabilities` 为空且不含该键），防止无声漂移。
-
-移除的超时预算分两段（A2-RWS-3 / RWS-1）：握手、路由建立与隧道内握手默认 5 秒（`DEFAULT_TIMEOUT_MS`），只有等待 `project.remove.response` 的阶段默认 22 秒（`DEFAULT_REMOVE_TIMEOUT_MS`，移除要归档目标主机上的工作区，可能明显慢于握手）；调用方显式传入 `timeoutMs` 时同时覆盖两段。两段预算之和严格压在宿主 30 秒 invoke RPC 帽以内（5 + 22 = 27 ≤ 28 秒）：宿主对 invoke 类 RPC 超时只 reject 客户端、不取消插件处理器，因此结构化 `RWS_RESPONSE_TIMEOUT` 必须先于宿主裸 `Plugin RPC timed out` 返回（RWS-1）。在此之上，整次 `removeProjectOnHost` 调用共享单一绝对总截止时间（RWS-F1，派单 102-B）：默认总预算 `DEFAULT_OVERALL_BUDGET_MS` 27 秒，严格 < 30 秒宿主帽；链路内每一个异步等待阶段（connect、stale 回退 connect、握手、路由打开、隧道内握手、移除响应）的超时上限都收敛为 `min(阶段预算, 剩余时间)`，一旦剩余 ≤0 立即按阶段归属抛结构化错误（发送前 `RWS_LOCAL_DAEMON_UNAVAILABLE` / `RWS_ROUTE_UNAVAILABLE`，发送后 `RWS_RESPONSE_TIMEOUT`）——即使慢中继握手与慢移除叠加，结构化错误也 100% 先于宿主 30 秒帽返回；显式 `timeoutMs` 保持自定义测试行为并兼作总预算。请求发出后超时仍按「结果未知」报告（`RWS_RESPONSE_TIMEOUT`），绝不重发。路由路径的移除等待采用单一绝对 deadline（`Date.now() + 预算`，且不超过整次总截止时间），等待期间到达的无关路由帧不再重置超时预算（RWS-2）。本机与路由路径在握手后、发送请求瞬间若 socket 同步抛错，统一包码为 `RWS_LOCAL_DAEMON_UNAVAILABLE`，且 `requestSent` 仅在发送成功后置位——发送失败即确未发出，按连接前失败正常故障转移（RWS-3）。
-
-服务端 `removeProjectOnHost` 的每个失败都以 `RemovalError` 抛出，消息以稳定的机器可读代码开头，客户端只按代码决定是否换路（文案可以随时调整）：
-
-| 代码 | 含义 | 是否换下一个执行器 |
+| 代码 | 当前 0.23.0 服务端来源 | 是否换下一个执行器 |
 | --- | --- | --- |
-| `RWS_INVALID_INPUT` | 缺少目标主机或项目 ID，请求未发出 | 否 |
-| `RWS_LOCAL_DAEMON_UNAVAILABLE` | 执行器所在主机的本机 daemon 无法连接或握手失败 | 是 |
-| `RWS_ROUTE_UNAVAILABLE` | 转发执行器无法建立或维持到目标主机的路由 | 仅转发时 |
-| `RWS_RESPONSE_TIMEOUT` | 请求已发出但没有得到应答（超时，或应答到达前连接 / 路由中断），结果未知 | 否 |
-| `RWS_TARGET_REJECTED` | 目标主机已应答并拒绝 | 否 |
+| `RWS_INVALID_INPUT` | trim 后缺少目标主机或项目 ID，未调用任何 Paseo API | 否 |
+| `RWS_ROUTE_UNAVAILABLE` | 中继调用公开 `hosts.client(serverId)` 获取目标路由失败，或中继目标 API 在发送前明确报告 host offline/unknown/disabled | 仅中继候选时 |
+| `RWS_RESPONSE_TIMEOUT` | 公开 `projects.remove` 超时（27s）或调用期内传输中断；结果未知 | 否 |
+| `RWS_TARGET_REJECTED` | 公开 API 返回 `blocked`（运行中代理、插件或 Paseo 归档警告）或目标明确拒绝 | 否 |
 
-插件 SDK 自身的 RPC 层错误（如 `Transport not connected`、`Plugin has stopped`）不带代码，仍按其稳定的英文文案识别。v0.7.2 起不再保留按中文文案匹配的回退：其他不带代码的服务端消息（例如尚未升级的旧版服务端返回的文案）一律视为未知失败，保守处理——不换下一个执行器，也不重发，用户看到的是原始错误。
+`RWS_LOCAL_DAEMON_UNAVAILABLE` 仍保留在共享错误类型与客户端中，用于混跑时识别旧版自研执行器的发送前本机失败；当前 `0.23.0` 服务端已不产生该代码。当前 `server/public-paseo-rpc.ts` 是本仓服务端唯一读取/调用 Paseo API 的模块；`shared/contracts.ts` 的 `removeProjectRpc` 与 `renameSessionRpc` 都显式声明 `permissions: ["daemon.manage"]`（Owner-only 调用权限，使用 `defineRpc` 原生类型零 `as any`）。插件 SDK 自身的 RPC 层错误（如 `Transport not connected`、`Plugin has stopped`、裸 `Plugin RPC timed out`）不带代码，客户端仍按既有稳定英文文案处理，未知无码错误不换路。
 
-服务端 `removeProjectOnHost` 读取本机 `~/.paseo/paseo.pid`，按 #13415 双轨解析连接地址：优先采用合法本地 `ownerEndpoint`（daemon 私有 IPC，owner 预准入，hello 不携带 `auth`）；无 `ownerEndpoint` 时回退 `paseo.pid.listen`（仅环回 TCP 或本地 IPC）。经 `0.22.2` 宿主实证，`>=0.22.0` daemon 已不再写入 `local-credential`，owner IPC 与 loopback 回退均不再读取或发送任何本地凭据文件（`G1-MASTER-04` 已同步清理母版与插件中的旧凭据/`sockPath` 死分支）。若 `ownerEndpoint` 陈旧（管道/socket 已不存在）且存在本地回退 `listen`，在整次预算仍充足时自动回退一次（预算耗尽则立即快失败不建新 socket）。目标主机不是本机时先建立 `hosts.route` 再在隧道内握手。地址由 Paseo 的 `parseHostTarget` 解析：通配地址（`0.0.0.0` / `[::]`）映射到对应的环回地址（`127.0.0.1` / `[::1]`）；Unix Socket 与 Windows 命名管道统一按上游 21b2705 形状拨号（`new WebSocket("ws://localhost/ws", { createConnection: () => net.connect(socketPath) })`）。远端 IP / 域名 / 远程 UNC / 目录穿越注入一律拒绝：监听为非环回 LAN / Tailscale 地址时会在拨号前明确报错并提示改用环回监听或 `paseo project delete`。
+每个宿主实例的本机 `serverId` 仍通过 `client.paseo.hosts.list()` 获取。获取失败或返回为空时，以递增间隔（1s、2s、5s）有限重试；之后每次执行器被调用而身份仍未知时，再触发一轮同样的有限重试。拿到 `serverId` 之前，该执行器仍以未知身份作为最后手段参与。
 
-每个宿主实例的本机 `serverId` 通过 `client.paseo.hosts.list()` 获取。获取失败或返回为空时，会以递增间隔（1s、2s、5s）做有限次重试；之后每次执行器被调用而身份仍未知时，再触发一轮同样的有限重试。拿到 `serverId` 之前，该执行器仍以未知身份作为最后手段参与。
+## 会话重命名的执行路径
+
+R222 Wave 2B 起 `rename-session` 仅通过公开的调用者作用域 `await context.paseo.agents.ref(agentId).update({ title }, { timeoutMs: 12_000 })` 完成，不再定位/启动 `paseo` CLI、不经 `cmd.exe`、不读取宿主安装目录、不构造 argv，也不存在任何 shell 字符串。`server/session-rename.ts`、其执行器/路径解析/错误文本匹配与真实 Windows 进程树测试一并退役；现行实现集中在 `server/public-paseo-rpc.ts#renameSessionWithPaseo`。
+
+- **校验**：`agentId` 仍必须是完整 UUID（大小写不敏感）；`title` 必须是非空字符串，trim 后 1..200 个 UTF-16 code units。非字符串、trim 后空白、超长分别返回 `invalid_title` / `title_too_long`，不触发任何 Paseo API 调用。标题以结构化值传输，ASCII 双引号 `"`、中文引号、换行 `\n`/`\r\n`、制表符、NUL 等控制字符、Windows 元字符 `& | % ^ < >`、前导 `-`/`--name=` 均原样保留（仅去掉外层首尾空白）。旧 `windows_cmd_quote`、`invalid_characters` 及 CLI 相关错误码仅为混跑旧主机保留在联合类型/RPC 输出 `code` 字符串中，当前服务端不再返回，客户端原有错误展示回归保持不变。
+- **成功**：公开 `update` 正常 resolve 后返回 `{ ok: true, code: "renamed", message: "会话名称已更新。" }`；真实标题以宿主推送的快照为真值。
+- **错误**：失败一律返回固定脱敏中文，绝不回显宿主/API 原始错误、路径或凭据。超时（`DAEMON_REQUEST_TIMEOUT` 或等价文本）返回 `code: "timeout"`、`outcomeUnknown: true`；调用期连接中断/公开调用者作用域已结束等返回 `code: "unknown_outcome"`、`outcomeUnknown: true`，均只尝试一次、不自动重发。归档错误→`archived`，未找到→`not_found`，其他→`failed`。
+- **路由与权限**：客户端仍只调用与目标 `hostId` 精确匹配的插件实例，中继/故障转移不适用于重命名；服务端不调用 `hosts.client`，只在当前目标主机上 `agents.ref(agentId)`。RPC 契约显式声明 `permissions: ["daemon.manage"]`；`context.paseo` 仅在当前 handler 生命周期内使用并完整 await，返回后不可再访问。
 
 ## 开发与验证
 

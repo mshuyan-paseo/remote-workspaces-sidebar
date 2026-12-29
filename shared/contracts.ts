@@ -3,6 +3,7 @@ import { z } from "zod";
 
 export const removeProjectRpc = defineRpc({
   name: "remote-workspaces-sidebar.remove-project",
+  permissions: ["daemon.manage"],
   input: z.object({
     serverId: z.string().min(1),
     projectId: z.string().min(1),
@@ -14,6 +15,7 @@ export const removeProjectRpc = defineRpc({
 
 export const renameSessionRpc = defineRpc({
   name: "remote-workspaces-sidebar.rename-session",
+  permissions: ["daemon.manage"],
   input: z.object({
     agentId: z.string(),
     title: z.string(),

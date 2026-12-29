@@ -2,6 +2,15 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased
+
+### R222 Wave 2B：借 Paseo 0.23.0 公开 API 退役自研传输/CLI 模块、显式 Owner-only RPC 权限与 SDK 0.23.0 对齐（`feat/r222-0230-simplify`，基于 `v0.13.7`，版本保持 `0.13.7`，不发版）
+
+- **SDK 0.23.0**：`@getpaseo/plugin` 精确 `0.23.0`（dev）、`@getpaseo/protocol` 精确 `0.23.0`（唯一运行时依赖，官方状态桶仍由 `client/official-agent-state.ts` 使用）；移除运行时 `ws` 与直接 dev `@getpaseo/client`；`paseo-plugin.json` `requirements.paseo >=0.23.0`；lock 同步。`package.json` `version` 保持 `0.13.7`。
+- **S-B8 退役（2,365 物理行/2,211 非空行）**：删除 `server/project-remover.ts`、`server/local-daemon-connection.ts`、`server/ws.d.ts`、`server/session-rename.ts`；新增 `server/public-paseo-rpc.ts` 经调用者作用域 `context.paseo.projects.remove`（跨主机中继经公开 `hosts.client(serverId)`，子 API `finally` 释放）与 `context.paseo.agents.ref(agentId).update({ title }, { timeoutMs: 12000 })` 完成两个 RPC，不保存 `context.paseo`；移除不传 `force`，公开 `blocked` 警告/拒绝→`RWS_TARGET_REJECTED`，路由获取/发送前 `host_offline`→`RWS_ROUTE_UNAVAILABLE`，27s 公开超时或调用期传输中断→固定中文 `RWS_RESPONSE_TIMEOUT` 不重发；重命名支持引号/换行/控制字节/Windows 元字符/前导横线原样，超时/中断 `outcomeUnknown:true` 不重发，失败固定脱敏中文。`server/log-sanitize.ts` 原样迁出 `redactAndCapLog`/限流 SDK logger 以保留脱敏门禁与 D144-N/228-M 回归。
+- **S-B6 权限**：`shared/contracts.ts` 的 `removeProjectRpc`、`renameSessionRpc` 显式 `permissions: ["daemon.manage"]`，零 `as any`。
+- **测试迁移与验证**：删除 4 个严格绑定退役私有实现的内部测试文件（local-daemon-connection/project-remover 地址解析/project-remover-ipc/project-remover-ws）；`tests/session-rename.test.mjs` 保留共享校验与客户端 target-host-only 路由池、迁移引号/换行/控制字节为合法结构化值；新增 `tests/public-paseo-rpc.test.mjs` 17 条经真实 `index.server.ts#contribute` + 调用者作用域返回后销毁替身覆盖权限、本机/中继移除、blocked/拒绝/超时/未知结果与重命名特殊标题/异常/脱敏；`redaction-regression` 仅 import 漂移至 `server/log-sanitize.ts`，`r140-audit-fixes` 依赖断言同步 0.23.0；R201/R211/R101/R165/R160/R153/R147/R140/状态汇总/计数/UI/Edge 既有覆盖零删弱。先红后绿探针 `logs/red-r222-baseline.log` 旧实现 0/4→`logs/green-r222-baseline.log` 4/4。typecheck/build:check/managed-install（真实 0.23.0）/check-requirements/check-docs/check-log-sanitize/req-context 全 PASS；主单测 4197/4197、真实 Edge 73/73 PASS；`test:ui-structure` 当前被受保护 `scripts/ui-structure/sdk-mock.ts` 缺少 0.23.0 新增根导出 `DirectoryFieldValueSchema` 的 alignment guard 阻断（按红线未改 `scripts/**`；仓外影子副本仅补该导出后 42/42 PASS），需母版同步标准替身后复跑 `npm test`。详见 `REQUIREMENTS.md` REQ-03/04/08/27 与首条需求变更记录、`OVERVIEW.md` 现行架构与执行路径。
+
 ## v0.13.7（2026-12-29）
 
 ### R211：仅含子会话/隐藏后台会话的工作区不再回退宿主原生状态导致「运行中/待查看」计数为 0（分支 `feat/r211-filtered-only-workspace-done` 基于 `v0.13.6` `aa1f99cd`，版本保持 `0.13.6`，不发版）

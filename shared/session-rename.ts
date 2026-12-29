@@ -1,4 +1,8 @@
-/** R67 public contract helpers shared by the sidebar, plugin RPC and server CLI runner. */
+/**
+ * R67 public contract helpers shared by the sidebar, plugin RPC and server.
+ * Legacy error codes stay in the wire union for mixed-version hosts; the
+ * 0.23.0 public-API handler never emits the retired CLI/cmd-only codes.
+ */
 export const MAX_SESSION_TITLE_CHARS = 200;
 export const SESSION_TITLE_FIELD_MAX = MAX_SESSION_TITLE_CHARS;
 export const SESSION_AGENT_ID_PATTERN =
@@ -39,9 +43,11 @@ export type SessionTitleValidation =
 
 /**
  * Trim, require 1..200 UTF-16 code units (same bound as host zod title schema).
- * Quotes are accepted here: only the actual target invocation can decide whether
- * the Windows .cmd channel is in use. The server rejects `"` for that channel
- * before spawning, while POSIX/direct executables pass it through verbatim.
+ * R222 Wave 2B: the title now travels as a structured `{ title }` value through
+ * the public `agents.ref(agentId).update` API, never through cmd.exe or any
+ * shell. ASCII double quotes, line breaks and other characters are therefore
+ * valid title content; only non-strings, blank-after-trim and overlong titles
+ * are rejected here.
  */
 export function normalizeSessionRenameTitle(raw: unknown): SessionTitleValidation {
   if (typeof raw !== "string") return { ok: false, code: "invalid_title", message: "请输入会话标题。" };
@@ -50,9 +56,6 @@ export function normalizeSessionRenameTitle(raw: unknown): SessionTitleValidatio
   if (title.length > MAX_SESSION_TITLE_CHARS) {
     return { ok: false, code: "title_too_long", message: `会话标题不能超过 ${MAX_SESSION_TITLE_CHARS} 个字符。` };
   }
-  // The public Windows .cmd runner rejects line breaks; reject control characters
-  // here for both platforms so no newline/control byte can ever become syntax.
-  if (/[\u0000-\u001f\u007f]/.test(title)) return { ok: false, code: "invalid_characters", message: "会话标题不能包含换行或其他控制字符。" };
   return { ok: true, title };
 }
 

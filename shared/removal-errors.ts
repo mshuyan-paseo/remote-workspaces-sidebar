@@ -1,7 +1,7 @@
 /**
  * Stable, machine-readable error codes for project removal.
  *
- * The server (`server/project-remover.ts`) throws every failure it detects as
+ * The server (`server/public-paseo-rpc.ts`) throws every failure it detects as
  * a `RemovalError`, whose message starts with `[RWS_<CODE>]`. The RPC layer
  * only transports an error's text, so the client (`client/project-removal.ts`)
  * classifies a failure by that code instead of by matching the Chinese prose.
