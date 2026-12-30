@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.14.1（2026-12-30）
 
 ### R238 R2：跨机终审 M1–M4 服务端非信任文本全出口净化加固
 
