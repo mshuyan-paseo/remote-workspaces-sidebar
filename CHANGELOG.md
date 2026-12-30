@@ -2,7 +2,7 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
-## Unreleased
+## v0.14.0（2026-12-30）
 
 ### R222 R2：位置参数直传治理 `scoped-paseo-escape` 与墙钟绝对截止防微任务窗口泄漏（`e9e80ee2` 复审两项精确必修，基于 `92ad211` 普通追加，`feat/r222-0230-simplify`，版本保持 `0.13.7`，不发版）
 
