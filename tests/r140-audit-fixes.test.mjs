@@ -618,10 +618,10 @@ test("R140 R7 engines: package.json declares node >=22.15.0 with a stable versio
   assert.deepEqual(pkg.engines, { node: ">=22.15.0" }, "engines.node declared");
   assert.deepEqual(
     pkg.dependencies,
-    { "@getpaseo/protocol": "0.23.0" },
+    { "@getpaseo/protocol": "0.23.1" },
     "R222: only the runtime state-bucket protocol remains; ws retired with local-daemon-connection",
   );
-  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], "0.23.0", "R222: SDK plugin aligned to the real 0.23.0 host");
+  assert.equal(pkg.devDependencies?.["@getpaseo/plugin"], "0.23.1", "R222/R238: SDK plugin aligned to the real 0.23.1 host");
   assert.equal(pkg.devDependencies?.["@getpaseo/client"], undefined, "R222: no direct @getpaseo/client dependency remains");
   assert.equal(pkg.devDependencies?.ws, undefined, "R222: ws is not a direct dependency");
   const releasing = readFileSync(new URL("../RELEASING.md", import.meta.url), "utf8");

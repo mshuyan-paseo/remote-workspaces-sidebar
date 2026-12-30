@@ -1,7 +1,8 @@
 /**
  * R67 public contract helpers shared by the sidebar, plugin RPC and server.
- * Legacy error codes stay in the wire union for mixed-version hosts; the
- * 0.23.0 public-API handler never emits the retired CLI/cmd-only codes.
+ * Legacy error codes stay in `RenameSessionErrorCode` for mixed-version hosts
+ * that may still answer with them; the public-API handler and local validator
+ * never emit the retired CLI/cmd-only codes.
  */
 export const MAX_SESSION_TITLE_CHARS = 200;
 export const SESSION_TITLE_FIELD_MAX = MAX_SESSION_TITLE_CHARS;
@@ -40,7 +41,7 @@ export interface RenameSessionRpcOutput {
 
 export type SessionTitleValidation =
   | { readonly ok: true; readonly title: string }
-  | { readonly ok: false; readonly code: "invalid_title" | "title_too_long" | "invalid_characters"; readonly message: string };
+  | { readonly ok: false; readonly code: "invalid_title" | "title_too_long"; readonly message: string };
 
 /**
  * Trim, require 1..200 UTF-16 code units (same bound as host zod title schema).

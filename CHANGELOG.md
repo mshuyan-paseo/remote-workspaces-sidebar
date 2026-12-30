@@ -2,6 +2,15 @@
 
 本文件是 `remote-workspaces-sidebar` 的唯一版本历史源；现行功能与架构见 [OVERVIEW.md](./OVERVIEW.md)，发布步骤见 [RELEASING.md](./RELEASING.md)。
 
+## Unreleased
+
+### R238：服务端移除/重命名全部动态文本统一脱敏与 SDK 0.23.1 对齐
+
+- **统一服务端非信任文本净化器（D-R1/S-R1）**：`server/public-paseo-rpc.ts` 新增唯一净化入口 `sanitizeUntrustedRemovalText`，所有动态出口——`projects.remove` 的拒绝 detail、blocked 警告的 `workspaceId/message/pluginName`、`RWS_ROUTE_UNAVAILABLE` 插值的 `serverId` 与 `session.rename` 文案——统一先经共享 `redactPrivateText` 再限长。只保留首条有效文案以去除嵌入堆栈；Windows/POSIX/家目录绝对路径→`[路径已隐藏]`、凭据/Bearer 与 API token→`[redacted]`、邮箱→`[邮箱已隐藏]`；脱敏先于截断，`RWS_TARGET_REJECTED` 含 `[RWS_TARGET_REJECTED] ` 机器码前缀的最终文案 ≤800 字，警告 `message` ≤300 字、`workspaceId` ≤200 字、`pluginName` ≤80 字，路由目标标签 ≤200 字。宿主文本中的 `[RWS_*]` 被剥离以防伪造自有机器码；RPC 自有的 `RWS_TARGET_REJECTED`、`RWS_ROUTE_UNAVAILABLE`、`RWS_RESPONSE_TIMEOUT`、`RWS_INVALID_INPUT`、`RWS_PROJECT_REMOVE_BLOCKED` 等机器码保持供客户端与 failover 使用，R222 告警流与 `force:true` 语义不变。
+- **清理退役码与死代码**：删除零生产引用的 `summarizeBlockedRemoval` 汇总函数及过时测试引用；`SessionTitleValidation` 不再包含已退役的 CLI 专用 `invalid_characters` 返回码；`RenameSessionErrorCode` wire union 中供混合版本宿主使用的 `invalid_characters`/`windows_cmd_quote`/`cli_missing` 以及 `RWS_LOCAL_DAEMON_UNAVAILABLE` 等合法兼容码继续保留。
+- **SDK 0.23.1 对齐**：`@getpaseo/plugin`、`@getpaseo/protocol` 精确升至 `0.23.1`，`package-lock.json` 中全部 `@getpaseo/*`（含传递依赖 `@getpaseo/client`、`@getpaseo/relay`）锁定 `0.23.1`，无其他第三方依赖变动；`paseo-plugin.json` 的 `requirements.paseo` 保持 `>=0.23.0`；真实 `0.23.1` 宿主编译与 `--managed-install` 托管安装编译通过。
+- **回归**：新增 `tests/r238-public-rpc-redaction.test.mjs` 7 条，覆盖路径/凭据/邮箱/token/堆栈/超长文本在全部动态出口的脱敏、强制流程与机器码保留；既有 R222 告警与强制流、脱敏向量、UI 结构及真实 Edge 回归保持通过。
+
 ## v0.14.0（2026-12-30）
 
 ### R222 R2：位置参数直传治理 `scoped-paseo-escape` 与墙钟绝对截止防微任务窗口泄漏（`e9e80ee2` 复审两项精确必修，基于 `92ad211` 普通追加，`feat/r222-0230-simplify`，版本保持 `0.13.7`，不发版）

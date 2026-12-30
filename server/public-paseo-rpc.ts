@@ -1,11 +1,11 @@
 /**
  * R222 Wave 2B — project removal and session rename RPCs executed exclusively
- * through Paseo 0.23.0's public, caller-scoped `context.paseo` API.
+ * through the public, caller-scoped `context.paseo` API (SDK 0.23.1 aligned).
  *
  * There is no daemon discovery, socket handshake, CLI spawn, or stored API
  * reference here: every handler receives the current call's API and awaits
  * all work before returning. The structural types below are the public
- * 0.23.0 contract subset this server consumes; no runtime @getpaseo/client
+ * contract subset this server consumes; no runtime @getpaseo/client
  * import is needed.
  */
 import {
@@ -136,28 +136,31 @@ function isTransportFailure(info: ErrorInfo): boolean {
   return info.code === "DAEMON_CONNECTION_LOST" || TRANSPORT_FAILURE_PATTERN.test(info.text);
 }
 
-/** One-line, bounded host/API detail without ever echoing raw stacks. */
-function safeDetail(error: unknown, fallback: string): string {
-  let raw = "";
-  if (error instanceof Error && typeof error.message === "string") raw = error.message;
-  else if (typeof error === "string") raw = error;
-  else if (isRecord(error) && typeof error.message === "string") raw = error.message;
-  const cleaned = raw.replace(/\[RWS_[A-Z_]+\]\s*/g, "").replace(/\s+/g, " ").trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 800) : fallback;
-}
-
-function routeUnavailableMessage(targetServerId: string): string {
-  return `无法路由到目标主机 ${targetServerId}（请确认该主机已配对且在线）`;
-}
-
 /**
- * R222-O01: host-provided warning prose is untrusted display text. Before it
- * leaves the server it goes through the fleet's shared redaction authority:
- * first-line only (so embedded stack traces are dropped), then path / credential
- * / email redaction with the same placeholders as the UI display funnel, and
- * finally a strict length cap. Never echo raw host text.
+ * R238 D-R1/S-R1: the ONE server-side sanitizer for untrusted text leaving the
+ * public removal and rename RPCs. Every dynamic host detail, warning field and
+ * interpolated server id passes through this funnel before it can reach an RPC
+ * response; raw exception prose is never concatenated or sliced directly.
+ *
+ * The shared `redactPrivateText` authority runs BEFORE the length cap, hiding
+ * Windows/POSIX/home paths, credentials, Bearer/API tokens and e-mail addresses
+ * with the RWS placeholders. Only the first meaningful line is kept so embedded
+ * stack frames never leave the server; raw `[RWS_*]` tokens from host text are
+ * removed so they cannot spoof the machine code of our own `RemovalError`
+ * envelope. Machine codes added by our envelope/structured response remain
+ * intact for clients and failover.
  */
-const REMOVAL_WARNING_REDACTION = {
+/** Final `RemovalError.message` budget includes the `[RWS_*] ` machine-code envelope. */
+const REMOVAL_ERROR_MAX_CHARS = 800;
+const TARGET_REJECTED_ENVELOPE = "[RWS_TARGET_REJECTED] ";
+const REMOVAL_TEXT_MAX_DETAIL_CHARS = REMOVAL_ERROR_MAX_CHARS - TARGET_REJECTED_ENVELOPE.length;
+const REMOVAL_TEXT_MAX_WARNING_CHARS = 300;
+const REMOVAL_TEXT_MAX_WORKSPACE_ID_CHARS = 200;
+const REMOVAL_TEXT_MAX_PLUGIN_NAME_CHARS = 80;
+const REMOVAL_TEXT_MAX_ROUTE_TARGET_CHARS = 200;
+const RENAME_MESSAGE_MAX_CHARS = 300;
+
+const REMOVAL_TEXT_REDACTION = {
   mode: "all",
   placeholder: "[路径已隐藏]",
   homePlaceholder: "[路径已隐藏]",
@@ -166,24 +169,38 @@ const REMOVAL_WARNING_REDACTION = {
   emailPlaceholder: "[邮箱已隐藏]",
 } as const;
 
-function sanitizeWarningLabel(raw: unknown, maxLength: number): string | null {
-  if (typeof raw !== "string") return null;
-  const firstLine = raw
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && !/^at\s/.test(line));
-  if (!firstLine) return null;
-  const cleaned = redactPrivateText(firstLine.replace(/\s+/g, " ").trim(), {
-    ...REMOVAL_WARNING_REDACTION,
-    maxLength,
-    truncationMarker: "…",
-  }).trim();
-  return cleaned.length > 0 ? cleaned : null;
+/**
+ * Returns sanitized single-line text, or null when the input has no meaningful
+ * non-stack text (or is not a string/Error-like/message-carrying record).
+ */
+function sanitizeUntrustedRemovalText(raw: unknown, maxLength: number): string | null {
+  let source: string | null = null;
+  try {
+    if (typeof raw === "string") source = raw;
+    else if (isRecord(raw) && typeof raw.message === "string") source = raw.message;
+  } catch {
+    return null;
+  }
+  if (source === null) return null;
+  for (const rawLine of source.replace(/\r\n?/g, "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (line.length === 0 || /^at\s/.test(line)) continue;
+    const stripped = line.replace(/\[RWS_[A-Z_]+\]\s*/g, "").replace(/\s+/g, " ").trim();
+    if (stripped.length === 0) continue;
+    const cleaned = redactPrivateText(stripped, {
+      ...REMOVAL_TEXT_REDACTION,
+      maxLength,
+      truncationMarker: "…",
+    }).trim();
+    if (cleaned.length > 0) return cleaned;
+  }
+  return null;
 }
 
-function sanitizeRemovalWarningMessage(raw: unknown): string {
-  return sanitizeWarningLabel(raw, 300) ?? "主机返回了未具体说明的阻止原因。";
+function routeUnavailableMessage(targetServerId: string): string {
+  const safeTarget =
+    sanitizeUntrustedRemovalText(targetServerId, REMOVAL_TEXT_MAX_ROUTE_TARGET_CHARS) ?? "未知主机";
+  return `无法路由到目标主机 ${safeTarget}（请确认该主机已配对且在线）`;
 }
 
 function safeWarningCode(raw: unknown): string | undefined {
@@ -201,20 +218,29 @@ export function buildBlockedRemovalResponse(
   fallbackWorkspaceId: string,
 ): RemoveProjectBlockedOutput {
   const warnings: RemoveProjectBlockedWarning[] = [];
-  const fallbackWorkspace = sanitizeWarningLabel(fallbackWorkspaceId, 200) ?? "unknown";
+  const fallbackWorkspace =
+    sanitizeUntrustedRemovalText(fallbackWorkspaceId, REMOVAL_TEXT_MAX_WORKSPACE_ID_CHARS) ?? "unknown";
   for (const entry of blocked) {
-    const workspaceId = sanitizeWarningLabel(isRecord(entry) ? entry.workspaceId : undefined, 200) ?? fallbackWorkspace;
+    const workspaceId =
+      sanitizeUntrustedRemovalText(
+        isRecord(entry) ? entry.workspaceId : undefined,
+        REMOVAL_TEXT_MAX_WORKSPACE_ID_CHARS,
+      ) ?? fallbackWorkspace;
     const entryWarnings = isRecord(entry) && Array.isArray(entry.warnings) ? entry.warnings : [];
     if (entryWarnings.length === 0) {
       warnings.push({ workspaceId, message: "该工作区触发了主机的移除安全检查。" });
       continue;
     }
     for (const rawWarning of entryWarnings) {
-      const message = sanitizeRemovalWarningMessage(isRecord(rawWarning) ? rawWarning.message : rawWarning);
+      const message =
+        sanitizeUntrustedRemovalText(
+          isRecord(rawWarning) ? rawWarning.message : rawWarning,
+          REMOVAL_TEXT_MAX_WARNING_CHARS,
+        ) ?? "主机返回了未具体说明的阻止原因。";
       const code = safeWarningCode(isRecord(rawWarning) ? rawWarning.code : undefined);
       const pluginName =
         isRecord(rawWarning) && isRecord(rawWarning.plugin) && typeof rawWarning.plugin.name === "string"
-          ? sanitizeWarningLabel(rawWarning.plugin.name, 80)
+          ? sanitizeUntrustedRemovalText(rawWarning.plugin.name, REMOVAL_TEXT_MAX_PLUGIN_NAME_CHARS)
           : null;
       warnings.push({
         workspaceId,
@@ -234,21 +260,6 @@ export function buildBlockedRemovalResponse(
     message: "目标主机阻止了项目移除，请查看警告后决定是否强制移除。",
     warnings,
   };
-}
-
-/**
- * Mirrors Paseo's own archive-warning summary: first warning (plugin name
- * prefixed when present) plus a count of the remaining warnings. Kept for
- * concise text logs; the RPC now returns the structured sanitized list above.
- */
-export function summarizeBlockedRemoval(blocked: readonly PublicRemoveBlockedWorkspace[]): string {
-  const warnings = blocked.flatMap((entry) => (Array.isArray(entry.warnings) ? entry.warnings : []));
-  const first = warnings[0];
-  if (!first) return "目标主机阻止了项目移除。";
-  const pluginName = first.plugin ? `${sanitizeWarningLabel(first.plugin.name, 80) ?? "插件"}: ` : "";
-  const message = sanitizeRemovalWarningMessage(first.message);
-  const more = warnings.length - 1;
-  return `目标主机阻止了项目移除：${pluginName}${message}${more > 0 ? `（另有 ${more} 条警告）` : ""}`;
 }
 
 function classifyRemoveFailure(
@@ -282,7 +293,10 @@ function classifyRemoveFailure(
       "移除请求可能已发出但连接中断，结果未知，未自动重发。请刷新核对项目状态后再决定是否重试。",
     );
   }
-  return new RemovalError("RWS_TARGET_REJECTED", safeDetail(error, "目标主机拒绝移除该项目"));
+  return new RemovalError(
+    "RWS_TARGET_REJECTED",
+    sanitizeUntrustedRemovalText(error, REMOVAL_TEXT_MAX_DETAIL_CHARS) ?? "目标主机拒绝移除该项目",
+  );
 }
 
 const REMOVE_LATE_OPERATION = Symbol("rws-remove-late-operation");
@@ -437,7 +451,7 @@ const renameFail = (
 ): RenameSessionRpcOutput => ({
   ok: false,
   code,
-  message,
+  message: sanitizeUntrustedRemovalText(message, RENAME_MESSAGE_MAX_CHARS) ?? "重命名失败，会话标题未确认更新。请稍后重试。",
   ...(outcomeUnknown ? { outcomeUnknown: true } : {}),
 });
 
@@ -495,7 +509,11 @@ export async function renameSessionWithPaseo(
   if (!normalized.ok) return renameFail(normalized.code, normalized.message);
   try {
     await paseo.agents.ref(agentId).update({ title: normalized.title }, { timeoutMs: SESSION_RENAME_TIMEOUT_MS });
-    return { ok: true, code: "renamed", message: "会话名称已更新。" };
+    return {
+      ok: true,
+      code: "renamed",
+      message: sanitizeUntrustedRemovalText("会话名称已更新。", RENAME_MESSAGE_MAX_CHARS) ?? "会话名称已更新。",
+    };
   } catch (error) {
     return classifyPublicRenameFailure(error);
   }

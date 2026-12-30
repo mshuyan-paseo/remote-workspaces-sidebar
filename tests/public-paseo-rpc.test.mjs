@@ -13,7 +13,6 @@ import {
   SESSION_RENAME_TIMEOUT_MS,
   classifyPublicRenameFailure,
   removeProjectWithPaseo,
-  summarizeBlockedRemoval,
 } from "../server/public-paseo-rpc.ts";
 
 const ID = "123e4567-e89b-42d3-a456-426614174000";
@@ -256,10 +255,6 @@ test("R222 remove-project: public blocked warnings (running agents/plugin checks
   assert.doesNotMatch(JSON.stringify(result), /ws_partial/, "a blocked result is not a success payload");
   assert.equal(double.calls.remove.length, 1);
   assert.equal(double.calls.remove[0].options?.force, false, "the handler never auto-forces; the user must explicitly confirm force:true");
-  assert.equal(summarizeBlockedRemoval([
-    { workspaceId: "ws_1", warnings: [{ message: "dirty worktree", plugin: { id: "git-guard", name: "Git Guard" } }] },
-  ]), "目标主机阻止了项目移除：Git Guard: dirty worktree");
-  assert.equal(summarizeBlockedRemoval([]), "目标主机阻止了项目移除。");
 });
 
 test("R222 remove-project: explicit target rejection propagates a sanitized business message without raw stack", async () => {
