@@ -653,11 +653,10 @@ test("R222-R1 M02: hosts.client acquisition alone is bounded by the absolute dea
     const startedAt = Date.now();
     await assert.rejects(
       () =>
-        removeProjectWithPaseo({
+        removeProjectWithPaseo(paseo, {
           serverId: "srv_target",
           projectId: "proj_route_slow",
           localServerId: LOCAL_ID,
-          paseo,
           timeoutMs: 120,
         }),
       (error) => {
@@ -718,11 +717,10 @@ test("R222-R1 M02/O02: delayed hosts.client + delayed projects.remove share one 
     const startedAt = Date.now();
     await assert.rejects(
       () =>
-        removeProjectWithPaseo({
+        removeProjectWithPaseo(paseo, {
           serverId: "srv_target",
           projectId: "proj_combined_slow",
           localServerId: LOCAL_ID,
-          paseo,
           timeoutMs: 120,
         }),
       (error) => {
@@ -744,6 +742,114 @@ test("R222-R1 M02/O02: delayed hosts.client + delayed projects.remove share one 
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
+});
+
+test("R222-R2 M02: wall clock past the deadline while hosts.client resolves in a microtask releases the child, throws RWS_RESPONSE_TIMEOUT and never dispatches projects.remove", async () => {
+  let clientCalls = 0;
+  let removeCalls = 0;
+  let disposed = 0;
+  const remoteApi = {
+    projects: {
+      remove() {
+        removeCalls += 1;
+        return Promise.resolve({ status: "removed", removedWorkspaceIds: ["must_not_be_removed"] });
+      },
+    },
+    agents: { ref() { throw new Error("unused"); } },
+    hosts: {},
+    dispose() {
+      disposed += 1;
+    },
+  };
+  const paseo = {
+    projects: { async remove() { throw new Error("local remove must not be used for a routed target"); } },
+    agents: { ref() { throw new Error("unused"); } },
+    hosts: {
+      client(serverId) {
+        clientCalls += 1;
+        assert.equal(serverId, "srv_target");
+        // Simulate route/connect work that crosses the wall-clock deadline
+        // synchronously. Promise.resolve's continuation runs as a microtask,
+        // before the already-due timer macrotask can set `settled`.
+        const spinUntil = Date.now() + 175;
+        while (Date.now() < spinUntil) {
+          // busy wait: deliberately blocks the event loop past the 120ms budget
+        }
+        return Promise.resolve(remoteApi);
+      },
+    },
+  };
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      removeProjectWithPaseo(paseo, {
+        serverId: "srv_target",
+        projectId: "proj_microtask_past_deadline",
+        localServerId: LOCAL_ID,
+        timeoutMs: 120,
+      }),
+    (error) => {
+      assertRemovalCode(error, "RWS_RESPONSE_TIMEOUT");
+      assert.match(error.message, /结果未知/);
+      assert.match(error.message, /未自动重发/);
+      return true;
+    },
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs >= 120, `test must actually cross the 120ms wall-clock budget (${elapsedMs}ms)`);
+  assert.equal(clientCalls, 1);
+  assert.equal(removeCalls, 0, "an already-exhausted deadline must never be revived to 1ms and dispatched");
+  assert.equal(disposed, 1, "the acquired routed child API is released immediately before failing closed");
+});
+
+test("R222-R2 M02: a hosts.client resolution arriving after the timeout has settled is disposed once and never invokes projects.remove", async () => {
+  let resolveClient;
+  let removeCalls = 0;
+  let disposed = 0;
+  const remoteApi = {
+    projects: {
+      remove() {
+        removeCalls += 1;
+        return Promise.resolve({ status: "removed", removedWorkspaceIds: ["must_not_be_removed"] });
+      },
+    },
+    agents: { ref() { throw new Error("unused"); } },
+    hosts: {},
+    dispose() {
+      disposed += 1;
+    },
+  };
+  const paseo = {
+    projects: { async remove() { throw new Error("local remove must not be used for a routed target"); } },
+    agents: { ref() { throw new Error("unused"); } },
+    hosts: {
+      client() {
+        return new Promise((resolve) => {
+          resolveClient = resolve;
+        });
+      },
+    },
+  };
+  await assert.rejects(
+    () =>
+      removeProjectWithPaseo(paseo, {
+        serverId: "srv_target",
+        projectId: "proj_late_child_resolution",
+        localServerId: LOCAL_ID,
+        timeoutMs: 50,
+      }),
+    (error) => {
+      assertRemovalCode(error, "RWS_RESPONSE_TIMEOUT");
+      return true;
+    },
+  );
+  assert.equal(typeof resolveClient, "function", "hosts.client was invoked and is still pending when the deadline fires");
+  assert.equal(removeCalls, 0);
+  assert.equal(disposed, 0, "no child exists yet when the handler returns");
+  resolveClient(remoteApi);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(removeCalls, 0, "a late resolved child is never used to dispatch projects.remove");
+  assert.equal(disposed, 1, "the late acquired routed child is released exactly once");
 });
 
 // ---------------------------------------------------------------------------

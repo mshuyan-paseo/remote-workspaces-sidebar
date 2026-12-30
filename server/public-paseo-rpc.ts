@@ -79,8 +79,6 @@ export interface RemoveProjectWithPaseoOptions {
   readonly force?: boolean;
   /** This daemon's own public server id (`server.host.id`), captured once at contribute time. */
   readonly localServerId: string;
-  /** The current RPC call's caller-scoped API. Never retained after the handler returns. */
-  readonly paseo: PublicPaseoApi;
   /** Test-only scaled budget; production omits it and uses REMOVE_RPC_TIMEOUT_MS (27s). */
   readonly timeoutMs?: number;
 }
@@ -88,8 +86,6 @@ export interface RemoveProjectWithPaseoOptions {
 export interface RenameSessionWithPaseoOptions {
   readonly agentId: string;
   readonly title: string;
-  /** The current RPC call's caller-scoped API. Never retained after the handler returns. */
-  readonly paseo: PublicPaseoApi;
 }
 
 interface ErrorInfo {
@@ -290,6 +286,7 @@ function classifyRemoveFailure(
 }
 
 const REMOVE_LATE_OPERATION = Symbol("rws-remove-late-operation");
+const REMOVE_DEADLINE_EXHAUSTED = Symbol("rws-remove-deadline-exhausted");
 
 /**
  * Removes a project through the caller-scoped public Paseo API.
@@ -302,16 +299,18 @@ const REMOVE_LATE_OPERATION = Symbol("rws-remove-late-operation");
  * R222-R1 M02: ONE absolute deadline covers both `hosts.client(serverId)`
  * route acquisition/connect and `targetApi.projects.remove(...)`. The single
  * timer is always cleared in finally; late underlying promises only have a
- * no-op catch attached and can never call another Paseo API after timeout.
+ * no-op catch attached; a late `hosts.client` resolution may only best-effort
+ * release the child it just acquired and never dispatches a new operation.
+ *
+ * R222-R2: the caller-scoped API is passed as a direct positional argument
+ * (never wrapped in an object property by callers or retained after return).
+ * After every pre-send await the wall clock is checked against `deadlineAt`
+ * again; an exhausted budget never gets clamped to a fresh 1ms dispatch.
  */
-export async function removeProjectWithPaseo({
-  serverId,
-  projectId,
-  force,
-  localServerId,
-  paseo,
-  timeoutMs,
-}: RemoveProjectWithPaseoOptions): Promise<RemoveProjectRpcOutput> {
+export async function removeProjectWithPaseo(
+  paseo: PublicPaseoApi,
+  { serverId, projectId, force, localServerId, timeoutMs }: RemoveProjectWithPaseoOptions,
+): Promise<RemoveProjectRpcOutput> {
   const targetServerId = serverId.trim();
   const targetProjectId = projectId.trim();
   if (!targetServerId || !targetProjectId) {
@@ -352,19 +351,35 @@ export async function removeProjectWithPaseo({
     }, Math.max(0, deadlineAt - Date.now()));
   });
 
-  const operation = (async (): Promise<PublicRemoveProjectResult | typeof REMOVE_LATE_OPERATION> => {
+  const operation = (async (): Promise<
+    PublicRemoveProjectResult | typeof REMOVE_LATE_OPERATION | typeof REMOVE_DEADLINE_EXHAUSTED
+  > => {
     if (isRouted) {
       const acquired = await paseo.hosts.client(targetServerId);
-      if (settled) return REMOVE_LATE_OPERATION;
       targetApi = acquired;
       ownsTargetApi = true;
-      phase = "remove";
+      if (settled) {
+        // The timer won while hosts.client was pending. This continuation is
+        // late: release the just-acquired routed child and never dispatch a
+        // removal through it.
+        releaseTargetApi();
+        return REMOVE_LATE_OPERATION;
+      }
     }
     if (settled) return REMOVE_LATE_OPERATION;
-    const callBudgetMs = Math.max(1, deadlineAt - Date.now());
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      // The timer macrotask may still be queued behind the microtask that
+      // resolved hosts.client. The wall clock is authoritative: an exhausted
+      // budget is terminal, never revived to 1ms, and projects.remove gets
+      // zero calls.
+      releaseTargetApi();
+      return REMOVE_DEADLINE_EXHAUSTED;
+    }
+    phase = "remove";
     return await targetApi.projects.remove(targetProjectId, {
       force: forceRequested,
-      timeoutMs: callBudgetMs,
+      timeoutMs: remainingMs,
     });
   })();
   // Background operations may settle after the timeout won the race. Swallow a
@@ -372,7 +387,7 @@ export async function removeProjectWithPaseo({
   void operation.catch(() => undefined);
 
   try {
-    let outcome: PublicRemoveProjectResult | typeof REMOVE_LATE_OPERATION;
+    let outcome: PublicRemoveProjectResult | typeof REMOVE_LATE_OPERATION | typeof REMOVE_DEADLINE_EXHAUSTED;
     try {
       outcome = await Promise.race([operation, timeoutPromise]);
     } catch (error) {
@@ -382,7 +397,9 @@ export async function removeProjectWithPaseo({
       }
       throw classifyRemoveFailure(error, ownsTargetApi ? "remote" : "local", targetServerId);
     }
-    if (outcome === REMOVE_LATE_OPERATION || timeoutRejected) throw timeoutError();
+    if (outcome === REMOVE_LATE_OPERATION || outcome === REMOVE_DEADLINE_EXHAUSTED || timeoutRejected) {
+      throw timeoutError();
+    }
     if (!isRecord(outcome) || typeof outcome.status !== "string") {
       throw new RemovalError("RWS_TARGET_REJECTED", "目标主机返回了无法识别的项目移除结果");
     }
@@ -462,12 +479,17 @@ export function classifyPublicRenameFailure(error: unknown): RenameSessionRpcOut
  * Renames one session exclusively through the public
  * `agents.ref(agentId).update({ title }, { timeoutMs })` API. No CLI, shell,
  * cmd.exe quoting, or platform-specific title restriction remains.
+ *
+ * R222-R2 wall-clock audit: rename has no `hosts.client` route acquisition,
+ * no outer deadline timer, and no pre-send await; validation is synchronous
+ * and `agents.ref(agentId).update(...)` is invoked immediately, so there is no
+ * expired-microtask window that could dispatch a second RPC. The caller-scoped
+ * API arrives as a direct positional argument and is never wrapped or stored.
  */
-export async function renameSessionWithPaseo({
-  agentId,
-  title,
-  paseo,
-}: RenameSessionWithPaseoOptions): Promise<RenameSessionRpcOutput> {
+export async function renameSessionWithPaseo(
+  paseo: PublicPaseoApi,
+  { agentId, title }: RenameSessionWithPaseoOptions,
+): Promise<RenameSessionRpcOutput> {
   if (!isValidSessionAgentId(agentId)) return renameFail("invalid_agent", "会话 ID 格式无效，无法重命名。");
   const normalized = normalizeSessionRenameTitle(title);
   if (!normalized.ok) return renameFail(normalized.code, normalized.message);

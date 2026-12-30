@@ -3,14 +3,15 @@ import { removeProjectWithPaseo, renameSessionWithPaseo } from "./server/public-
 import { removeProjectRpc, renameSessionRpc } from "./shared/contracts.ts";
 
 export default function contribute(server: PluginServerContext) {
-  // Capture only the stable daemon id string. context.paseo is passed straight
-  // into each call and is never stored across handler invocations.
+  // Capture only the stable daemon id string. context.paseo is passed as a
+  // direct positional argument (never wrapped into an object or stored across
+  // handler invocations).
   const localServerId = server.host.id;
   server.handle(removeProjectRpc, async ({ serverId, projectId, force }, context) =>
-    removeProjectWithPaseo({ serverId, projectId, force, localServerId, paseo: context.paseo }),
+    removeProjectWithPaseo(context.paseo, { serverId, projectId, force, localServerId }),
   );
   server.handle(renameSessionRpc, async ({ agentId, title }, context) =>
-    renameSessionWithPaseo({ agentId, title, paseo: context.paseo }),
+    renameSessionWithPaseo(context.paseo, { agentId, title }),
   );
   return () => {};
 }
