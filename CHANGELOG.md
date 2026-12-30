@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+### R238 R2：跨机终审 M1–M4 服务端非信任文本全出口净化加固
+
+- **M1 机器码不动点剥离**：`server/public-paseo-rpc.ts#sanitizeUntrustedRemovalText` 以有界不动点扫描剥离所有大小写 `[rws_*]`/`[RWS_*]` 机器码，覆盖嵌套 `[RWS_[RWS_X]ROUTE_UNAVAILABLE]`、拼接重组、多码相邻与未闭合畸形前缀；脱敏前后各执行一次，返回正文、路由目标标签、告警字段与成功工作区 ID 均不再含任何 `[RWS_` 形态，自有 `RWS_*` 机器码仅由可信信封/结构化响应写入。
+- **M2 控制字符与 Unicode 分隔符前置归一化**：同一净化器先移除 7-bit ESC 与 8-bit C1 的 CSI/OSC/DCS/SOS/PM/APC 及短 ESC 序列，再把 `\r\n`/`\r`/`\u000B`/`\u000C`/`\u0085`/`\u2028`/`\u2029` 统一为 `\n`，剥离残余 C0/C1 控制字符与 Unicode 格式/零宽字符（含 `\u200B-\u200D`、`\u2060`、`\uFEFF`、变体选择符等），随后才进行堆栈行过滤与首条有效文案提取，最后交给共享 `redactPrivateText` 先脱敏后截断并再次剥离机器码；被 ANSI/NUL/零宽/Unicode 分隔符拆分的 `at secretFn (node:internal/...)` 堆栈帧不再透出。
+- **M3 告警码不再裸白名单直出**：删除 `safeWarningCode` 的独立原串直通；`warnings[].code` 先经唯一净化器，仅当净化结果与原值完全一致且满足 `[A-Za-z0-9._:-]{1,80}` 时保留，否则对任何字符串输入统一回退安全固定码 `"redacted_warning"`。`ghp_…`、`AKIA…` 等合成凭据、控制字符、ANSI、零宽、`[RWS_*]`、超长或非法格式码不再原样出现在 RPC 载荷。
+- **M4 成功分支 `removedWorkspaceIds` 逐项净化**：`status:"removed"` 的每个工作区 ID 均经同一净化器（≤200 字）；普通 ID 原样保留，路径/凭据/邮箱转为共享占位，控制/ANSI/零宽被剥离，空项与仅含 `[RWS_*]` 的项被过滤，全为空时返回空数组。全量复核 `projects.remove` 与 `session.rename` 全部返回字段与错误分支：固定枚举/布尔/中文常量之外的所有动态文本均只经该唯一入口。
+- **回归**：新增 `tests/r238-r2-public-rpc-hardening.test.mjs` 7 条覆盖 M1–M4 全部出口与红色基线；旧码 **0 pass / 7 fail**，修复后 **7/7** 绿，R238 R1 既有 7 条、R222 告警/强制流、脱敏向量与全量门禁回归见仓外 `artifacts/work-r238-rws/logs/`。
+
 ### R238：服务端移除/重命名全部动态文本统一脱敏与 SDK 0.23.1 对齐
 
 - **统一服务端非信任文本净化器（D-R1/S-R1）**：`server/public-paseo-rpc.ts` 新增唯一净化入口 `sanitizeUntrustedRemovalText`，所有动态出口——`projects.remove` 的拒绝 detail、blocked 警告的 `workspaceId/message/pluginName`、`RWS_ROUTE_UNAVAILABLE` 插值的 `serverId` 与 `session.rename` 文案——统一先经共享 `redactPrivateText` 再限长。只保留首条有效文案以去除嵌入堆栈；Windows/POSIX/家目录绝对路径→`[路径已隐藏]`、凭据/Bearer 与 API token→`[redacted]`、邮箱→`[邮箱已隐藏]`；脱敏先于截断，`RWS_TARGET_REJECTED` 含 `[RWS_TARGET_REJECTED] ` 机器码前缀的最终文案 ≤800 字，警告 `message` ≤300 字、`workspaceId` ≤200 字、`pluginName` ≤80 字，路由目标标签 ≤200 字。宿主文本中的 `[RWS_*]` 被剥离以防伪造自有机器码；RPC 自有的 `RWS_TARGET_REJECTED`、`RWS_ROUTE_UNAVAILABLE`、`RWS_RESPONSE_TIMEOUT`、`RWS_INVALID_INPUT`、`RWS_PROJECT_REMOVE_BLOCKED` 等机器码保持供客户端与 failover 使用，R222 告警流与 `force:true` 语义不变。

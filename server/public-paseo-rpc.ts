@@ -137,28 +137,38 @@ function isTransportFailure(info: ErrorInfo): boolean {
 }
 
 /**
- * R238 D-R1/S-R1: the ONE server-side sanitizer for untrusted text leaving the
- * public removal and rename RPCs. Every dynamic host detail, warning field and
- * interpolated server id passes through this funnel before it can reach an RPC
- * response; raw exception prose is never concatenated or sliced directly.
+ * R238 D-R1/S-R1 + R2 M1/M2: the ONE server-side sanitizer for untrusted text
+ * leaving the public removal and rename RPCs. Every dynamic host detail,
+ * warning field, route target and success workspace id passes through this
+ * funnel before it can reach an RPC response; raw exception prose is never
+ * concatenated or sliced directly.
  *
- * The shared `redactPrivateText` authority runs BEFORE the length cap, hiding
- * Windows/POSIX/home paths, credentials, Bearer/API tokens and e-mail addresses
- * with the RWS placeholders. Only the first meaningful line is kept so embedded
- * stack frames never leave the server; raw `[RWS_*]` tokens from host text are
- * removed so they cannot spoof the machine code of our own `RemovalError`
- * envelope. Machine codes added by our envelope/structured response remain
- * intact for clients and failover.
+ * Normalization order (fail-closed): strip ANSI CSI/OSC/string/ESC sequences,
+ * normalize every Unicode/control line separator to `\n`, drop zero-width /
+ * format characters and residual C0/C1 controls, keep only the first meaningful
+ * non-stack line, then run the shared `redactPrivateText` authority BEFORE the
+ * length cap. `[RWS_*]` machine-code tokens (case-insensitive, nested, joined
+ * or malformed) are stripped to a fixed point both before and after redaction
+ * so host text cannot spoof our own `RemovalError` envelope or a warning code.
+ * Machine codes added by our envelope/structured response remain intact for
+ * clients and failover.
  */
 /** Final `RemovalError.message` budget includes the `[RWS_*] ` machine-code envelope. */
 const REMOVAL_ERROR_MAX_CHARS = 800;
 const TARGET_REJECTED_ENVELOPE = "[RWS_TARGET_REJECTED] ";
 const REMOVAL_TEXT_MAX_DETAIL_CHARS = REMOVAL_ERROR_MAX_CHARS - TARGET_REJECTED_ENVELOPE.length;
 const REMOVAL_TEXT_MAX_WARNING_CHARS = 300;
+const REMOVAL_TEXT_MAX_WARNING_CODE_CHARS = 80;
 const REMOVAL_TEXT_MAX_WORKSPACE_ID_CHARS = 200;
 const REMOVAL_TEXT_MAX_PLUGIN_NAME_CHARS = 80;
 const REMOVAL_TEXT_MAX_ROUTE_TARGET_CHARS = 200;
 const RENAME_MESSAGE_MAX_CHARS = 300;
+const MAX_RWS_MACHINE_CODE_STRIP_PASSES = 16;
+const REDACTED_WARNING_CODE = "redacted_warning";
+const SAFE_WARNING_CODE_PATTERN = /^[A-Za-z0-9._:-]{1,80}$/;
+const UNICODE_LINE_BREAK_RE = /\r\n|\r|\u000B|\u000C|\u0085|\u2028|\u2029/g;
+const ZERO_WIDTH_AND_FORMAT_RE = /[\p{Cf}\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu;
+const RESIDUAL_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]/g;
 
 const REMOVAL_TEXT_REDACTION = {
   mode: "all",
@@ -168,6 +178,131 @@ const REMOVAL_TEXT_REDACTION = {
   redactEmails: true,
   emailPlaceholder: "[邮箱已隐藏]",
 } as const;
+
+function isAnsiCsiFinalByte(code: number): boolean {
+  return code >= 0x40 && code <= 0x7e;
+}
+
+function isAnsiCsiParameterByte(code: number): boolean {
+  return code >= 0x30 && code <= 0x3f;
+}
+
+function isAnsiCsiIntermediateByte(code: number): boolean {
+  return code >= 0x20 && code <= 0x2f;
+}
+
+function isAnsiStringIntroducer(code: number): boolean {
+  return code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f;
+}
+
+function isC1AnsiStringIntroducer(code: number): boolean {
+  return code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f;
+}
+
+/** Removes 7-bit ESC / 8-bit C1 ANSI CSI, OSC, DCS/SOS/PM/APC and short ESC sequences. */
+function stripAnsiEscapeSequences(input: string): string {
+  let output = "";
+  let i = 0;
+  const length = input.length;
+  const skipStringSequence = (start: number): number => {
+    let j = start;
+    while (j < length) {
+      const c = input.charCodeAt(j);
+      if (c === 0x07) return j + 1;
+      if (c === 0x1b && input.charCodeAt(j + 1) === 0x5c) return j + 2;
+      if (c === 0x9c) return j + 1;
+      j += 1;
+    }
+    return j;
+  };
+  while (i < length) {
+    const code = input.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = input.charCodeAt(i + 1);
+      if (Number.isNaN(next)) {
+        i += 1;
+        continue;
+      }
+      if (next === 0x5b) {
+        let j = i + 2;
+        while (j < length && isAnsiCsiParameterByte(input.charCodeAt(j))) j += 1;
+        while (j < length && isAnsiCsiIntermediateByte(input.charCodeAt(j))) j += 1;
+        if (j < length && isAnsiCsiFinalByte(input.charCodeAt(j))) j += 1;
+        i = j;
+        continue;
+      }
+      if (isAnsiStringIntroducer(next)) {
+        i = skipStringSequence(i + 2);
+        continue;
+      }
+      let j = i + 1;
+      while (j < length && isAnsiCsiIntermediateByte(input.charCodeAt(j))) j += 1;
+      if (j < length) {
+        const finalCode = input.charCodeAt(j);
+        if (finalCode >= 0x30 && finalCode <= 0x7e) j += 1;
+      }
+      i = j;
+      continue;
+    }
+    if (code === 0x9b) {
+      let j = i + 1;
+      while (j < length && isAnsiCsiParameterByte(input.charCodeAt(j))) j += 1;
+      while (j < length && isAnsiCsiIntermediateByte(input.charCodeAt(j))) j += 1;
+      if (j < length && isAnsiCsiFinalByte(input.charCodeAt(j))) j += 1;
+      i = j;
+      continue;
+    }
+    if (isC1AnsiStringIntroducer(code)) {
+      i = skipStringSequence(i + 1);
+      continue;
+    }
+    output += input[i];
+    i += 1;
+  }
+  return output;
+}
+
+/** One scanner pass: drops every case-insensitive `[RWS_...]` opener through its balanced close. */
+function stripRemovalMachineCodesOnce(input: string): string {
+  let output = "";
+  let cursor = 0;
+  while (cursor < input.length) {
+    if (input.slice(cursor, cursor + 5).toLowerCase() === "[rws_") {
+      let depth = 0;
+      let scan = cursor;
+      while (scan < input.length) {
+        const ch = input[scan];
+        if (ch === "[") depth += 1;
+        else if (ch === "]") {
+          depth -= 1;
+          if (depth === 0) {
+            scan += 1;
+            break;
+          }
+        }
+        scan += 1;
+      }
+      output += " ";
+      cursor = scan;
+      continue;
+    }
+    output += input[cursor];
+    cursor += 1;
+  }
+  return output;
+}
+
+/** Bounded fixed-point removal of nested/joined/lowercase/malformed `[RWS_*]` machine codes. */
+function stripRemovalMachineCodes(input: string): string {
+  let current = input;
+  for (let pass = 0; pass < MAX_RWS_MACHINE_CODE_STRIP_PASSES; pass += 1) {
+    const next = stripRemovalMachineCodesOnce(current);
+    if (next === current) break;
+    current = next;
+  }
+  if (/\[rws_/i.test(current)) current = current.replace(/\[rws_/gi, " ");
+  return current;
+}
 
 /**
  * Returns sanitized single-line text, or null when the input has no meaningful
@@ -182,16 +317,26 @@ function sanitizeUntrustedRemovalText(raw: unknown, maxLength: number): string |
     return null;
   }
   if (source === null) return null;
-  for (const rawLine of source.replace(/\r\n?/g, "\n").split("\n")) {
-    const line = rawLine.trim();
-    if (line.length === 0 || /^at\s/.test(line)) continue;
-    const stripped = line.replace(/\[RWS_[A-Z_]+\]\s*/g, "").replace(/\s+/g, " ").trim();
-    if (stripped.length === 0) continue;
-    const cleaned = redactPrivateText(stripped, {
+  const normalizedSource = stripAnsiEscapeSequences(source).replace(UNICODE_LINE_BREAK_RE, "\n");
+  for (const rawLine of normalizedSource.split("\n")) {
+    const withoutFormat = rawLine.replace(ZERO_WIDTH_AND_FORMAT_RE, "");
+    const visibleLine = withoutFormat.replace(RESIDUAL_CONTROL_RE, "").trim();
+    if (visibleLine.length === 0) continue;
+    const detectionLine = withoutFormat.replace(RESIDUAL_CONTROL_RE, " ").trim();
+    if (/^at(?:\s|$)/.test(detectionLine)) continue;
+    const stripped = stripRemovalMachineCodes(visibleLine).replace(/\s+/g, " ").trim();
+    if (stripped.length === 0 || /^at(?:\s|$)/.test(stripped)) continue;
+    let cleaned = redactPrivateText(stripped, {
       ...REMOVAL_TEXT_REDACTION,
       maxLength,
       truncationMarker: "…",
-    }).trim();
+    });
+    if (cleaned.length === 0) continue;
+    cleaned = stripRemovalMachineCodes(cleaned)
+      .replace(ZERO_WIDTH_AND_FORMAT_RE, "")
+      .replace(RESIDUAL_CONTROL_RE, "")
+      .replace(/\s+/g, " ")
+      .trim();
     if (cleaned.length > 0) return cleaned;
   }
   return null;
@@ -205,8 +350,8 @@ function routeUnavailableMessage(targetServerId: string): string {
 
 function safeWarningCode(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  return /^[A-Za-z0-9._:-]{1,80}$/.test(trimmed) ? trimmed : undefined;
+  const cleaned = sanitizeUntrustedRemovalText(raw, REMOVAL_TEXT_MAX_WARNING_CODE_CHARS);
+  return cleaned === raw && SAFE_WARNING_CODE_PATTERN.test(raw) ? raw : REDACTED_WARNING_CODE;
 }
 
 /**
@@ -422,7 +567,12 @@ export async function removeProjectWithPaseo(
       if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === "string")) {
         throw new RemovalError("RWS_TARGET_REJECTED", "目标主机返回了无法识别的项目移除结果");
       }
-      return { removedWorkspaceIds: [...ids] };
+      const removedWorkspaceIds: string[] = [];
+      for (const id of ids) {
+        const cleanedId = sanitizeUntrustedRemovalText(id, REMOVAL_TEXT_MAX_WORKSPACE_ID_CHARS);
+        if (cleanedId !== null && cleanedId.length > 0) removedWorkspaceIds.push(cleanedId);
+      }
+      return { removedWorkspaceIds };
     }
     if (outcome.status === "blocked") {
       if (forceRequested) {
