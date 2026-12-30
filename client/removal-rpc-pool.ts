@@ -15,14 +15,15 @@ export const REMOVAL_RPC_POOL_KEY: symbol = Symbol.for(
   "paseo.plugin.remote-workspaces-sidebar.removal-rpc-pool.v1",
 );
 
-export interface RemoveProjectRpcInput {
-  serverId: string;
-  projectId: string;
-}
+import type { RemoveProjectRpcInput, RemoveProjectRpcOutput } from "../shared/contracts.ts";
 
-export interface RemoveProjectRpcOutput {
-  removedWorkspaceIds: string[];
-}
+export type {
+  RemoveProjectBlockedOutput,
+  RemoveProjectBlockedWarning,
+  RemoveProjectRpcInput,
+  RemoveProjectRpcOutput,
+  RemoveProjectSucceededOutput,
+} from "../shared/contracts.ts";
 
 export type RemoveProjectRpcInvoke = (input: RemoveProjectRpcInput) => Promise<RemoveProjectRpcOutput>;
 

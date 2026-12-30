@@ -106,15 +106,16 @@ index.server.ts                 服务端：把当前 RPC 的 context.paseo 直�
 
 ## 移除项目的执行路径
 
-R222 Wave 2B 起，移除项目只走 Paseo `0.23.0` 公开的调用者作用域 `context.paseo` API；自建的 `paseo.pid` 发现、本地 WebSocket/命名管道握手、`hosts.route` 隧道、`ws.d.ts`、超时/令牌处理均随 `server/project-remover.ts`、`server/local-daemon-connection.ts` 退役。`index.server.ts` 只捕获稳定的 `server.host.id` 字符串，每次 RPC 都把当前处理器的 `context.paseo` 直接传入 `removeProjectWithPaseo`，绝不保存到模块级/闭包/定时器，也不传给处理器返回后的异步工作。
+R222 Wave 2B 起，移除项目只走 Paseo `0.23.0` 公开的调用者作用域 `context.paseo` API；自建的 `paseo.pid` 发现、本地 WebSocket/命名管道握手、`hosts.route` 隧道、`ws.d.ts`、超时/令牌处理均随 `server/project-remover.ts`、`server/local-daemon-connection.ts` 退役。**R222 R1（用户 `c-152` 拍板 `adopt_official_with_warning_flow`）起，插件正式采用官方告警/强制语义**：首次不带 force 保留宿主安全检查，`blocked` 不再是无出口的 `RWS_TARGET_REJECTED`，而是服务端脱敏后的可恢复结构化警告，经桌面/移动浮层展示后由用户显式二次确认「强制移除」才发 `force:true`；外层单一 27s 绝对截止覆盖路由获取与移除执行。`index.server.ts` 只捕获稳定的 `server.host.id` 字符串，每次 RPC 都把当前处理器的 `context.paseo` 与输入 `force` 直接传入 `removeProjectWithPaseo`，绝不保存到模块级/闭包/回调/定时器，也不传给处理器返回后的异步工作。
 
 「移除项目」仍由客户端按既有执行器池选择目标：目标主机在线时优先由目标主机自己的插件实例执行，否则尝试其他在线主机中继；已知离线/连接中/出错的主机不会被联系。服务端行为：
 
 1. **业务校验**：`serverId` 与 `projectId` 各自 trim 后必须非空；否则在调用任何 Paseo API 之前抛 `RWS_INVALID_INPUT`。
-2. **本机目标**：`serverId` 等于 `server.host.id` 时直接调用 `await context.paseo.projects.remove(projectId, { timeoutMs: 27_000 })`。成功（`status: "removed"`）时只向客户端返回 `{ removedWorkspaceIds }`（复制为新的字符串数组，供既有 RPC `output` zod 契约校验）；不传 `force`。
-3. **跨主机中继**：`serverId` 指向另一台 daemon 时，先通过公开的 `await context.paseo.hosts.client(serverId)` 取得目标 daemon 的调用者作用域 `PaseoApi`，再调用该目标 API 的 `projects.remove(projectId, { timeoutMs: 27_000 })`，并在 `finally` 释放该路由子 API。目标路由获取失败报 `RWS_ROUTE_UNAVAILABLE`，请求未发出，客户端按既有规则仅对「非直接目标」的中继候选故障转移。
-4. **安全拒绝**：公开 API 返回 `status: "blocked"` 时绝不自动带 `force` 重试；把 `blocked[].warnings` 汇总为中文 `RWS_TARGET_REJECTED`（保留第一条 warning 文案/插件名前缀与剩余条数），请求已得到目标主机明确答复，客户端不换路、不重发。公开 API 明确拒绝（`accepted:false`、权限拒绝等）同样归为 `RWS_TARGET_REJECTED`，只回传清洗为单行且有界的主机文案，不回传堆栈。
-5. **超时与未知结果**：公开 `projects.remove` 显式接收 `timeoutMs: REMOVE_RPC_TIMEOUT_MS`（`27_000`，严格小于宿主 `0.23.0` invoke RPC 的 `30_000 ms` 上限）。等待 API 响应超时（`DAEMON_REQUEST_TIMEOUT` 或等价超时文本）映射为固定中文 `RWS_RESPONSE_TIMEOUT`「移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态。」。一旦已进入 `projects.remove` 调用，公开 API 不暴露底层请求是否已经写出；因此调用期内的传输中断（`DAEMON_CONNECTION_LOST`、连接关闭/断开、`Transport not connected`、作用域已结束等）统一保守归为 `RWS_RESPONSE_TIMEOUT`「可能已发出但连接中断，结果未知，未自动重发」，绝不报成可换路的「发送前失败」。中继子 API 在 `remove` 调用内同步抛出的公开 `host_offline`/`host_unknown` 等路由不可用错误仍归 `RWS_ROUTE_UNAVAILABLE`。
+2. **契约与首次请求**：`shared/contracts.ts` 的 `removeProjectRpc` 输入 `{serverId, projectId, force?: boolean}`，输出为成功 `{removedWorkspaceIds: string[]}`（空项目也可为 `[]`）或可恢复 `{ok:false, status:"blocked", code:"RWS_PROJECT_REMOVE_BLOCKED", message, warnings}` 联合；服务端每次传入 `projects.remove(projectId, { force: Boolean(input.force), timeoutMs: 剩余预算 })`，`force !== true` 时绝不自动传 true。客户端首次确认默认不带强制；`client/project-removal.ts#executeProjectRemoval` 保留既有执行器池与故障转移规则，仅在显式 `force:true` 的第二轮请求体转发 force。任何 `removed` 成功都返回复制后的新字符串数组并经 RPC `output` zod 校验；非字符串/缺失 ID 或未知 status 一律 fail-closed 为 `RWS_TARGET_REJECTED`。
+3. **本机目标与跨主机中继**：`serverId` 等于 `server.host.id` 时直接调用当前作用域 `context.paseo.projects.remove`，不调用 `hosts.client`。`serverId` 指向另一台 daemon 时先 `await context.paseo.hosts.client(serverId)` 取得目标调用者作用域 `PaseoApi`，再调用目标 `projects.remove`（不误删中继本机项目）；已取得的路由子 API 在 `finally` 中同步以 best-effort 调用 `dispose()`（不 await 其 Promise 拖过截止，正常路径仍释放）。目标路由获取失败或中继 `projects.remove` 发送前明确报告 `host_offline`/`host_unknown` 等归 `RWS_ROUTE_UNAVAILABLE`，请求未发出，客户端仅对非直接目标的中继候选按既有规则故障转移。
+4. **官方 blocked 告警与脱敏**：`force:false` 时公开 API 返回 `status:"blocked"`，服务端把 `blocked[].warnings` 展平为逐条 `{workspaceId, message, code?, pluginName?}`，每条 `message` 在返回客户端前必经共享 `redactPrivateText`：只取 first-line 去嵌入堆栈、绝对路径→`[路径已隐藏]`、凭据（含 `PGPASSWORD=…` 等）→`[redacted]`、邮箱→`[邮箱已隐藏]`、空白压缩并限制 ≤300 字；插件名同样脱敏限长，`code` 仅保留安全标识字符。顶层返回固定中文 `message`「目标主机阻止了项目移除，请查看警告后决定是否强制移除。」，不泄露原始路径/凭据/token/邮箱/堆栈，也不返回部分成功。客户端 `isProjectRemovalBlockedResult` 守卫识别后原样返回 UI，不触发故障转移或重试。公开 API 明确拒绝（`accepted:false`、权限拒绝、`DaemonRpcError` 业务拒绝等）仍归 `RWS_TARGET_REJECTED`，只回传清洗为单行且有界的主机文案，不回传堆栈。
+5. **强制终态与单一绝对截止**：`force:true` 后公开 API 仍返回 `blocked`、任何非 `removed` 状态或报错均按明确失败处理（blocked→固定中文 `RWS_TARGET_REJECTED`「强制移除仍被目标主机阻止，项目未移除。」），不再恢复警告按钮。`removeProjectWithPaseo` 入口用 `deadlineAt = Date.now() + REMOVE_RPC_TIMEOUT_MS`（默认 `27_000 ms`，严格小于宿主 `0.23.0` invoke RPC 的 `30_000 ms` 上限）建立**一条**超时定时器，用单一超时竞争覆盖 `hosts.client()` 获取/路由/连接与 `projects.remove()` 执行；传给公开 remove 的 `timeoutMs` 只是 `deadlineAt - Date.now()` 的剩余预算（至少1ms），不再另起第二个 27s。无论延迟在路由获取、remove 执行还是两者叠加，超过绝对截止即返回固定中文 `RWS_RESPONSE_TIMEOUT`「移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态。」，只发一次、不自动重发。`finally` 无条件 `clearTimeout`；超时后仍在后台的 Promise 只挂无操作 `.catch(() => {})` 防 `unhandledRejection`，`REMOVE_LATE_OPERATION` 哨兵保证迟到的 `hosts.client` 成功不再调用 `projects.remove`，迟到 remove 失败不再重试/换路/调用任何 API。进入 `projects.remove` 后的其它超时（`DAEMON_REQUEST_TIMEOUT`/嵌套 cause）或调用期传输中断（`DAEMON_CONNECTION_LOST`、连接关闭/断开、`Transport not connected`、作用域已结束等）仍保守归 `RWS_RESPONSE_TIMEOUT`（传输中断用固定「可能已发出但连接中断，结果未知，未自动重发…」文案）；路由获取在截止前拒绝则归 `RWS_ROUTE_UNAVAILABLE`（仅中继可换路），不会拖过绝对截止。
+6. **客户端两步中文交互与官方盘面语义**：项目移除确认浮层（桌面与 390 触控复用 `AnchorMenu` 有界 ScrollView + 固定 footer）首次按钮为「移除」，默认不强制；收到结构化 blocked 后保留浮层、隐藏通用摘要，展示「主机阻止了本次移除：」标题与全部工作区警告（带插件名时显示 `<工作区>：<插件名>：<脱敏后的中文前缀/原因>`；服务端已脱敏，客户端再经共享 `formatUiError` 展示），底部按钮变「强制移除」与「取消」。点取消直接关闭、零第二请求、无成功 toast、项目仍在；仅点「强制移除」才发 `force:true`，成功 toast「已强制移除项目」并关闭，失败清空警告走既有错误/复制 CLI 诊断路径。普通成功 toast「已移除项目」；摘要如实为「归档 N 个工作区（外部项目目录不删除）」/「仅移除项目记录，外部项目目录不删除」，不再声称磁盘文件完全未改动。官方 0.23.0 盘面语义：**永不删除用户外部自管 `local` 项目目录**；干净且无引用的 Paseo 自管 worktree/空托管目录按原生归档清理；脏 worktree 或非空托管目录仅在显式 `force:true` 后按官方规则清理。
 
 服务端 `removeProjectWithPaseo` 的失败以 `RemovalError` 抛出，消息以稳定代码开头；客户端 `shouldFailoverToNextCandidate` 只按代码判断：
 
@@ -122,8 +123,10 @@ R222 Wave 2B 起，移除项目只走 Paseo `0.23.0` 公开的调用者作用域
 | --- | --- | --- |
 | `RWS_INVALID_INPUT` | trim 后缺少目标主机或项目 ID，未调用任何 Paseo API | 否 |
 | `RWS_ROUTE_UNAVAILABLE` | 中继调用公开 `hosts.client(serverId)` 获取目标路由失败，或中继目标 API 在发送前明确报告 host offline/unknown/disabled | 仅中继候选时 |
-| `RWS_RESPONSE_TIMEOUT` | 公开 `projects.remove` 超时（27s）或调用期内传输中断；结果未知 | 否 |
-| `RWS_TARGET_REJECTED` | 公开 API 返回 `blocked`（运行中代理、插件或 Paseo 归档警告）或目标明确拒绝 | 否 |
+| `RWS_RESPONSE_TIMEOUT` | 单一 27s 全链绝对截止（含 `hosts.client` 获取/连接与 `projects.remove` 执行叠加）、公开 remove 自身超时或调用期内传输中断；结果未知 | 否 |
+| `RWS_TARGET_REJECTED` | `force:true` 后仍 `blocked`/非 `removed`/未知 status、目标明确拒绝、异常结果 | 否 |
+
+结构化 `blocked` 不是异常代码，而是 RPC 正常返回的可恢复响应；`RWS_PROJECT_REMOVE_BLOCKED` 只出现在该响应的 `code` 字段，供 UI 与契约识别，客户端不将其作为失败换路或重发依据。
 
 `RWS_LOCAL_DAEMON_UNAVAILABLE` 仍保留在共享错误类型与客户端中，用于混跑时识别旧版自研执行器的发送前本机失败；当前 `0.23.0` 服务端已不产生该代码。当前 `server/public-paseo-rpc.ts` 是本仓服务端唯一读取/调用 Paseo API 的模块；`shared/contracts.ts` 的 `removeProjectRpc` 与 `renameSessionRpc` 都显式声明 `permissions: ["daemon.manage"]`（Owner-only 调用权限，使用 `defineRpc` 原生类型零 `as any`）。插件 SDK 自身的 RPC 层错误（如 `Transport not connected`、`Plugin has stopped`、裸 `Plugin RPC timed out`）不带代码，客户端仍按既有稳定英文文案处理，未知无码错误不换路。
 
@@ -135,7 +138,7 @@ R222 Wave 2B 起 `rename-session` 仅通过公开的调用者作用域 `await co
 
 - **校验**：`agentId` 仍必须是完整 UUID（大小写不敏感）；`title` 必须是非空字符串，trim 后 1..200 个 UTF-16 code units。非字符串、trim 后空白、超长分别返回 `invalid_title` / `title_too_long`，不触发任何 Paseo API 调用。标题以结构化值传输，ASCII 双引号 `"`、中文引号、换行 `\n`/`\r\n`、制表符、NUL 等控制字符、Windows 元字符 `& | % ^ < >`、前导 `-`/`--name=` 均原样保留（仅去掉外层首尾空白）。旧 `windows_cmd_quote`、`invalid_characters` 及 CLI 相关错误码仅为混跑旧主机保留在联合类型/RPC 输出 `code` 字符串中，当前服务端不再返回，客户端原有错误展示回归保持不变。
 - **成功**：公开 `update` 正常 resolve 后返回 `{ ok: true, code: "renamed", message: "会话名称已更新。" }`；真实标题以宿主推送的快照为真值。
-- **错误**：失败一律返回固定脱敏中文，绝不回显宿主/API 原始错误、路径或凭据。超时（`DAEMON_REQUEST_TIMEOUT` 或等价文本）返回 `code: "timeout"`、`outcomeUnknown: true`；调用期连接中断/公开调用者作用域已结束等返回 `code: "unknown_outcome"`、`outcomeUnknown: true`，均只尝试一次、不自动重发。归档错误→`archived`，未找到→`not_found`，其他→`failed`。
+- **错误**：失败一律返回固定脱敏中文，绝不回显宿主/API 原始错误、路径或凭据。超时（`DAEMON_REQUEST_TIMEOUT` 或等价文本）返回 `code: "timeout"`、`outcomeUnknown: true`；调用期连接中断/公开调用者作用域已结束等返回 `code: "unknown_outcome"`、`outcomeUnknown: true`，均只尝试一次、不自动重发。未找到→`not_found`，其他（含真实宿主业务拒绝）→`failed`。**已归档行为如实说明（R222 R1/S01）**：真实 `0.23.0` 的 `session.js:2835-2846 → 3580-3604 → lifecycle-command.js:41-58 → agent-manager.js:3722-3737` 只 trim title 后更新 live `setTitle` 或 stored `writeStoredMetadata`，两者均不检查 `archivedAt`，该路径也未发现归档拒绝；因此已归档（以及 projectless）会话的标题更新会被真实宿主持久化并回 `accepted:true`，不能声称 `0.23.0` 一定拒绝已归档重命名。`/archiv/` 文案→`code:"archived"`「该会话已归档，无法重命名。」仅是针对未来/旧宿主异常文案的**防御性固定中文映射**，由合成错误 stub 验证不回显原始路径；不是当前真实宿主行为。重命名不经 `hosts.client`，不存在第二段时间预算。
 - **路由与权限**：客户端仍只调用与目标 `hostId` 精确匹配的插件实例，中继/故障转移不适用于重命名；服务端不调用 `hosts.client`，只在当前目标主机上 `agents.ref(agentId)`。RPC 契约显式声明 `permissions: ["daemon.manage"]`；`context.paseo` 仅在当前 handler 生命周期内使用并完整 await，返回后不可再访问。
 
 ## 开发与验证

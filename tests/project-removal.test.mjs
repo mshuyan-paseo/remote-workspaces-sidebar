@@ -942,3 +942,44 @@ test("RWS-1: a bare host 'Plugin RPC timed out' maps to the REQ-04 unknown-outco
   );
   assert.equal(shouldFailoverToNextCandidate(wrapped, false), false);
 });
+
+// ---------------------------------------------------------------------------
+// R222-R1 M01: explicit force:true is forwarded only when requested; a
+// recoverable blocked response returns to the UI without failover/retry.
+// ---------------------------------------------------------------------------
+
+test("R222-R1 M01: executeProjectRemoval omits force by default and forwards force:true only on the explicit forced attempt", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  const hosts = [COMPANY, LAPTOP, { serverId: "srv_target", status: "online" }];
+
+  const normal = await executeProjectRemoval(baseOptions([company], hosts));
+  assert.deepEqual(normal, { removedWorkspaceIds: ["company"] });
+  assert.deepEqual(company.calls[0], { serverId: COMPANY.serverId, projectId: "proj_1" });
+  assert.equal(Object.prototype.hasOwnProperty.call(company.calls[0], "force"), false, "first/default attempt has no force flag");
+
+  const forced = await executeProjectRemoval(baseOptions([company], hosts, { force: true }));
+  assert.deepEqual(forced, { removedWorkspaceIds: ["company"] });
+  assert.deepEqual(company.calls[1], { serverId: COMPANY.serverId, projectId: "proj_1", force: true });
+});
+
+test("R222-R1 M01: a structured blocked result returns to the caller unchanged and never fails over to a relay or retries", async () => {
+  const company = makeExecutor(COMPANY, "company");
+  const laptop = makeExecutor(LAPTOP, "laptop");
+  const blocked = {
+    ok: false,
+    status: "blocked",
+    code: "RWS_PROJECT_REMOVE_BLOCKED",
+    message: "目标主机阻止了项目移除，请查看警告后决定是否强制移除。",
+    warnings: [{ workspaceId: "ws_1", message: "仍有 2 个代理正在运行。", code: "agents.running" }],
+  };
+  company.behaveWith(async () => blocked);
+  const hooks = trackingHooks();
+  const result = await executeProjectRemoval(
+    baseOptions([company, laptop], [COMPANY, LAPTOP, { serverId: "srv_target", status: "online" }], hooks),
+  );
+  assert.deepEqual(result, blocked);
+  assert.equal(company.calls.length, 1);
+  assert.equal(laptop.calls.length, 0, "a blocked answer is final for the round; relays are not contacted");
+  assert.deepEqual(hooks.retries, []);
+  assert.deepEqual(hooks.sleeps, []);
+});

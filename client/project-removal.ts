@@ -10,17 +10,23 @@
  * connected" even though the target host is online. The fix routes the removal
  * through a shared pool of executors (see `removal-rpc-pool.ts`): try the
  * target host directly, then any other online host (which forwards via the
- * `hosts.route.open` mechanism), and never contact a host known to be offline.
+ * public `context.paseo.hosts.client(serverId)` route), and never contact a
+ * host known to be offline.
  */
 
 import {
+  type RemoveProjectBlockedOutput,
   type RemoveProjectRpcInput,
   type RemoveProjectRpcInvoke,
   type RemoveProjectRpcOutput,
   type RemovalRpcPoolSnapshot,
   getRemovalRpcPoolEntries,
 } from "./removal-rpc-pool.ts";
-import { cleanRemovalErrorText, removalErrorCodeOf } from "../shared/removal-errors.ts";
+import {
+  PROJECT_REMOVAL_BLOCKED_CODE,
+  cleanRemovalErrorText,
+  removalErrorCodeOf,
+} from "../shared/removal-errors.ts";
 
 const TRANSPORT_DISCONNECTED_PATTERN = /transport\s+not\s+connected/i;
 const DAEMON_CONNECTION_LOST_CODE = "DAEMON_CONNECTION_LOST";
@@ -116,6 +122,25 @@ export function isNoOnlineRemovalExecutorError(error: unknown): error is NoOnlin
     error.name === "NoOnlineRemovalExecutorError" &&
     Array.isArray(error.offlineLabels) &&
     Array.isArray(error.connectingLabels)
+  );
+}
+
+/**
+ * R222-R1 M01: structural guard for the recoverable blocked response. The RPC
+ * output schema already validates this at the host boundary; the guard keeps
+ * the pure client helpers safe under test doubles and mixed-version fallbacks.
+ */
+export function isProjectRemovalBlockedResult(value: unknown): value is RemoveProjectBlockedOutput {
+  if (!isRecord(value)) return false;
+  if (value.ok !== false || value.status !== "blocked" || value.code !== PROJECT_REMOVAL_BLOCKED_CODE) return false;
+  if (typeof value.message !== "string" || !Array.isArray(value.warnings)) return false;
+  return value.warnings.every(
+    (warning) =>
+      isRecord(warning) &&
+      typeof warning.workspaceId === "string" &&
+      typeof warning.message === "string" &&
+      (warning.code === undefined || typeof warning.code === "string") &&
+      (warning.pluginName === undefined || typeof warning.pluginName === "string"),
   );
 }
 
@@ -240,6 +265,11 @@ export function shouldFailoverToNextCandidate(error: unknown, isDirectTarget: bo
 export interface ExecuteProjectRemovalOptions {
   targetServerId: string;
   projectId: string;
+  /**
+   * R222-R1 M01: omitted/false is the official safety-check attempt. true is
+   * sent only after the user explicitly confirms the blocked-warning step.
+   */
+  force?: boolean;
   /** Used only when `getHosts()` has no entry for the target host. */
   hostOnline: boolean;
   getHosts: () => readonly RemovalHostInfo[];
@@ -274,7 +304,11 @@ export async function executeProjectRemoval(
   const sleep = options.sleep ?? defaultSleep;
   const isCancelled = () => Boolean(options.signal?.aborted || options.isCancelled?.());
   const getPoolEntries = options.getPoolEntries ?? getRemovalRpcPoolEntries;
-  const input: RemoveProjectRpcInput = { serverId: options.targetServerId, projectId: options.projectId };
+  const input: RemoveProjectRpcInput = {
+    serverId: options.targetServerId,
+    projectId: options.projectId,
+    ...(options.force === true ? { force: true } : {}),
+  };
 
   let lastError: unknown;
   for (let round = 0; ; round += 1) {

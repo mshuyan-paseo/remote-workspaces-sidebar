@@ -640,7 +640,7 @@ test("ui-structure: the remove confirmation counts live workspaces, excluding ar
   await act(async () => {
     remove.props.onPress();
   });
-  assert.ok(textNodes(renderer, "归档 2 个工作区，不删除磁盘文件").length >= 1);
+  assert.ok(textNodes(renderer, "归档 2 个工作区（外部项目目录不删除）").length >= 1);
 
   // A workspace created while the confirmation is open is counted immediately —
   // the dialog must not keep the snapshot captured when the menu opened.
@@ -651,7 +651,7 @@ test("ui-structure: the remove confirmation counts live workspaces, excluding ar
   await act(async () => {
     renderer.update(h(HostTreeSidebarView, sidebarProps()));
   });
-  assert.ok(textNodes(renderer, "归档 3 个工作区，不删除磁盘文件").length >= 1, "the count follows live state");
+  assert.ok(textNodes(renderer, "归档 3 个工作区（外部项目目录不删除）").length >= 1, "the count follows live state");
 
   // An already-archiving workspace will not be archived again and is excluded.
   harness.clientState.workspaces = [
@@ -661,8 +661,146 @@ test("ui-structure: the remove confirmation counts live workspaces, excluding ar
   await act(async () => {
     renderer.update(h(HostTreeSidebarView, sidebarProps()));
   });
-  assert.ok(textNodes(renderer, "归档 3 个工作区，不删除磁盘文件").length >= 1);
-  assert.equal(textNodes(renderer, "归档 4 个工作区，不删除磁盘文件").length, 0);
+  assert.ok(textNodes(renderer, "归档 3 个工作区（外部项目目录不删除）").length >= 1);
+  assert.equal(textNodes(renderer, "归档 4 个工作区（外部项目目录不删除）").length, 0);
+  await unmountStructure(renderer);
+});
+
+test("R222-R1 ui-structure: blocked project removal shows sanitized warnings, cancel sends nothing, explicit force sends force:true", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  const running = makeWorkspace(project, "运行工作区", "running");
+  const dirty = makeWorkspace(project, "脏工作区", "done");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [running, dirty];
+  harness.clientState.agents = [makeAgent(running, "agent-1", { status: "running" })];
+  const calls: any[] = [];
+  harness.rpcImpls["remote-workspaces-sidebar.remove-project"] = async (input: any) => {
+    calls.push(input);
+    if (input.force === true) return { removedWorkspaceIds: ["运行工作区", "脏工作区"] };
+    return {
+      ok: false,
+      status: "blocked",
+      code: "RWS_PROJECT_REMOVE_BLOCKED",
+      message: "目标主机阻止了项目移除，请查看警告后决定是否强制移除。",
+      warnings: [
+        { workspaceId: "运行工作区", code: "agents.running", message: "仍有 2 个代理正在运行，强制移除会中断它们。" },
+        {
+          workspaceId: "脏工作区",
+          code: "fs.eacces",
+          pluginName: "Git Guard",
+          message: "failed reading C:\\Users\\bob smith\\My Docs\\a.txt; PGPASSWORD=syntheticPGPASS123; contact bob@example.com",
+        },
+      ],
+    };
+  };
+  const openRemoveConfirm = async (renderer: ReactTestRenderer) => {
+    const trigger = renderer.root.findAllByProps({ accessibilityLabel: "项目操作 演示项目" })[0]!;
+    await act(async () => {
+      trigger.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+    });
+    const remove = renderer.root.findAllByProps({ accessibilityLabel: "移除项目" })[0]!;
+    await act(async () => {
+      remove.props.onPress();
+    });
+  };
+  const click = async (renderer: ReactTestRenderer, label: string) => {
+    const button = renderer.root.findAllByProps({ accessibilityLabel: label })[0]!;
+    assert.ok(button, `button ${label} exists`);
+    await act(async () => {
+      button.props.onPress();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
+
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  await openRemoveConfirm(renderer);
+  await click(renderer, "移除");
+  assert.equal(calls.length, 1);
+  assert.notEqual(calls[0].force, true, "first removal attempt never forces");
+  assert.ok(textNodes(renderer, "主机阻止了本次移除：").length >= 1);
+  assert.ok(textNodes(renderer, "运行工作区：仍有 2 个代理正在运行，强制移除会中断它们。").length >= 1);
+  const rendered = renderer.root
+    .findAll((node) => String(node.type) === "Text")
+    .flatMap((node) => (node.children ?? []).filter((child): child is string => typeof child === "string"));
+  const hostile = rendered.find((text) => text.startsWith("脏工作区：Git Guard："));
+  assert.ok(hostile, `sanitized plugin warning is visible: ${JSON.stringify(rendered)}`);
+  assert.ok(hostile!.includes("[路径已隐藏]") && hostile!.includes("PGPASSWORD=[redacted]") && hostile!.includes("[邮箱已隐藏]"), hostile!);
+  for (const forbidden of ["bob smith", "My Docs", "a.txt", "syntheticPGPASS123", "bob@example.com"]) {
+    assert.equal(rendered.some((text) => text.includes(forbidden)), false, `UI warning leaked ${forbidden}`);
+  }
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "移除" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制移除" }).length, 1);
+  assert.equal(harness.toastCalls.some((toast) => toast.kind === "show" && /已.*移除项目/.test(toast.message)), false);
+
+  // Cancel closes the panel without any second RPC or forced flag.
+  await act(async () => {
+    renderer.root.findAllByProps({ accessibilityLabel: "取消" })[0]!.props.onPress();
+  });
+  assert.equal(calls.length, 1, "cancel sends no second request");
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制移除" }).length, 0);
+  assert.ok(textNodes(renderer, "演示项目").length >= 1, "project remains after cancel");
+
+  // Reopen and confirm normally (blocked again); only then force:true is allowed.
+  await openRemoveConfirm(renderer);
+  await click(renderer, "移除");
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[1].force, true);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制移除" }).length, 1);
+  await click(renderer, "强制移除");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].force, true);
+  assert.ok(harness.toastCalls.some((toast) => toast.kind === "show" && toast.message === "已强制移除项目"));
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制移除" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "取消" }).length, 0);
+  await unmountStructure(renderer);
+});
+
+test("R222-R1 ui-structure: a failed forced project removal clears the recovery warnings and surfaces an explicit error", async () => {
+  resetHarness();
+  const project = makeProject("p1", "演示项目");
+  harness.hosts = [{ serverId: "h1", label: "主机一", status: "online" }];
+  harness.clientState.projects = [project];
+  harness.clientState.workspaces = [makeWorkspace(project, "脏工作区", "done")];
+  const calls: any[] = [];
+  harness.rpcImpls["remote-workspaces-sidebar.remove-project"] = async (input: any) => {
+    calls.push(input);
+    if (input.force === true) throw new Error("强制移除仍被主机拒绝：工作区仍被锁定");
+    return {
+      ok: false,
+      status: "blocked",
+      code: "RWS_PROJECT_REMOVE_BLOCKED",
+      message: "目标主机阻止了项目移除，请查看警告后决定是否强制移除。",
+      warnings: [{ workspaceId: "脏工作区", code: "worktree.dirty", message: "仍有未提交改动。" }],
+    };
+  };
+  const renderer = await renderStructure(h(HostTreeSidebarView, sidebarProps()));
+  const trigger = renderer.root.findAllByProps({ accessibilityLabel: "项目操作 演示项目" })[0]!;
+  await act(async () => {
+    trigger.props.onPress({ nativeEvent: { pageX: 12, pageY: 12 } });
+  });
+  await act(async () => {
+    renderer.root.findAllByProps({ accessibilityLabel: "移除项目" })[0]!.props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findAllByProps({ accessibilityLabel: "移除" })[0]!.props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制移除" }).length, 1);
+  await act(async () => {
+    renderer.root.findAllByProps({ accessibilityLabel: "强制移除" })[0]!.props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0].force, true);
+  assert.equal(calls[1].force, true);
+  assert.equal(textNodes(renderer, "主机阻止了本次移除：").length, 0, "terminal forced failure must not keep offering the recoverable force action");
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "强制移除" }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ accessibilityLabel: "移除" }).length, 1, "normal confirm is restored for a fresh attempt");
+  assert.ok(textNodes(renderer, "强制移除仍被主机拒绝：工作区仍被锁定").length >= 1, "explicit failure stays visible inline");
+  assert.ok(harness.toastCalls.some((toast) => toast.kind === "error" && toast.message.includes("强制移除仍被主机拒绝")));
+  assert.equal(harness.toastCalls.some((toast) => toast.kind === "show" && /已.*移除项目/.test(toast.message)), false);
   await unmountStructure(renderer);
 });
 

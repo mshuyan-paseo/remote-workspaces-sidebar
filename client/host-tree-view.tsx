@@ -36,7 +36,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { executeProjectRemoval, formatProjectRemovalError } from "./project-removal.ts";
+import { executeProjectRemoval, formatProjectRemovalError, isProjectRemovalBlockedResult } from "./project-removal.ts";
 import { asRenameSessionInvoke, executeSessionRename, getRenameRpcPoolEntries } from "./rename-rpc-pool.ts";
 import { sessionRenameDraftState } from "../shared/session-rename.ts";
 import { formatUiError } from "../shared/ui-error.ts";
@@ -52,7 +52,7 @@ import {
   Text,
   View,
 } from "react-native";
-import { removeProjectRpc, renameSessionRpc } from "../shared/contracts.ts";
+import { removeProjectRpc, renameSessionRpc, type RemoveProjectBlockedWarning } from "../shared/contracts.ts";
 import {
   EMPTY_SESSION_SUMMARY,
   type SessionSummary,
@@ -2799,9 +2799,17 @@ function ProjectPopoverMenu({
   hostsRef.current = hosts;
   const [busy, setBusy] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  // R222-R1 M01/c-152: blocked project removal is recoverable. Keep the
+  // sanitized host warnings in the confirmation panel and require a second,
+  // explicit "强制移除" click before sending force:true. Cancelling closes the
+  // panel without another request; a failed forced attempt clears this state.
+  const [removalBlocked, setRemovalBlocked] = useState<RemoveProjectBlockedWarning[] | null>(null);
   // Async RPC callbacks must not touch state or props after the popover closes.
   const mountedRef = useRef(true);
   const removalAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setRemovalBlocked(null);
+  }, [action.kind, action.ref.hostId, action.ref.id]);
   useEffect(() => {
     mountedRef.current = true;
     const controller = new AbortController();
@@ -2851,15 +2859,17 @@ function ProjectPopoverMenu({
       ? `归档 ${projectWorkspaceCount} 个工作区并中断 ${projectActiveAgents} 个代理`
       : `将中断 ${projectActiveAgents} 个活跃代理`
     : projectWorkspaceCount > 0
-      ? `归档 ${projectWorkspaceCount} 个工作区，不删除磁盘文件`
-      : "仅移除记录，不删除磁盘文件";
+      ? `归档 ${projectWorkspaceCount} 个工作区（外部项目目录不删除）`
+      : "仅移除项目记录，外部项目目录不删除";
 
   const width = action.kind === "remove" ? 244 : 184;
   // The compact normal copy is one optional line; an exceptional host error
   // still expands the bounded scroll area for the full diagnostic + CLI row.
   const estimatedHeight =
     action.kind === "remove"
-      ? action.errorMessage ? 268 : 98
+      ? removalBlocked
+        ? 148 + removalBlocked.length * 30
+        : action.errorMessage ? 268 : 98
       : 84;
   const cliDeleteCommand = `paseo project delete ${action.ref.id}`;
 
@@ -2888,12 +2898,22 @@ function ProjectPopoverMenu({
       />
       <AnchorCompactButton
         theme={theme}
-        label={busy ? (retrying ? "重连中…" : "移除中…") : "移除"}
+        label={
+          busy
+            ? retrying
+              ? "重连中…"
+              : removalBlocked
+                ? "强制移除中…"
+                : "移除中…"
+            : removalBlocked
+              ? "强制移除"
+              : "移除"
+        }
         borderColor={theme.colors.statusDanger}
         backgroundColor={theme.colors.statusDanger}
         textColor={theme.colors.accentForeground}
         disabled={busy}
-        onPress={() => void handleConfirmRemove()}
+        onPress={() => void handleConfirmRemove(removalBlocked !== null)}
       />
     </View>
   );
@@ -2926,13 +2946,14 @@ function ProjectPopoverMenu({
     }
   };
 
-  const handleConfirmRemove = async () => {
+  const handleConfirmRemove = async (force: boolean) => {
     if (busy) return;
     setBusy(true);
     try {
-      await executeProjectRemoval({
+      const result = await executeProjectRemoval({
         targetServerId: action.ref.hostId,
         projectId: action.ref.id,
+        force,
         hostOnline: action.hostOnline,
         getHosts: () => hostsRef.current,
         fallbackInvoke: removeProject,
@@ -2946,10 +2967,25 @@ function ProjectPopoverMenu({
         },
       });
       if (!mountedRef.current) return;
-      toast.show("已移除项目（磁盘文件未改动）", { variant: "success" });
+      if (isProjectRemovalBlockedResult(result)) {
+        setRemovalBlocked(result.warnings);
+        setRetrying(false);
+        // Clear any previous terminal error; the warning list replaces it.
+        onChangeAction({
+          target: "project",
+          kind: "remove",
+          ref: action.ref,
+          hostOnline: action.hostOnline,
+          anchor: action.anchor,
+        });
+        return;
+      }
+      setRemovalBlocked(null);
+      toast.show(force ? "已强制移除项目" : "已移除项目", { variant: "success" });
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
+      setRemovalBlocked(null);
       const latestHost = hostsRef.current.find((h) => h.serverId === action.ref.hostId);
       const liveHostOnline = latestHost ? isHostOnline(latestHost) : action.hostOnline;
       // Judgment first (formatProjectRemovalError classifies the RAW error), then the
@@ -3025,16 +3061,52 @@ function ProjectPopoverMenu({
           >
             移除「{project.displayName}」？
           </Text>
-          <Text
-            numberOfLines={1}
-            style={{
-              fontSize: fs(11),
-              lineHeight: fs(15),
-              color: projectActiveAgents > 0 ? theme.colors.statusWarning : theme.colors.foregroundMuted,
-            }}
-          >
-            {removeSummary}
-          </Text>
+          {!removalBlocked && (
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: fs(11),
+                lineHeight: fs(15),
+                color: projectActiveAgents > 0 ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+              }}
+            >
+              {removeSummary}
+            </Text>
+          )}
+          {removalBlocked && (
+            <View style={{ gap: 4 }}>
+              <Text
+                style={{
+                  fontSize: fs(11),
+                  lineHeight: fs(15),
+                  fontWeight: "600",
+                  color: theme.colors.statusWarning,
+                }}
+              >
+                主机阻止了本次移除：
+              </Text>
+              {removalBlocked.length === 0 && (
+                <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}>
+                  目标主机未返回具体警告。
+                </Text>
+              )}
+              {removalBlocked.map((warning, index) => {
+                const workspaceLabel = warning.workspaceId;
+                const pluginPrefix = warning.pluginName ? `${warning.pluginName}：` : "";
+                return (
+                  <Text
+                    key={`${warning.workspaceId}-${warning.code ?? "warning"}-${index}`}
+                    style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.statusWarning }}
+                  >
+                    {`${workspaceLabel}：${pluginPrefix}${formatUiError(warning.message)}`}
+                  </Text>
+                );
+              })}
+              <Text style={{ fontSize: fs(11), lineHeight: fs(15), color: theme.colors.foregroundMuted }}>
+                取消不会更改项目；点击「强制移除」才会继续。
+              </Text>
+            </View>
+          )}
           {Boolean(action.errorMessage) && (
             <View style={{ gap: 4 }}>
               <Text

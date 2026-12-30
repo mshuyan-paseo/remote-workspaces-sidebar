@@ -16,6 +16,7 @@ export type RenameSessionErrorCode =
   | "windows_cmd_quote"
   | "cli_missing"
   | "not_found"
+  /** R222-S01: defensive mapping for archive-prose errors only; real Paseo 0.23.0 updates archived agents too. */
   | "archived"
   | "offline"
   | "unsupported"

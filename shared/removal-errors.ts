@@ -26,6 +26,14 @@ export const REMOVAL_ERROR_CODES = [
 
 export type RemovalErrorCode = (typeof REMOVAL_ERROR_CODES)[number];
 
+/**
+ * R222-R1 M01: stable structured code carried by a successful RPC transport
+ * response when Paseo's public projects.remove reports recoverable archive
+ * warnings. This is not a thrown RWS_* failure: the client may show every
+ * warning and send a second explicit `force: true` request.
+ */
+export const PROJECT_REMOVAL_BLOCKED_CODE = "RWS_PROJECT_REMOVE_BLOCKED" as const;
+
 const CODE_PATTERN = /\[(RWS_[A-Z_]+)\]/;
 /** Inspect the error itself plus up to this many `cause` hops. */
 const MAX_CAUSE_DEPTH = 4;

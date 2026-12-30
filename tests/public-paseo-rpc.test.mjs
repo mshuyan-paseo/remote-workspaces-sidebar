@@ -4,6 +4,7 @@
 // including caller-scope destruction after the handler returns.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DaemonRpcError } from "@getpaseo/client";
 import contribute from "../index.server.ts";
 import { removeProjectRpc, renameSessionRpc } from "../shared/contracts.ts";
 import { removalErrorCodeOf } from "../shared/removal-errors.ts";
@@ -11,6 +12,7 @@ import {
   REMOVE_RPC_TIMEOUT_MS,
   SESSION_RENAME_TIMEOUT_MS,
   classifyPublicRenameFailure,
+  removeProjectWithPaseo,
   summarizeBlockedRemoval,
 } from "../server/public-paseo-rpc.ts";
 
@@ -64,7 +66,8 @@ function createPaseoDouble(options = {}) {
         assertActive();
         calls.remove.push({ projectId, options: removeOptions, remote: true });
         if (remoteRemoveError) throw remoteRemoveError;
-        return remoteRemoveResult ?? removeResult;
+        const configured = remoteRemoveResult ?? removeResult;
+        return typeof configured === "function" ? await configured(projectId, removeOptions) : configured;
       },
     },
     agents: {
@@ -91,7 +94,7 @@ function createPaseoDouble(options = {}) {
         assertActive();
         calls.remove.push({ projectId, options: removeOptions });
         if (removeError) throw removeError;
-        return removeResult;
+        return typeof removeResult === "function" ? await removeResult(projectId, removeOptions) : removeResult;
       },
     },
     agents: {
@@ -194,9 +197,10 @@ test("R222 remove-project: local target uses current caller-scoped context.paseo
     { paseo: double.paseo, account: {}, origin: {} },
   );
   assert.deepEqual(result, { removedWorkspaceIds: ["ws_a", "ws_b"] });
-  assert.deepEqual(double.calls.remove, [
-    { projectId: "proj_local", options: { timeoutMs: REMOVE_RPC_TIMEOUT_MS } },
-  ]);
+  assert.equal(double.calls.remove.length, 1);
+  assert.equal(double.calls.remove[0].projectId, "proj_local");
+  assert.equal(double.calls.remove[0].options?.force, false);
+  assert.ok(double.calls.remove[0].options.timeoutMs > 0 && double.calls.remove[0].options.timeoutMs <= REMOVE_RPC_TIMEOUT_MS);
   assert.equal(double.calls.client.length, 0, "local removal never opens a routed child client");
   double.disposeScope();
   assert.equal(double.scope.lateAccesses, 0, "nothing may touch context.paseo after the handler returned");
@@ -228,7 +232,7 @@ test("R222 remove-project: blank/whitespace target ids are rejected before any P
   }
 });
 
-test("R222 remove-project: public blocked warnings (running agents/plugin checks) surface as RWS_TARGET_REJECTED, never forced", async () => {
+test("R222 remove-project: public blocked warnings (running agents/plugin checks) surface as a recoverable sanitized response with explicit force:false", async () => {
   const { handlers } = captureContribution();
   const handler = handlers.get(removeProjectRpc.name);
   const blocked = [
@@ -238,18 +242,20 @@ test("R222 remove-project: public blocked warnings (running agents/plugin checks
   const double = createPaseoDouble({
     removeResult: { status: "blocked", blocked, removedWorkspaceIds: ["ws_partial"] },
   });
-  await assert.rejects(
-    () => handler({ serverId: LOCAL_ID, projectId: "proj_blocked" }, { paseo: double.paseo, account: {}, origin: {} }),
-    (error) => {
-      assertRemovalCode(error, "RWS_TARGET_REJECTED");
-      assert.match(error.message, /1 agent is still running and will be stopped\./);
-      assert.match(error.message, /另有 1 条警告/);
-      assert.doesNotMatch(error.message, /ws_partial/, "a blocked result is a rejection, not a success payload");
-      return true;
-    },
+  const result = await handler(
+    { serverId: LOCAL_ID, projectId: "proj_blocked" },
+    { paseo: double.paseo, account: {}, origin: {} },
   );
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "blocked");
+  assert.equal(result.code, "RWS_PROJECT_REMOVE_BLOCKED");
+  assert.equal(result.warnings.length, 2);
+  assert.match(result.warnings[0].message, /1 agent is still running and will be stopped\./);
+  assert.equal(result.warnings[1].message, "Uncommitted changes in worktree");
+  assert.equal(result.warnings[1].pluginName, "Git Guard");
+  assert.doesNotMatch(JSON.stringify(result), /ws_partial/, "a blocked result is not a success payload");
   assert.equal(double.calls.remove.length, 1);
-  assert.equal(double.calls.remove[0].options?.force, undefined, "the handler must never bypass Paseo's warnings with force");
+  assert.equal(double.calls.remove[0].options?.force, false, "the handler never auto-forces; the user must explicitly confirm force:true");
   assert.equal(summarizeBlockedRemoval([
     { workspaceId: "ws_1", warnings: [{ message: "dirty worktree", plugin: { id: "git-guard", name: "Git Guard" } }] },
   ]), "目标主机阻止了项目移除：Git Guard: dirty worktree");
@@ -294,8 +300,10 @@ test("R222 remove-project: public request timeout returns structured unknown-out
       return true;
     },
   );
-  assert.deepEqual(double.calls.remove, [{ projectId: "proj_slow", options: { timeoutMs: REMOVE_RPC_TIMEOUT_MS } }]);
   assert.equal(double.calls.remove.length, 1, "timeout is never resent");
+  assert.equal(double.calls.remove[0].projectId, "proj_slow");
+  assert.equal(double.calls.remove[0].options?.force, false);
+  assert.ok(double.calls.remove[0].options.timeoutMs > 0 && double.calls.remove[0].options.timeoutMs <= REMOVE_RPC_TIMEOUT_MS);
 });
 
 test("R222 remove-project: transport interruption inside the public call is an unknown outcome, not a failover-eligible pre-send error", async () => {
@@ -330,9 +338,11 @@ test("R222 remove-project: relay host resolves another daemon through public hos
   );
   assert.deepEqual(result, { removedWorkspaceIds: ["ws_remote_1"] });
   assert.deepEqual(double.calls.client, ["srv_target"]);
-  assert.deepEqual(double.calls.remove, [
-    { projectId: "proj_remote", options: { timeoutMs: REMOVE_RPC_TIMEOUT_MS }, remote: true },
-  ]);
+  assert.equal(double.calls.remove.length, 1);
+  assert.equal(double.calls.remove[0].projectId, "proj_remote");
+  assert.equal(double.calls.remove[0].remote, true);
+  assert.equal(double.calls.remove[0].options?.force, false);
+  assert.ok(double.calls.remove[0].options.timeoutMs > 0 && double.calls.remove[0].options.timeoutMs <= REMOVE_RPC_TIMEOUT_MS);
   assert.equal(double.calls.remoteDispose, 1, "routed child API is disposed before return");
   assert.equal(double.calls.localDispose, 0, "the caller-scoped parent is owned by the host, not disposed here");
   double.disposeScope();
@@ -402,6 +412,338 @@ test("R222 remove-project: remote routed remove timeout/business rejection stays
   );
   assert.equal(preSendDouble.calls.remove.length, 1);
   assert.equal(preSendDouble.calls.remoteDispose, 1);
+});
+
+// ---------------------------------------------------------------------------
+// R222-R1 M01/O01 — recoverable blocked warnings + explicit force + redaction.
+// ---------------------------------------------------------------------------
+
+test("R222-R1 M01/O01: blocked removal returns structured sanitized warnings with force:false, and force:true is forwarded only after explicit confirmation", async () => {
+  const { handlers } = captureContribution();
+  const handler = handlers.get(removeProjectRpc.name);
+  const blocked = [
+    {
+      workspaceId: "ws_running",
+      warnings: [{ code: "agents.running", message: "仍有 2 个代理正在运行，强制移除会中断它们。" }],
+    },
+    {
+      workspaceId: "ws_dirty",
+      warnings: [
+        { code: "fs.eacces", message: "EACCES: permission denied, open 'C:\\Users\\bob smith\\My Docs\\secret.txt'" },
+        {
+          code: "plugin.custom",
+          message:
+            "custom failure at 'C:\\Program Files (x86)\\Secret App\\bin\\run.exe'\n    at Object.secret (C:\\Users\\bob smith\\My Docs\\stack.js:1:1)",
+          plugin: { id: "git-guard", name: "Git Guard" },
+        },
+        { code: "auth", message: "PGPASSWORD=syntheticPGPASS123 rejected for bob@example.com" },
+      ],
+    },
+  ];
+  const removed = { status: "removed", removedWorkspaceIds: ["ws_running", "ws_dirty"] };
+  const double = createPaseoDouble({
+    removeResult: (_projectId, options) =>
+      options?.force === true ? removed : { status: "blocked", blocked, removedWorkspaceIds: [] },
+  });
+
+  const result = await handler(
+    { serverId: LOCAL_ID, projectId: "  proj_warn  ", force: false },
+    { paseo: double.paseo, account: {}, origin: {} },
+  );
+  assert.equal(result.ok, false, "blocked is a structured non-success result, not an exception dead end");
+  assert.equal(result.status, "blocked");
+  assert.equal(result.code, "RWS_PROJECT_REMOVE_BLOCKED");
+  assert.match(result.message, /阻止/);
+  assert.equal(Array.isArray(result.warnings), true);
+  assert.deepEqual(result.warnings.map((warning) => warning.workspaceId), [
+    "ws_running",
+    "ws_dirty",
+    "ws_dirty",
+    "ws_dirty",
+  ]);
+  assert.equal(result.warnings[0].message, "仍有 2 个代理正在运行，强制移除会中断它们。");
+  assert.equal(result.warnings[0].code, "agents.running");
+  assert.equal(result.warnings[2].pluginName, "Git Guard");
+  const serialized = JSON.stringify(result);
+  for (const forbidden of [
+    "bob smith",
+    "My Docs",
+    "secret.txt",
+    "Program Files",
+    "x86",
+    "Secret App",
+    "run.exe",
+    "stack.js",
+    "at Object.secret",
+    "syntheticPGPASS123",
+    "bob@example.com",
+  ]) {
+    assert.equal(serialized.includes(forbidden), false, `blocked warning leaked ${forbidden}: ${serialized}`);
+  }
+  assert.ok(serialized.includes("[路径已隐藏]"), `private paths are replaced before returning: ${serialized}`);
+  assert.ok(serialized.includes("[redacted]"), `credentials are replaced before returning: ${serialized}`);
+  assert.ok(serialized.includes("[邮箱已隐藏]"), `emails are replaced before returning: ${serialized}`);
+  assert.equal(double.calls.remove.length, 1);
+  assert.equal(double.calls.remove[0].projectId, "proj_warn");
+  assert.equal(double.calls.remove[0].options?.force, false, "default/first removal must pass force:false");
+  assert.ok(double.calls.remove[0].options.timeoutMs > 0 && double.calls.remove[0].options.timeoutMs <= REMOVE_RPC_TIMEOUT_MS);
+
+  const forced = await handler(
+    { serverId: LOCAL_ID, projectId: "proj_warn", force: true },
+    { paseo: double.paseo, account: {}, origin: {} },
+  );
+  assert.deepEqual(forced, { removedWorkspaceIds: ["ws_running", "ws_dirty"] });
+  assert.equal(double.calls.remove.length, 2);
+  assert.equal(double.calls.remove[1].options?.force, true, "force:true reaches projects.remove only on explicit request");
+  assert.ok(double.calls.remove[1].options.timeoutMs > 0 && double.calls.remove[1].options.timeoutMs <= REMOVE_RPC_TIMEOUT_MS);
+});
+
+test("R222-R1 M01: force:true that is still blocked/non-removed is an explicit terminal failure (no recoverable dead end)", async () => {
+  const { handlers } = captureContribution();
+  const handler = handlers.get(removeProjectRpc.name);
+  const alwaysBlocked = {
+    status: "blocked",
+    blocked: [{ workspaceId: "ws_dirty", warnings: [{ message: "dirty worktree" }] }],
+    removedWorkspaceIds: [],
+  };
+  const double = createPaseoDouble({ removeResult: alwaysBlocked });
+  await assert.rejects(
+    () => handler({ serverId: LOCAL_ID, projectId: "proj_force_blocked", force: true }, { paseo: double.paseo, account: {}, origin: {} }),
+    (error) => {
+      assertRemovalCode(error, "RWS_TARGET_REJECTED");
+      assert.match(error.message, /强制移除仍被|强制移除.*阻止/);
+      assert.doesNotMatch(error.message, /dirty worktree/, "terminal forced failure does not masquerade as a recoverable blocked response");
+      return true;
+    },
+  );
+  assert.equal(double.calls.remove.length, 1);
+  assert.equal(double.calls.remove[0].options?.force, true, "the forced attempt was actually sent with force:true");
+  assert.equal(double.calls.remove[0].options?.timeoutMs > 0, true);
+});
+
+// ---------------------------------------------------------------------------
+// R222-R1 O02 — empty success, unknown-status fail-closed, real SDK error shape.
+// ---------------------------------------------------------------------------
+
+test("R222-R1 O02: an empty project removal succeeds with removedWorkspaceIds:[] and still sends explicit force:false", async () => {
+  const { handlers } = captureContribution();
+  const handler = handlers.get(removeProjectRpc.name);
+  const double = createPaseoDouble({ removeResult: { status: "removed", removedWorkspaceIds: [] } });
+  const result = await handler(
+    { serverId: LOCAL_ID, projectId: "proj_empty" },
+    { paseo: double.paseo, account: {}, origin: {} },
+  );
+  assert.deepEqual(result, { removedWorkspaceIds: [] });
+  assert.equal(double.calls.remove.length, 1);
+  assert.equal(double.calls.remove[0].options?.force, false);
+});
+
+test("R222-R1 O02: a non-removed/non-blocked status from the public API fails closed as RWS_TARGET_REJECTED", async () => {
+  const { handlers } = captureContribution();
+  const handler = handlers.get(removeProjectRpc.name);
+  for (const weird of [
+    { status: "partial", removedWorkspaceIds: ["ws_evil"] },
+    { status: "queued", removedWorkspaceIds: [] },
+    { removedWorkspaceIds: ["ws_no_status"] },
+    null,
+  ]) {
+    const double = createPaseoDouble({ removeResult: weird });
+    await assert.rejects(
+      () => handler({ serverId: LOCAL_ID, projectId: "proj_weird" }, { paseo: double.paseo, account: {}, origin: {} }),
+      (error) => {
+        assertRemovalCode(error, "RWS_TARGET_REJECTED");
+        assert.match(error.message, /无法识别|拒绝/);
+        return true;
+      },
+    );
+    assert.equal(double.calls.remove.length, 1);
+    assert.equal(double.calls.remove[0].options?.force, false);
+  }
+});
+
+test("R222-R1 O02: real SDK-shaped DaemonRpcError and nested timeout/connection error chains classify correctly", async () => {
+  const { handlers } = captureContribution();
+  const handler = handlers.get(removeProjectRpc.name);
+  const rpcRejected = new DaemonRpcError({
+    requestId: "req-1",
+    error: "Project removal rejected: workspace is locked",
+    requestType: "project.remove.request",
+    code: "workspace_manage_denied",
+    serverId: LOCAL_ID,
+  });
+  const rejectedDouble = createPaseoDouble({ removeError: rpcRejected });
+  await assert.rejects(
+    () => handler({ serverId: LOCAL_ID, projectId: "proj_rpc" }, { paseo: rejectedDouble.paseo, account: {}, origin: {} }),
+    (error) => {
+      assertRemovalCode(error, "RWS_TARGET_REJECTED");
+      assert.match(error.message, /workspace is locked/);
+      assert.doesNotMatch(error.message, /requestType|workspace_manage_denied/);
+      return true;
+    },
+  );
+  assert.equal(rejectedDouble.calls.remove[0].options?.force, false);
+
+  const timeoutLeaf = Object.assign(new Error("No response to project.remove.request after 27000ms"), {
+    name: "DaemonConnectionError",
+    code: "DAEMON_REQUEST_TIMEOUT",
+  });
+  const timeoutWrapped = new Error("request wrapper failed", { cause: timeoutLeaf });
+  const timeoutDouble = createPaseoDouble({ removeError: timeoutWrapped });
+  await assert.rejects(
+    () => handler({ serverId: LOCAL_ID, projectId: "proj_timeout_chain" }, { paseo: timeoutDouble.paseo, account: {}, origin: {} }),
+    (error) => {
+      assertRemovalCode(error, "RWS_RESPONSE_TIMEOUT");
+      assert.match(error.message, /结果未知/);
+      assert.doesNotMatch(error.message, /No response to project\.remove\.request/);
+      return true;
+    },
+  );
+  assert.equal(timeoutDouble.calls.remove.length, 1);
+  assert.equal(timeoutDouble.calls.remove[0].options?.force, false);
+
+  const lostLeaf = Object.assign(new Error("Connection lost"), {
+    name: "DaemonConnectionError",
+    code: "DAEMON_CONNECTION_LOST",
+  });
+  const lostWrapped = new Error("project.remove.request failed", { cause: lostLeaf });
+  const lostDouble = createPaseoDouble({ removeError: lostWrapped });
+  await assert.rejects(
+    () => handler({ serverId: LOCAL_ID, projectId: "proj_lost_chain" }, { paseo: lostDouble.paseo, account: {}, origin: {} }),
+    (error) => {
+      assertRemovalCode(error, "RWS_RESPONSE_TIMEOUT");
+      assert.match(error.message, /结果未知/);
+      return true;
+    },
+  );
+  assert.equal(lostDouble.calls.remove.length, 1);
+  assert.equal(lostDouble.calls.remove[0].options?.force, false);
+});
+
+// ---------------------------------------------------------------------------
+// R222-R1 M02 — one absolute deadline covering hosts.client + projects.remove.
+// Timers use a scaled test override; production default is asserted as 27_000ms.
+// ---------------------------------------------------------------------------
+
+test("R222-R1 M02: hosts.client acquisition alone is bounded by the absolute deadline; late rejection is swallowed and projects.remove is never called", async () => {
+  assert.equal(REMOVE_RPC_TIMEOUT_MS, 27_000);
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let clientCalls = 0;
+    let removeCalls = 0;
+    const paseo = {
+      projects: {
+        async remove() {
+          removeCalls += 1;
+          throw new Error("projects.remove must not be called after the deadline");
+        },
+      },
+      agents: { ref() { throw new Error("unused"); } },
+      hosts: {
+        client(serverId) {
+          clientCalls += 1;
+          assert.equal(serverId, "srv_target");
+          return new Promise((_resolve, reject) => {
+            setTimeout(() => reject(new Error("late hosts.client rejection")), 240);
+          });
+        },
+      },
+    };
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        removeProjectWithPaseo({
+          serverId: "srv_target",
+          projectId: "proj_route_slow",
+          localServerId: LOCAL_ID,
+          paseo,
+          timeoutMs: 120,
+        }),
+      (error) => {
+        assertRemovalCode(error, "RWS_RESPONSE_TIMEOUT");
+        assert.match(error.message, /结果未知/);
+        assert.match(error.message, /未自动重发/);
+        return true;
+      },
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs >= 90, `timeout must not fire before the requested budget (${elapsedMs}ms)`);
+    assert.ok(elapsedMs < 210, `slow hosts.client must not extend the absolute deadline (${elapsedMs}ms)`);
+    await new Promise((resolve) => setTimeout(resolve, 190));
+    assert.equal(clientCalls, 1, "hosts.client is attempted once");
+    assert.equal(removeCalls, 0, "a late hosts.client resolution/rejection must never trigger projects.remove after timeout");
+    assert.deepEqual(unhandled, [], "late rejection is converted into a handled promise; no unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("R222-R1 M02/O02: delayed hosts.client + delayed projects.remove share one absolute deadline, return RWS_RESPONSE_TIMEOUT, never resend and never leak unhandledRejection", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let clientCalls = 0;
+    let removeCalls = 0;
+    let childDisposed = 0;
+    const remoteApi = {
+      projects: {
+        remove(projectId, options) {
+          removeCalls += 1;
+          assert.equal(projectId, "proj_combined_slow");
+          assert.equal(options?.force, false);
+          return new Promise((_resolve, reject) => {
+            setTimeout(() => reject(new Error("late projects.remove rejection")), 260);
+          });
+        },
+      },
+      agents: { ref() { throw new Error("unused"); } },
+      hosts: {},
+      async dispose() {
+        childDisposed += 1;
+      },
+    };
+    const paseo = {
+      projects: { async remove() { throw new Error("local remove must not be used for a routed target"); } },
+      agents: { ref() { throw new Error("unused"); } },
+      hosts: {
+        client(serverId) {
+          clientCalls += 1;
+          assert.equal(serverId, "srv_target");
+          return new Promise((resolve) => setTimeout(() => resolve(remoteApi), 45));
+        },
+      },
+    };
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        removeProjectWithPaseo({
+          serverId: "srv_target",
+          projectId: "proj_combined_slow",
+          localServerId: LOCAL_ID,
+          paseo,
+          timeoutMs: 120,
+        }),
+      (error) => {
+        assertRemovalCode(error, "RWS_RESPONSE_TIMEOUT");
+        assert.match(error.message, /结果未知/);
+        assert.match(error.message, /未自动重发/);
+        return true;
+      },
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs >= 90, `combined deadline must respect the single absolute budget (${elapsedMs}ms)`);
+    assert.ok(elapsedMs < 210, `45ms route acquisition + pending remove must still stop at the absolute deadline, not 45ms+120ms (${elapsedMs}ms)`);
+    assert.equal(clientCalls, 1);
+    assert.equal(removeCalls, 1, "the forced/remove call is made once and never resent");
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.equal(removeCalls, 1, "late projects.remove rejection must not trigger another call");
+    assert.equal(childDisposed, 1, "an acquired routed child API is released once inside the handler");
+    assert.deepEqual(unhandled, [], "late projects.remove rejection is swallowed; no unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -494,7 +836,7 @@ test("R222 rename-session: invalid agent id, blank title, overlong title and non
   }
 });
 
-test("R222 rename-session: public API timeout is outcomeUnknown and never resent; archived/not-found/generic errors are fixed sanitized verdicts", async () => {
+test("R222 rename-session: public API timeout is outcomeUnknown and never resent; defensive archived-prose/not-found/generic errors are fixed sanitized verdicts", async () => {
   const { handlers } = captureContribution();
   const handler = handlers.get(renameSessionRpc.name);
   const timeout = Object.assign(new Error(`No response to update_agent_request after ${SESSION_RENAME_TIMEOUT_MS}ms`), {
@@ -511,6 +853,9 @@ test("R222 rename-session: public API timeout is outcomeUnknown and never resent
   });
   assert.equal(timeoutDouble.calls.update.length, 1, "timeout never automatically resends the update");
 
+  // R222-S01: real Paseo 0.23.0 does not reject archived title updates (it
+  // writes the title for live/stored records). This is a synthetic hostile
+  // error used only to prove the defensive /archiv/ mapping is sanitized.
   const archivedDouble = createPaseoDouble({ updateError: new Error("Agent is archived at C:\\private\\secret") });
   const archived = await handler({ agentId: ID, title: "新名" }, { paseo: archivedDouble.paseo, account: {}, origin: {} });
   assert.deepEqual(archived, { ok: false, code: "archived", message: "该会话已归档，无法重命名。" });

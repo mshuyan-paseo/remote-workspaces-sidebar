@@ -1320,6 +1320,154 @@ test('I2: 归档两步确认——首次无 force，宿主警告可见，强制�
 });
 
 // ---------------------------------------------------------------------------
+// R222-R1 M01/O01 — recoverable project-removal warnings + explicit force flow.
+// Runs the real registered sidebar in Edge on desktop and a 390px touch viewport.
+// The browser double intentionally returns hostile warning prose directly so the
+// UI display funnel is exercised too; production also sanitizes on the server.
+// ---------------------------------------------------------------------------
+test('R222-R1 M01/O01: 移除项目 blocked 警告可见且脱敏，取消不发二次请求，显式强制移除才发 force:true（桌面+390 触控）', { timeout: 120000 }, async () => {
+  const baseWarnings = [
+    { workspaceId: '运行工作区', code: 'agents.running', message: '仍有 2 个代理正在运行，强制移除会中断它们。' },
+    {
+      workspaceId: '完成工作区',
+      code: 'fs.eacces',
+      pluginName: 'Git Guard',
+      message: 'failed reading C:\\Users\\bob smith\\My Docs\\a.txt; PGPASSWORD=syntheticPGPASS123; contact bob@example.com',
+    },
+    { workspaceId: '完成工作区', code: 'directory.not_empty', message: '这个托管工作区目录包含 9 个未跟踪条目，强制移除将清理该 Paseo 自管目录。' },
+    { workspaceId: '运行工作区', code: 'worktree.dirty', message: '仍有未提交改动，强制移除会丢弃这些更改。' },
+  ];
+  const extraWarnings = (count) => Array.from({ length: count }, (_, index) => ({
+    workspaceId: '完成工作区',
+    code: 'directory.not_empty',
+    message: `托管工作目录还有 ${index + 10} 个未跟踪条目，强制移除将按 Paseo 官方语义清理该目录。`,
+  }));
+  const views = [
+    { tag: 'desktop-1280', width: 1280, height: 900, hasTouch: false, warnings: baseWarnings, textSize: 'auto' },
+    { tag: 'mobile-390-touch', width: 390, height: 844, hasTouch: true, warnings: [...baseWarnings, ...extraWarnings(10)], textSize: 'xxlarge' },
+  ];
+  for (const view of views) {
+    const { page, errors } = await openPage(
+      { width: view.width, height: view.height },
+      view.hasTouch ? { hasTouch: true } : {},
+    );
+    await page.evaluate((warnings) => {
+      window.fixture.removeImpl = async (input) => {
+        if (input.force === true) return { removedWorkspaceIds: ['运行工作区', '完成工作区'] };
+        return {
+          ok: false,
+          status: 'blocked',
+          code: 'RWS_PROJECT_REMOVE_BLOCKED',
+          message: '目标主机阻止了项目移除，请查看警告后决定是否强制移除。',
+          warnings,
+        };
+      };
+    }, view.warnings);
+    await seedAndMount(page, { prefs: defaultPrefs({ textSize: view.textSize }) });
+    if (view.hasTouch) {
+      assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), true, `${view.tag}: coarse pointer emulation is active`);
+    }
+    await page.getByRole('button', { name: '项目操作 演示项目', exact: true }).click();
+    await page.getByRole('menuitem', { name: '移除项目', exact: true }).click();
+    await page.getByRole('button', { name: '移除', exact: true }).waitFor({ state: 'visible' });
+    await shot(page, `r222-r1-remove-initial-${view.tag}.png`);
+    await page.getByRole('button', { name: '移除', exact: true }).click();
+
+    // First attempt is force:false/default and its blocked answer becomes a recoverable warning state.
+    await page.getByRole('button', { name: '强制移除', exact: true }).waitFor({ state: 'visible' });
+    const firstCalls = await page.evaluate(() => window.fixture.removeCalls);
+    assert.equal(firstCalls.length, 1, `${view.tag}: first attempt sent exactly one RPC`);
+    assert.notEqual(firstCalls[0].force, true, `${view.tag}: first attempt never sends force:true`);
+    assert.equal(firstCalls[0].serverId, 'h1');
+    assert.equal(firstCalls[0].projectId, 'p1');
+
+    const blockedCopy = await readConfirmationCopy(page, '强制移除');
+    assert.deepEqual(blockedCopy.buttons.map((entry) => entry.label), ['取消', '强制移除'], `${view.tag}: blocked state offers explicit force and cancel`);
+    assert.equal(blockedCopy.menuWidth, 244, `${view.tag}: removal panel keeps its compact width`);
+    assert.ok(blockedCopy.body.some((entry) => entry.text === '主机阻止了本次移除：'), `${view.tag}: Chinese warning heading is visible`);
+    assert.ok(blockedCopy.body.some((entry) => entry.text === '运行工作区：仍有 2 个代理正在运行，强制移除会中断它们。'), `${view.tag}: running-agent warning names its workspace and reason`);
+    const hostile = blockedCopy.body.find((entry) => entry.text.startsWith('完成工作区：Git Guard：'));
+    assert.ok(hostile, `${view.tag}: plugin warning is rendered with workspace and plugin name: ${JSON.stringify(blockedCopy.body.map((entry) => entry.text))}`);
+    for (const marker of ['[路径已隐藏]', 'PGPASSWORD=[redacted]', '[邮箱已隐藏]']) {
+      assert.ok(hostile.text.includes(marker), `${view.tag}: UI display funnel keeps ${marker}: ${hostile.text}`);
+    }
+    const bodyText = await page.evaluate(() => document.body.innerText);
+    for (const forbidden of ['bob smith', 'My Docs', 'a.txt', 'syntheticPGPASS123', 'bob@example.com', 'C:\\Users']) {
+      assert.ok(!bodyText.includes(forbidden), `${view.tag}: blocked warning must not leak ${forbidden}`);
+    }
+    assert.equal(await page.getByText('将中断', { exact: false }).count(), 0, `${view.tag}: generic preflight summary is replaced by host warnings`);
+    await shot(page, `r222-r1-remove-blocked-${view.tag}.png`);
+
+    if (!view.hasTouch) {
+      assertFloatingMenuLayout(
+        await settleFloatingMenuLayout(page, '强制移除', '项目操作 演示项目'),
+        `${view.tag}·移除阻断警告`,
+        { expectedWidth: 244 },
+      );
+    } else {
+      const layout = await readFloatingMenuLayout(page, '强制移除', '项目操作 演示项目');
+      assert.ok(layout, `${view.tag}: force button, trigger and floating menu exist`);
+      assert.equal(layout.hit.insideButton, true, `${view.tag}: force button is hit-testable above the list`);
+      assert.ok(layout.menu.left >= -0.5 && layout.menu.top >= -0.5 && layout.menu.right <= view.width + 0.5 && layout.menu.bottom <= view.height + 0.5,
+        `${view.tag}: warning panel stays inside viewport: ${JSON.stringify(layout.menu)}`);
+      assert.ok(layout.footer.bottom <= layout.menu.bottom + 0.5 && layout.button.bottom <= layout.menu.bottom + 0.5, `${view.tag}: fixed footer stays inside the bounded panel`);
+      assert.ok(layout.button.height >= 44, `${view.tag}: coarse-pointer 强制移除 keeps >=44px touch target, got ${layout.button.height}`);
+      assert.ok(layout.text.scrollWidth <= Math.ceil(layout.text.width) + 1, `${view.tag}: force label never overflows its button`);
+      const coarseButtons = await page.evaluate(() => [...document.querySelectorAll('[data-rn-modal] [role="button"]')]
+        .filter((node) => ['取消', '强制移除'].includes(node.getAttribute('aria-label')))
+        .map((node) => ({ label: node.getAttribute('aria-label'), height: node.getBoundingClientRect().height })));
+      assert.deepEqual(coarseButtons.map((entry) => entry.label), ['取消', '强制移除']);
+      for (const entry of coarseButtons) assert.ok(entry.height >= 44, `${view.tag}: ${entry.label} keeps >=44px touch target, got ${entry.height}`);
+      const metrics = await menuGeometry(page, '强制移除');
+      assert.equal(metrics.hasScroll, true, `${view.tag}: long warnings live inside the bounded ScrollView`);
+      assert.ok(metrics.scrollHeight > metrics.scrollClientHeight, `${view.tag}: long warning list overflows and must scroll: ${metrics.scrollHeight}/${metrics.scrollClientHeight}`);
+      assert.ok(metrics.buttonTop >= 0 && metrics.buttonBottom <= view.height, `${view.tag}: fixed force footer remains fully on-screen while warnings scroll`);
+      const reach = await page.evaluate(() => {
+        const button = [...document.querySelectorAll('[data-rn-modal] [role="button"]')].find((node) => node.getAttribute('aria-label') === '强制移除');
+        let menu = button;
+        while (menu && menu.style.position !== 'absolute') menu = menu.parentElement;
+        const scroll = menu.querySelector('[data-scrollview="true"]');
+        scroll.scrollTop = scroll.scrollHeight;
+        const scrollRect = scroll.getBoundingClientRect();
+        const spans = [...scroll.querySelectorAll('span')];
+        const last = spans.filter((el) => el.textContent.includes('强制移除将按 Paseo 官方语义清理该目录')).pop();
+        const rect = last?.getBoundingClientRect();
+        return { reachable: Boolean(rect) && rect.top >= scrollRect.top - 1 && rect.bottom <= scrollRect.bottom + 1, scrollTop: scroll.scrollTop };
+      });
+      assert.ok(reach.scrollTop > 0 && reach.reachable, `${view.tag}: the last warning is reachable by scrolling: ${JSON.stringify(reach)}`);
+      await shot(page, `r222-r1-remove-blocked-${view.tag}-scrolled.png`);
+    }
+
+    // Cancel: close immediately, no second RPC and no forced flag, project stays in place.
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '强制移除', exact: true }).waitFor({ state: 'detached' });
+    const afterCancel = await page.evaluate(() => ({ calls: window.fixture.removeCalls, toasts: window.fixture.toasts }));
+    assert.equal(afterCancel.calls.length, 1, `${view.tag}: cancel sends no second request`);
+    assert.notEqual(afterCancel.calls[0].force, true, `${view.tag}: cancel never reveals/sends force:true`);
+    assert.equal(afterCancel.toasts.some((toast) => toast.kind === 'show' && /已.*移除项目/.test(toast.message)), false, `${view.tag}: cancel reports no removal success`);
+    assert.ok(await page.getByText('演示项目', { exact: true }).first().isVisible(), `${view.tag}: project remains visible after cancel`);
+
+    // Reopen, get blocked again, then explicitly force: only this click sends force:true and succeeds.
+    await page.getByRole('button', { name: '项目操作 演示项目', exact: true }).click();
+    await page.getByRole('menuitem', { name: '移除项目', exact: true }).click();
+    await page.getByRole('button', { name: '移除', exact: true }).click();
+    await page.getByRole('button', { name: '强制移除', exact: true }).waitFor({ state: 'visible' });
+    const beforeForce = await page.evaluate(() => window.fixture.removeCalls);
+    assert.equal(beforeForce.length, 2, `${view.tag}: reopening and confirming without force is a second normal attempt`);
+    assert.notEqual(beforeForce[1].force, true);
+    await page.getByRole('button', { name: '强制移除', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.removeCalls.length === 3 && window.fixture.removeCalls[2].force === true);
+    await page.getByRole('button', { name: '强制移除', exact: true }).waitFor({ state: 'detached' });
+    const finalCalls = await page.evaluate(() => window.fixture.removeCalls);
+    assert.deepEqual(finalCalls.map((call) => call.force === true), [false, false, true], `${view.tag}: only the explicit force click sends force:true`);
+    assert.ok(await page.evaluate(() => window.fixture.toasts.some((toast) => toast.kind === 'show' && toast.message === '已强制移除项目')), `${view.tag}: forced success toast is shown`);
+    await shot(page, `r222-r1-remove-forced-${view.tag}.png`);
+    assert.deepEqual(errors, [], `${view.tag}: no page errors/console errors during blocked/cancel/force flow`);
+    await page.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Dispatch 139 extension — error/warning display funnel: readable Chinese, no
 // private absolute path, at desktop width AND a 390px mobile width.
 // ---------------------------------------------------------------------------

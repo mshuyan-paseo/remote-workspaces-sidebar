@@ -13,7 +13,13 @@ import {
   normalizeSessionRenameTitle,
   type RenameSessionRpcOutput,
 } from "../shared/session-rename.ts";
-import { RemovalError } from "../shared/removal-errors.ts";
+import { PROJECT_REMOVAL_BLOCKED_CODE, RemovalError } from "../shared/removal-errors.ts";
+import { redactPrivateText } from "../shared/private-text-redaction.ts";
+import type {
+  RemoveProjectBlockedOutput,
+  RemoveProjectBlockedWarning,
+  RemoveProjectRpcOutput,
+} from "../shared/contracts.ts";
 
 export const REMOVE_RPC_TIMEOUT_MS = 27_000;
 export const SESSION_RENAME_TIMEOUT_MS = 12_000;
@@ -69,10 +75,14 @@ export interface PublicPaseoApi {
 export interface RemoveProjectWithPaseoOptions {
   readonly serverId: string;
   readonly projectId: string;
+  /** R222-R1 M01: true only after the user explicitly confirms the force step. */
+  readonly force?: boolean;
   /** This daemon's own public server id (`server.host.id`), captured once at contribute time. */
   readonly localServerId: string;
   /** The current RPC call's caller-scoped API. Never retained after the handler returns. */
   readonly paseo: PublicPaseoApi;
+  /** Test-only scaled budget; production omits it and uses REMOVE_RPC_TIMEOUT_MS (27s). */
+  readonly timeoutMs?: number;
 }
 
 export interface RenameSessionWithPaseoOptions {
@@ -145,21 +155,102 @@ function routeUnavailableMessage(targetServerId: string): string {
 }
 
 /**
+ * R222-O01: host-provided warning prose is untrusted display text. Before it
+ * leaves the server it goes through the fleet's shared redaction authority:
+ * first-line only (so embedded stack traces are dropped), then path / credential
+ * / email redaction with the same placeholders as the UI display funnel, and
+ * finally a strict length cap. Never echo raw host text.
+ */
+const REMOVAL_WARNING_REDACTION = {
+  mode: "all",
+  placeholder: "[路径已隐藏]",
+  homePlaceholder: "[路径已隐藏]",
+  credentialPlaceholder: "[redacted]",
+  redactEmails: true,
+  emailPlaceholder: "[邮箱已隐藏]",
+} as const;
+
+function sanitizeWarningLabel(raw: unknown, maxLength: number): string | null {
+  if (typeof raw !== "string") return null;
+  const firstLine = raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !/^at\s/.test(line));
+  if (!firstLine) return null;
+  const cleaned = redactPrivateText(firstLine.replace(/\s+/g, " ").trim(), {
+    ...REMOVAL_WARNING_REDACTION,
+    maxLength,
+    truncationMarker: "…",
+  }).trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function sanitizeRemovalWarningMessage(raw: unknown): string {
+  return sanitizeWarningLabel(raw, 300) ?? "主机返回了未具体说明的阻止原因。";
+}
+
+function safeWarningCode(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return /^[A-Za-z0-9._:-]{1,80}$/.test(trimmed) ? trimmed : undefined;
+}
+
+/**
+ * Flattens Paseo's blocked workspace groups into the RPC's wire warnings:
+ * every item names its workspace and carries a server-redacted reason.
+ */
+export function buildBlockedRemovalResponse(
+  blocked: readonly PublicRemoveBlockedWorkspace[],
+  fallbackWorkspaceId: string,
+): RemoveProjectBlockedOutput {
+  const warnings: RemoveProjectBlockedWarning[] = [];
+  const fallbackWorkspace = sanitizeWarningLabel(fallbackWorkspaceId, 200) ?? "unknown";
+  for (const entry of blocked) {
+    const workspaceId = sanitizeWarningLabel(isRecord(entry) ? entry.workspaceId : undefined, 200) ?? fallbackWorkspace;
+    const entryWarnings = isRecord(entry) && Array.isArray(entry.warnings) ? entry.warnings : [];
+    if (entryWarnings.length === 0) {
+      warnings.push({ workspaceId, message: "该工作区触发了主机的移除安全检查。" });
+      continue;
+    }
+    for (const rawWarning of entryWarnings) {
+      const message = sanitizeRemovalWarningMessage(isRecord(rawWarning) ? rawWarning.message : rawWarning);
+      const code = safeWarningCode(isRecord(rawWarning) ? rawWarning.code : undefined);
+      const pluginName =
+        isRecord(rawWarning) && isRecord(rawWarning.plugin) && typeof rawWarning.plugin.name === "string"
+          ? sanitizeWarningLabel(rawWarning.plugin.name, 80)
+          : null;
+      warnings.push({
+        workspaceId,
+        message,
+        ...(code !== undefined ? { code } : {}),
+        ...(pluginName !== null ? { pluginName } : {}),
+      });
+    }
+  }
+  if (warnings.length === 0) {
+    warnings.push({ workspaceId: fallbackWorkspace, message: "目标主机阻止了项目移除，但未返回具体警告。" });
+  }
+  return {
+    ok: false,
+    status: "blocked",
+    code: PROJECT_REMOVAL_BLOCKED_CODE,
+    message: "目标主机阻止了项目移除，请查看警告后决定是否强制移除。",
+    warnings,
+  };
+}
+
+/**
  * Mirrors Paseo's own archive-warning summary: first warning (plugin name
- * prefixed when present) plus a count of the remaining warnings.
+ * prefixed when present) plus a count of the remaining warnings. Kept for
+ * concise text logs; the RPC now returns the structured sanitized list above.
  */
 export function summarizeBlockedRemoval(blocked: readonly PublicRemoveBlockedWorkspace[]): string {
   const warnings = blocked.flatMap((entry) => (Array.isArray(entry.warnings) ? entry.warnings : []));
   const first = warnings[0];
   if (!first) return "目标主机阻止了项目移除。";
-  const pluginName =
-    first.plugin && typeof first.plugin.name === "string" && first.plugin.name.trim().length > 0
-      ? `${first.plugin.name.trim()}: `
-      : "";
-  const message =
-    typeof first.message === "string" && first.message.trim().length > 0
-      ? first.message.trim()
-      : "项目移除被目标主机阻止";
+  const pluginName = first.plugin ? `${sanitizeWarningLabel(first.plugin.name, 80) ?? "插件"}: ` : "";
+  const message = sanitizeRemovalWarningMessage(first.message);
   const more = warnings.length - 1;
   return `目标主机阻止了项目移除：${pluginName}${message}${more > 0 ? `（另有 ${more} 条警告）` : ""}`;
 }
@@ -198,62 +289,127 @@ function classifyRemoveFailure(
   return new RemovalError("RWS_TARGET_REJECTED", safeDetail(error, "目标主机拒绝移除该项目"));
 }
 
+const REMOVE_LATE_OPERATION = Symbol("rws-remove-late-operation");
+
 /**
  * Removes a project through the caller-scoped public Paseo API.
  *
- * - Local project: `context.paseo.projects.remove(projectId, { timeoutMs })`.
- * - Another daemon's project (the sidebar's relay/failover candidate): a
- *   target route obtained from `context.paseo.hosts.client(serverId)` and its
- *   public `projects.remove(projectId, { timeoutMs })`. The child API is
- *   disposed before returning; the current call's `paseo` is never retained.
- * - Never passes `force`: Paseo's archive warnings are surfaced as the stable
- *   `RWS_TARGET_REJECTED` business rejection instead of silently forcing work.
+ * R222-R1 M01/c-152: `force` defaults to false and is forwarded verbatim;
+ * `force: true` is sent only when the caller explicitly confirmed the warning
+ * flow. A `blocked` answer with force:false returns a structured, sanitized,
+ * recoverable response instead of throwing an error dead end.
+ *
+ * R222-R1 M02: ONE absolute deadline covers both `hosts.client(serverId)`
+ * route acquisition/connect and `targetApi.projects.remove(...)`. The single
+ * timer is always cleared in finally; late underlying promises only have a
+ * no-op catch attached and can never call another Paseo API after timeout.
  */
 export async function removeProjectWithPaseo({
   serverId,
   projectId,
+  force,
   localServerId,
   paseo,
-}: RemoveProjectWithPaseoOptions): Promise<{ removedWorkspaceIds: string[] }> {
+  timeoutMs,
+}: RemoveProjectWithPaseoOptions): Promise<RemoveProjectRpcOutput> {
   const targetServerId = serverId.trim();
   const targetProjectId = projectId.trim();
   if (!targetServerId || !targetProjectId) {
     throw new RemovalError("RWS_INVALID_INPUT", "缺少目标主机 ID 或项目 ID");
   }
+  const forceRequested = force === true;
+  const budgetMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : REMOVE_RPC_TIMEOUT_MS;
+  const deadlineAt = Date.now() + budgetMs;
+  const isRouted = targetServerId !== localServerId;
 
   let targetApi: PublicPaseoApi = paseo;
   let ownsTargetApi = false;
-  if (targetServerId !== localServerId) {
+  let releasedTargetApi = false;
+  let phase: "acquire" | "remove" = isRouted ? "acquire" : "remove";
+  let settled = false;
+  let timeoutRejected = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutError = (): RemovalError =>
+    new RemovalError("RWS_RESPONSE_TIMEOUT", "移除项目响应超时，远端执行结果未知，未自动重发，请刷新核对项目状态。");
+  const releaseTargetApi = (): void => {
+    if (!ownsTargetApi || releasedTargetApi) return;
+    releasedTargetApi = true;
     try {
-      targetApi = await paseo.hosts.client(targetServerId);
-      ownsTargetApi = true;
+      const pending = targetApi.dispose?.();
+      // Cleanup is best-effort and must never extend the absolute deadline.
+      if (pending) void Promise.resolve(pending).catch(() => undefined);
     } catch {
-      throw new RemovalError("RWS_ROUTE_UNAVAILABLE", routeUnavailableMessage(targetServerId));
+      // The caller-scoped parent also releases the routed child on handler exit.
     }
-  }
+  };
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timeoutRejected = true;
+      reject(timeoutError());
+    }, Math.max(0, deadlineAt - Date.now()));
+  });
+
+  const operation = (async (): Promise<PublicRemoveProjectResult | typeof REMOVE_LATE_OPERATION> => {
+    if (isRouted) {
+      const acquired = await paseo.hosts.client(targetServerId);
+      if (settled) return REMOVE_LATE_OPERATION;
+      targetApi = acquired;
+      ownsTargetApi = true;
+      phase = "remove";
+    }
+    if (settled) return REMOVE_LATE_OPERATION;
+    const callBudgetMs = Math.max(1, deadlineAt - Date.now());
+    return await targetApi.projects.remove(targetProjectId, {
+      force: forceRequested,
+      timeoutMs: callBudgetMs,
+    });
+  })();
+  // Background operations may settle after the timeout won the race. Swallow a
+  // late rejection without invoking any further Paseo API from that callback.
+  void operation.catch(() => undefined);
 
   try {
-    let result: PublicRemoveProjectResult;
+    let outcome: PublicRemoveProjectResult | typeof REMOVE_LATE_OPERATION;
     try {
-      result = await targetApi.projects.remove(targetProjectId, { timeoutMs: REMOVE_RPC_TIMEOUT_MS });
+      outcome = await Promise.race([operation, timeoutPromise]);
     } catch (error) {
+      if (timeoutRejected) throw timeoutError();
+      if (phase === "acquire") {
+        throw new RemovalError("RWS_ROUTE_UNAVAILABLE", routeUnavailableMessage(targetServerId));
+      }
       throw classifyRemoveFailure(error, ownsTargetApi ? "remote" : "local", targetServerId);
     }
-    if (result.status === "removed") {
-      return { removedWorkspaceIds: [...result.removedWorkspaceIds] };
+    if (outcome === REMOVE_LATE_OPERATION || timeoutRejected) throw timeoutError();
+    if (!isRecord(outcome) || typeof outcome.status !== "string") {
+      throw new RemovalError("RWS_TARGET_REJECTED", "目标主机返回了无法识别的项目移除结果");
     }
-    if (result.status === "blocked") {
-      throw new RemovalError("RWS_TARGET_REJECTED", summarizeBlockedRemoval(result.blocked));
+    if (outcome.status === "removed") {
+      const ids = outcome.removedWorkspaceIds;
+      if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === "string")) {
+        throw new RemovalError("RWS_TARGET_REJECTED", "目标主机返回了无法识别的项目移除结果");
+      }
+      return { removedWorkspaceIds: [...ids] };
+    }
+    if (outcome.status === "blocked") {
+      if (forceRequested) {
+        throw new RemovalError("RWS_TARGET_REJECTED", "强制移除仍被目标主机阻止，项目未移除。");
+      }
+      const blocked = Array.isArray(outcome.blocked)
+        ? (outcome.blocked as readonly PublicRemoveBlockedWorkspace[])
+        : [];
+      return buildBlockedRemovalResponse(blocked, targetProjectId);
     }
     throw new RemovalError("RWS_TARGET_REJECTED", "目标主机返回了无法识别的项目移除结果");
   } finally {
-    if (ownsTargetApi) {
-      try {
-        await targetApi.dispose?.();
-      } catch {
-        // Best-effort release of the routed child API; the caller-scoped parent also cleans it up.
-      }
+    settled = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
     }
+    releaseTargetApi();
   }
 }
 
@@ -278,6 +434,12 @@ export function classifyPublicRenameFailure(error: unknown): RenameSessionRpcOut
       true,
     );
   }
+  // R222-S01: real Paseo 0.23.0 does NOT reject a title update merely because
+  // the agent is archived. `updateAgentCommand` -> `updateAgentMetadata` ->
+  // `setTitle` (live) or `writeStoredMetadata` (stored) persists the title
+  // without checking archivedAt and emits accepted:true. This `/archiv/`
+  // branch is defensive mapping only (e.g. a future/older host rejecting with
+  // archive prose); do not claim the real 0.23.0 host blocks archived renames.
   if (/archiv/.test(info.text)) return renameFail("archived", "该会话已归档，无法重命名。");
   if (
     /(agent|session).{0,64}(not found|does not exist|unknown|no such)|not found.{0,24}(agent|session)|no agent|unknown agent/.test(
